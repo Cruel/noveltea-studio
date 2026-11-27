@@ -1,0 +1,17 @@
+{
+  "name": "noveltea-studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "NovelTea Studio monorepo",
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@11.15.0",
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "check": "pnpm typecheck && pnpm test && pnpm build"
+  }
+}
