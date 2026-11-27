@@ -12,6 +12,21 @@ import type {
 
 const execFile = promisify(execFileCallback);
 const GIT_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
+const UNSAFE_STATUS_PATH_CHARS = /[\x00-\x1f\x7f"\\]/;
+
+function formatStatusPath(filePath: string): string {
+  return UNSAFE_STATUS_PATH_CHARS.test(filePath) ? JSON.stringify(filePath) : filePath;
+}
+
+export function formatGitStatusEntries(entries: readonly GitStatusEntry[]): string {
+  return entries
+    .map((entry) =>
+      entry.originalPath
+        ? `${entry.status} ${formatStatusPath(entry.originalPath)} -> ${formatStatusPath(entry.path)}`
+        : `${entry.status} ${formatStatusPath(entry.path)}`,
+    )
+    .join("\n");
+}
 
 export interface LocalGitInspector {
   gitStatus(): Promise<GitStatusResult>;
@@ -92,18 +107,10 @@ export function createLocalGitInspector(
         }
       }
 
-      const raw = entries
-        .map((e) =>
-          e.originalPath
-            ? `${e.status} ${e.originalPath} -> ${e.path}`
-            : `${e.status} ${e.path}`,
-        )
-        .join("\n");
-
       return {
         clean: entries.length === 0,
         entries,
-        raw,
+        raw: formatGitStatusEntries(entries),
       };
     },
 

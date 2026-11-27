@@ -139,6 +139,14 @@ test("Pi writer and read-only tools execute file, git, skill-read, attachedSourc
     const statusText = await executeTool(readOnlyTools, "git_status", {});
     assert.match(statusText, /facts\/harbor-bell\.md/);
 
+    // Filename with embedded newline renders as a single escaped line in Pi git_status
+    await writeFile(join(storyRoot, "facts", "split\nname.md"), "Newline test\n", "utf8");
+    const newlineStatusText = await executeTool(readOnlyTools, "git_status", {});
+    const newlineLines = newlineStatusText.split("\n");
+    assert.equal(newlineLines.length, 2);
+    assert.ok(newlineLines.some((line) => line.includes('facts/split\\nname.md')));
+    await rm(join(storyRoot, "facts", "split\nname.md"));
+
     const diffText = await executeTool(readOnlyTools, "git_diff", { baseSha: headSha });
     assert.equal(diffText.trim(), ""); // Untracked file won't be in git diff until tracked; test modifying tracked file:
 

@@ -1,5 +1,6 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
+import { formatGitStatusEntries } from "./local-git.js";
 import { NOVELTEA_NARRATIVE_SUBCOMMANDS } from "./noveltea-narrative.js";
 import type { WorkspaceToolBackend } from "./workspace-backend.js";
 
@@ -298,15 +299,7 @@ function createGitStatusTool(backend: WorkspaceToolBackend): ToolDefinition {
       if (res.clean) {
         return textResult("Clean working tree (no changes under /story).");
       }
-      return textResult(
-        res.entries
-          .map((e) =>
-            e.originalPath
-              ? `${e.status} ${e.originalPath} -> ${e.path}`
-              : `${e.status} ${e.path}`,
-          )
-          .join("\n"),
-      );
+      return textResult(formatGitStatusEntries(res.entries));
     },
   };
 }

@@ -1,4 +1,4 @@
-import { lstat, readdir, realpath } from "node:fs/promises";
+import { lstat, opendir, realpath } from "node:fs/promises";
 import { join, posix, relative, sep } from "node:path";
 import { isInsideRoot } from "./fs-utils.js";
 
@@ -154,8 +154,9 @@ export function matchesFindPattern(relPath: string, pattern: string): boolean {
 
 /**
  * Walks regular non-hidden files under `dirPath` without following symlinks,
- * stopping immediately once either `maxFiles` regular files have been collected
- * or `maxVisitedEntries` directory entries have been inspected.
+ * streaming directory entries via `opendir()` and stopping immediately once
+ * either `maxFiles` regular files have been collected or `maxVisitedEntries`
+ * directory entries have been enumerated.
  */
 export async function collectRegularFiles(
   rootReal: string,
@@ -168,34 +169,45 @@ export async function collectRegularFiles(
 
   async function walk(currentDir: string): Promise<void> {
     if (capped) return;
-    const entries = await readdir(currentDir, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-
-    for (const entry of entries) {
-      if (capped) return;
-      if (visitedEntries >= limits.maxVisitedEntries) {
-        capped = true;
-        return;
-      }
-      visitedEntries += 1;
-      if (entry.name.startsWith(".")) continue;
-      const absEntry = join(currentDir, entry.name);
-      const entryStat = await lstat(absEntry);
-      if (entryStat.isSymbolicLink()) {
-        continue;
-      }
-      if (entryStat.isDirectory()) {
-        await walk(absEntry);
-      } else if (entryStat.isFile()) {
-        if (files.length >= limits.maxFiles) {
+    const subdirs: string[] = [];
+    const dir = await opendir(currentDir);
+    try {
+      while (!capped) {
+        const entry = await dir.read();
+        if (!entry) break;
+        if (visitedEntries >= limits.maxVisitedEntries) {
           capped = true;
-          return;
+          break;
         }
-        files.push(toPosixRelative(rootReal, absEntry));
+        visitedEntries += 1;
+        if (entry.name.startsWith(".")) continue;
+        const absEntry = join(currentDir, entry.name);
+        const entryStat = await lstat(absEntry);
+        if (entryStat.isSymbolicLink()) {
+          continue;
+        }
+        if (entryStat.isDirectory()) {
+          subdirs.push(absEntry);
+        } else if (entryStat.isFile()) {
+          if (files.length >= limits.maxFiles) {
+            capped = true;
+            break;
+          }
+          files.push(toPosixRelative(rootReal, absEntry));
+        }
       }
+    } finally {
+      await dir.close();
+    }
+
+    subdirs.sort((a, b) => a.localeCompare(b));
+    for (const subdir of subdirs) {
+      if (capped) return;
+      await walk(subdir);
     }
   }
 
   await walk(dirPath);
+  files.sort((a, b) => a.localeCompare(b));
   return { files, capped, visitedEntries };
 }

@@ -375,7 +375,7 @@ test("LocalWorkspaceToolBackend bounds grep and find traversal by maxFileCount a
     const backend = await createLocalWorkspaceBackend({
       storyRoot,
       maxFileCount: 2,
-      maxGrepMatches: 3,
+      maxGrepMatches: 100,
       maxFindResults: 2,
     });
 
@@ -385,8 +385,8 @@ test("LocalWorkspaceToolBackend bounds grep and find traversal by maxFileCount a
     assert.equal(findRes.truncated, true);
 
     const grepCappedByFiles = await backend.grep({ pattern: "match-line", maxMatches: 9999 });
-    // Only 2 files visited (ada.md has 0 matches, b.md has 2 matches -> 2 matches total, truncated by file cap)
-    assert.equal(grepCappedByFiles.matches.length, 2);
+    // At most 2 files visited regardless of filesystem directory order
+    assert.ok(new Set(grepCappedByFiles.matches.map((m) => m.path)).size <= 2);
     assert.equal(grepCappedByFiles.truncated, true);
 
     // With higher file count, caller maxMatches is still clamped to host maxGrepMatches=3
@@ -406,12 +406,20 @@ test("LocalWorkspaceToolBackend bounds grep and find traversal by maxFileCount a
   });
 });
 
-test("LocalWorkspaceToolBackend bounds traversal work across many empty directories via maxVisitedEntries", async () => {
+test("LocalWorkspaceToolBackend bounds traversal work across wide and empty directories via maxVisitedEntries", async () => {
   await withTempWorktree(async ({ storyRoot }) => {
     for (let i = 0; i < 30; i += 1) {
       await mkdir(join(storyRoot, `empty-${String(i).padStart(2, "0")}`), { recursive: true });
     }
-    await writeFile(join(storyRoot, "empty-29", "late.md"), "hidden late match\n", "utf8");
+    const wideDir = join(storyRoot, "wide");
+    await mkdir(wideDir, { recursive: true });
+    for (let i = 0; i < 20; i += 1) {
+      await writeFile(
+        join(wideDir, `file-${String(i).padStart(2, "0")}.md`),
+        `wide-match-${i}\n`,
+        "utf8",
+      );
+    }
 
     const backend = await createLocalWorkspaceBackend({
       storyRoot,
@@ -421,15 +429,19 @@ test("LocalWorkspaceToolBackend bounds traversal work across many empty director
 
     const findRes = await backend.find();
     assert.equal(findRes.truncated, true);
-    assert.ok(!findRes.entries.includes("empty-29/late.md"));
+    assert.ok(findRes.entries.length <= 10);
 
-    const grepRes = await backend.grep({ pattern: "hidden late match" });
+    const findWideRes = await backend.find({ path: "wide" });
+    assert.equal(findWideRes.truncated, true);
+    assert.equal(findWideRes.entries.length, 10);
+
+    const grepRes = await backend.grep({ pattern: "wide-match", path: "wide" });
     assert.equal(grepRes.truncated, true);
-    assert.equal(grepRes.matches.length, 0);
+    assert.equal(grepRes.matches.length, 10);
   });
 });
 
-test("LocalWorkspaceToolBackend gitStatus handles filenames containing ' -> ' and true renames accurately", async () => {
+test("LocalWorkspaceToolBackend gitStatus handles filenames containing ' -> ', newlines, and true renames accurately", async () => {
   await withTempWorktree(async ({ repoDir, storyRoot }) => {
     const backend = await createLocalWorkspaceBackend({ storyRoot });
 
@@ -438,6 +450,8 @@ test("LocalWorkspaceToolBackend gitStatus handles filenames containing ' -> ' an
       path: "facts/alpha -> beta.md",
       content: "Not a rename.\n",
     });
+    // Ordinary untracked file whose name contains an embedded newline
+    await writeFile(join(storyRoot, "facts", "line1\nline2.md"), "Newline name.\n", "utf8");
     // Actual Git rename of a tracked file
     await execFile("git", ["mv", "story/characters/ada.md", "story/characters/ada-renamed.md"], {
       cwd: repoDir,
@@ -450,9 +464,18 @@ test("LocalWorkspaceToolBackend gitStatus handles filenames containing ' -> ' an
     assert.ok(literalEntry, `expected literal arrow filename entry in ${JSON.stringify(status.entries)}`);
     assert.equal(literalEntry.originalPath, undefined);
 
+    const newlineEntry = status.entries.find((e) => e.path === "facts/line1\nline2.md");
+    assert.ok(newlineEntry, `expected newline filename entry in ${JSON.stringify(status.entries)}`);
+    assert.equal(newlineEntry.originalPath, undefined);
+
     const renameEntry = status.entries.find((e) => e.path === "characters/ada-renamed.md");
     assert.ok(renameEntry, `expected rename entry in ${JSON.stringify(status.entries)}`);
     assert.equal(renameEntry.originalPath, "characters/ada.md");
     assert.match(renameEntry.status, /^R/);
+
+    // Line-delimited formatted output escapes embedded newlines so each entry stays one line
+    const rawLines = status.raw.split("\n");
+    assert.equal(rawLines.length, status.entries.length);
+    assert.ok(rawLines.some((line) => line.includes('facts/line1\\nline2.md')));
   });
 });
