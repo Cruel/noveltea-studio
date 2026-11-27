@@ -1,0 +1,63 @@
+# NovelTea Studio
+
+NovelTea Studio is a workspace for developing canonical NovelTea Stories through ongoing author–agent conversations.
+
+## Language
+
+### Core Workspace
+
+**Story**:
+A canonical NovelTea narrative project rooted in a repository directory and composed of typed narrative records.
+
+**Thread**:
+A continuous author–agent conversation that develops an independent revision lineage of one Story.
+_Avoid_: Job, session, workspace
+
+**Turn**:
+One author request and the resulting agent work within a Thread, producing reviewable Story changes without ending the Thread.
+_Avoid_: Job run, task run
+
+**Thread fork**:
+A new Thread descended from an exact verified checkpoint in another Thread, preserving visible ancestry while evolving independently.
+
+**Creative mode**:
+A policy governing how much creative initiative an agent takes and when it asks for author input; a Thread has a default mode that individual requests may override.
+
+### Authoring & Review
+
+**Baseline discovery**:
+The initial author–agent conversation that establishes a new Story's Creative Direction before full Story development.
+_Avoid_: Onboarding pipeline
+
+**Work unit**:
+A bounded authoring objective dispatched within a Turn, such as Foundation, Architecture and Cast, a Milestone, or a focused revision.
+_Avoid_: Specialist assignment, stage job
+
+**Editorial review**:
+An independent, read-only critique of proposed Story changes against the author's objective and narrative craft standards.
+_Avoid_: Specialist review, protocol audit
+
+### Author Authority & Interaction
+
+**Protected canon**:
+Story decisions marked as author-protected that cannot be altered without explicit author approval.
+
+**Author question**:
+A bounded request for author direction with structured options or free-text input and optional recommendations; answering it never grants approval to alter Protected canon.
+_Avoid_: Author choice
+
+**Question set**:
+One or more related Author questions presented together for a single author response round.
+
+**Studio delegation**:
+An explicit author response authorizing NovelTea Studio to decide a bounded question or proceed without pausing for approval where permitted; delegation never authorizes silent changes to Protected canon.
+
+**Steering**:
+Author guidance submitted while a Turn is actively running, queued to reshape remaining work at the next planning boundary.
+_Avoid_: Live injection, mid-run override
+
+**Author review**:
+An author's inspection of proposed or committed changes in a Thread, distinct from automatic Editorial review and external Publication.
+
+**Publication**:
+An explicit author action that publishes a verified Story revision to an external repository review workflow such as a pull request or merge request.
