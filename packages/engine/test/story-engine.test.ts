@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { StoryEngine, ACTIVE_NOVELTEA_SKILLS, type PiRunRequest, type PiRuntimeProvider } from "../src/index.js";
+import { StoryEngine, ACTIVE_NOVELTEA_SKILLS, runNovelteaNarrative, type PiRunRequest, type PiRuntimeProvider } from "../src/index.js";
 
 function record(type: string, name: string, fields: string, body: string) {
   return `---\nschema: '0.1'\ntype: ${type}\nid: ${type}.${name}\ntitle: ${name}\nstatus: draft\ndecisions: []\n${fields}---\n${body}\n`;
@@ -12,20 +12,17 @@ function record(type: string, name: string, fields: string, body: string) {
 
 const mara = record("character", "mara", "motivation: Bring the boats home.\n", "Mara watches the harbr.");
 
-async function fixture(t: TestContext) {
+async function createStoryFixture(t: TestContext, files: Record<string, string>) {
   const root = await mkdtemp(join(tmpdir(), "studio-turn-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const storyRoot = join(root, "story");
   const skillsDir = join(root, "skills");
-  await mkdir(join(storyRoot, "characters"), { recursive: true });
-  await writeFile(join(storyRoot, "characters/mara.md"), mara);
-  await mkdir(join(storyRoot, "creative-direction"));
-  await writeFile(join(storyRoot, "creative-direction/harbor.md"), record(
-    "creative-direction", "harbor",
-    "premise: A watchkeeper races the tide.\ncentral_conflict: The fleet cannot see the fog bank.\n" +
-      "genre: Adventure\ntone: Quiet tension\nplayer_experience: Warn the fleet.\nscope: One evening on the quay.\n",
-    "Mara keeps watch until the fleet comes home.",
-  ));
+  await mkdir(storyRoot, { recursive: true });
+  for (const [relPath, content] of Object.entries(files)) {
+    const fullPath = join(storyRoot, relPath);
+    await mkdir(join(fullPath, ".."), { recursive: true });
+    await writeFile(fullPath, content);
+  }
   for (const name of ACTIVE_NOVELTEA_SKILLS) {
     await mkdir(join(skillsDir, name), { recursive: true });
     await writeFile(join(skillsDir, name, "SKILL.md"), `# ${name}\n`);
@@ -38,6 +35,22 @@ async function fixture(t: TestContext) {
   git("commit", "-qm", "Initial Story");
   const base = git("rev-parse", "HEAD");
   return { git, base, storyRoot, skillsDir, checkpointPath: join(root, "turns.sqlite") };
+}
+
+function fixture(t: TestContext) {
+  return createStoryFixture(t, {
+    "characters/mara.md": mara,
+    "creative-direction/harbor.md": record(
+      "creative-direction", "harbor",
+      "premise: A watchkeeper races the tide.\ncentral_conflict: The fleet cannot see the fog bank.\n" +
+        "genre: Adventure\ntone: Quiet tension\nplayer_experience: Warn the fleet.\nscope: One evening on the quay.\n",
+      "Mara keeps watch until the fleet comes home.",
+    ),
+  });
+}
+
+function emptyFixture(t: TestContext) {
+  return createStoryFixture(t, { ".gitkeep": "" });
 }
 
 async function tool(request: PiRunRequest, name: string, args: Record<string, unknown> = {}) {
@@ -179,18 +192,120 @@ test("native validation failure leaves an immutable draft without advancing the 
   assert.equal(checkpoint.values.draftSha, draft);
 });
 
-test("ask_author returns a structured pending question without editing the Thread", async (t) => {
+test("ask_author pauses durably at await_author with a Question set and resumes without replaying Pi", async (t) => {
   const f = await fixture(t);
+  const questions = [
+    {
+      id: "harbor-mood",
+      prompt: "What atmosphere fits the harbor?",
+      options: [
+        { id: "foggy", label: "Fogbound and tense" },
+        { id: "bright", label: "Sunlit and brisk" },
+      ],
+      recommendedOptionId: "foggy",
+      recommendation: "Matches Mara's urgent watch.",
+    },
+    {
+      id: "harbor-name",
+      prompt: "What should the harbor be called?",
+      allowFreeText: true,
+    },
+    {
+      id: "weather-detail",
+      prompt: "How fierce should the gale feel?",
+      allowDelegation: true,
+    },
+  ];
   const runtime = scripted(async (request) => {
     await assert.rejects(tool(request, "dispatch_units", { units: [] }));
-    await tool(request, "ask_author", { question: "Which harbor?" });
-  });
+    await tool(request, "ask_author", { summary: "Clarify harbor details", questions });
+  }, async (request) => {
+    assert.equal(request.role, "planner");
+    assert.match(request.prompt, /foggy/);
+    assert.match(request.prompt, /Galewatch Quay/);
+    assert.match(request.prompt, /delegate/);
+    await dispatch("Update Mara for Galewatch Quay")(request);
+  }, async (request) => {
+    assert.equal(request.role, "author");
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "Galewatch Quay" });
+  }, complete);
   const engine = new StoryEngine({ ...f, runtime, roles });
   t.after(() => engine.close());
-  const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
-  assert.deepEqual(state.pendingAuthorPrompt, { question: "Which harbor?" });
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(paused.pendingAuthorPrompt?.kind, "question_set");
+  assert.equal(paused.pendingAuthorPrompt.summary, "Clarify harbor details");
+  assert.equal(paused.pendingAuthorPrompt.questions.length, 3);
+  assert.equal(paused.usage.calls, 1);
   assert.equal(f.git("rev-parse", "HEAD"), f.base);
   assert.equal(f.git("status", "--porcelain"), "");
+
+  const resumed = await engine.resumeTurn({
+    ownerId: turn.ownerId,
+    threadId: turn.threadId,
+    response: {
+      kind: "question_set",
+      answers: [
+        { kind: "option", questionId: "harbor-mood", optionId: "foggy" },
+        { kind: "free_text", questionId: "harbor-name", text: "Galewatch Quay" },
+        { kind: "delegate", questionId: "weather-detail" },
+      ],
+      delegateRemaining: false,
+      delegateFoundationApproval: false,
+    },
+  });
+  assert.equal(resumed.pendingAuthorPrompt, null);
+  assert.equal(resumed.usage.calls, 4);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  assert.match(await readFile(join(f.storyRoot, "characters/mara.md"), "utf8"), /Galewatch Quay/);
+});
+
+test("author_unit can exit cleanly without writes via ask_author and resume through intake_and_plan", async (t) => {
+  const f = await fixture(t);
+  const runtime = scripted(dispatch(turn.objective), async (request) => {
+    assert.equal(request.role, "author");
+    await tool(request, "ask_author", {
+      questions: [
+        {
+          id: "spelling",
+          prompt: "Should harbor use US or UK spelling?",
+          options: [
+            { id: "us", label: "harbor" },
+            { id: "uk", label: "harbour" },
+          ],
+        },
+      ],
+    });
+  }, async (request) => {
+    assert.equal(request.role, "planner");
+    assert.match(request.prompt, /uk/);
+    await dispatch("Use UK spelling for harbour")(request);
+  }, async (request) => {
+    assert.equal(request.role, "author");
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbour" });
+  }, complete);
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(paused.pendingAuthorPrompt?.kind, "question_set");
+  assert.equal(paused.draftSha, null);
+  assert.equal(paused.usage.calls, 2);
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
+
+  const resumed = await engine.resumeTurn({
+    ownerId: turn.ownerId,
+    threadId: turn.threadId,
+    response: {
+      kind: "question_set",
+      answers: [{ kind: "option", questionId: "spelling", optionId: "uk" }],
+      delegateRemaining: false,
+      delegateFoundationApproval: false,
+    },
+  });
+  assert.equal(resumed.pendingAuthorPrompt, null);
+  assert.equal(resumed.usage.calls, 5);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  assert.match(await readFile(join(f.storyRoot, "characters/mara.md"), "utf8"), /watches the harbour/);
 });
 
 test("replaying commit_checkpoint adopts an already-promoted draft without another commit", async (t) => {
@@ -283,4 +398,671 @@ test("replaying a writer after snapshot creation prunes its draft without touchi
   assert.equal(f.git("rev-parse", otherRef), f.base);
   assert.ok(f.git("for-each-ref", "--format=%(objectname)", "refs/noveltea/rescue").split("\n").includes(orphan));
   assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("new-Story Baseline discovery stages Foundation across restart and approves while preserving decision authority", async (t) => {
+  const f = await emptyFixture(t);
+  const foundationMd = [
+    "---",
+    "schema: '0.1'",
+    "type: creative-direction",
+    "id: creative-direction.lighthouse",
+    "title: Lighthouse Signal",
+    "status: proposed",
+    "decisions:",
+    "  - id: setting",
+    "    statement: Set in a coastal lighthouse during an autumn gale.",
+    "    origin: user",
+    "    authority: user-protected",
+    "  - id: foghorn-clue",
+    "    statement: The foghorn hides a coded distress rhythm.",
+    "    origin: agent",
+    "    authority: user-protected",
+    "  - id: pacing-proposal",
+    "    statement: Keep the investigation balanced between dialogue and inspection.",
+    "    origin: agent",
+    "    authority: delegated",
+    "  - id: tone-default",
+    "    statement: Quiet maritime suspense with restrained narration.",
+    "    origin: agent",
+    "    authority: delegated",
+    "premise: A lighthouse keeper decodes a foghorn signal before landfall.",
+    "central_conflict: The incoming ship ignores the warning unless the keeper proves foul play.",
+    "genre: Mystery",
+    "tone: Quiet maritime suspense",
+    "player_experience: Uncover the signal before landfall.",
+    "scope: One stormy night.",
+    "---",
+    "The lighthouse stands above the shoals as the fog closes in.",
+    "",
+  ].join("\n");
+
+  const discoveryRuntime = scripted(async (request) => {
+    assert.equal(request.role, "planner");
+    await tool(request, "ask_author", {
+      summary: "Establish the Story foundation",
+      questions: [
+        {
+          id: "genre",
+          prompt: "Which genre fits best?",
+          options: [
+            { id: "mystery", label: "Maritime mystery" },
+            { id: "romance", label: "Coastal romance" },
+          ],
+          recommendedOptionId: "mystery",
+        },
+        {
+          id: "setting",
+          prompt: "Where does the Story take place?",
+          allowFreeText: true,
+        },
+        {
+          id: "tone",
+          prompt: "What tone should the Story strike?",
+          allowDelegation: true,
+        },
+        {
+          id: "pacing",
+          prompt: "How should dialogue vs exploration be balanced?",
+          allowDelegation: true,
+        },
+      ],
+    });
+  }, async (request) => {
+    assert.equal(request.role, "planner");
+    assert.match(request.prompt, /coastal lighthouse/);
+    assert.match(request.prompt, /delegateRemaining/);
+    await tool(request, "dispatch_units", {
+      units: [{ objective: "Draft the Creative Direction", skills: ["nt-story-discovery"] }],
+    });
+  }, async (request) => {
+    assert.equal(request.role, "author");
+    await tool(request, "write", { path: "creative-direction/lighthouse.md", content: foundationMd });
+  });
+
+  let stagedDraftSha = "";
+  let stagedPrompt: unknown;
+  const engine = new StoryEngine({ ...f, runtime: discoveryRuntime, roles });
+  try {
+    const asked = await engine.startTurn({
+      ...turn,
+      storyRoot: f.storyRoot,
+      objective: "Start a new coastal mystery Story",
+    });
+    assert.equal(asked.pendingAuthorPrompt?.kind, "question_set");
+    assert.equal(asked.draftSha, null);
+
+    const awaitingApproval = await engine.resumeTurn({
+      ownerId: turn.ownerId,
+      threadId: turn.threadId,
+      response: {
+        kind: "question_set",
+        answers: [
+          { kind: "option", questionId: "genre", optionId: "mystery" },
+          { kind: "free_text", questionId: "setting", text: "A coastal lighthouse during an autumn gale" },
+          { kind: "delegate", questionId: "tone" },
+        ],
+        delegateRemaining: true,
+      },
+    });
+    assert.equal(awaitingApproval.pendingAuthorPrompt?.kind, "foundation_approval");
+    assert.ok(awaitingApproval.draftSha);
+    assert.equal(awaitingApproval.pendingAuthorPrompt.draftSha, awaitingApproval.draftSha);
+    assert.equal(awaitingApproval.pendingAuthorPrompt.foundationPath, "creative-direction/lighthouse.md");
+    assert.equal(awaitingApproval.pendingAuthorPrompt.foundationId, "creative-direction.lighthouse");
+    assert.equal(awaitingApproval.pendingAuthorPrompt.decisions.length, 4);
+    assert.equal(awaitingApproval.usage.calls, 3);
+    assert.equal(f.git("rev-parse", "HEAD"), f.base);
+    stagedDraftSha = awaitingApproval.draftSha;
+    stagedPrompt = awaitingApproval.pendingAuthorPrompt;
+  } finally {
+    engine.close();
+  }
+
+  // Simulate full process restart with fresh StoryEngine / SqliteSaver and only post-commit Pi call.
+  const reopenedRuntime = scripted(async (request) => {
+    assert.equal(request.role, "planner");
+    assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+    await complete(request);
+  });
+  const reopened = new StoryEngine({ ...f, runtime: reopenedRuntime, roles });
+  t.after(() => reopened.close());
+
+  const persisted = await reopened.graph.getState({
+    configurable: { thread_id: JSON.stringify([turn.ownerId, turn.threadId]) },
+  });
+  assert.deepEqual(persisted.next, ["await_author"]);
+  assert.equal(persisted.values.draftSha, stagedDraftSha);
+  assert.deepEqual(persisted.values.pendingAuthorPrompt, stagedPrompt);
+
+  const completed = await reopened.resumeTurn({
+    ownerId: turn.ownerId,
+    threadId: turn.threadId,
+    response: {
+      kind: "foundation_approval",
+      decision: "approve",
+      acceptedDecisionIds: ["pacing-proposal"],
+      note: "Sounds good, and lock in the balanced pacing proposal.",
+    },
+  });
+  assert.equal(completed.pendingAuthorPrompt, null);
+  assert.equal(completed.draftSha, null);
+  assert.equal(completed.usage.calls, 4);
+  assert.equal(completed.commitSha, f.git("rev-parse", "HEAD"));
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
+  assert.equal(f.git("status", "--porcelain"), "");
+
+  const validated = await runNovelteaNarrative({ subcommand: "validate" }, { storyRoot: f.storyRoot });
+  assert.equal(validated.exitCode, 0);
+  const full = JSON.parse(validated.stdout) as {
+    catalog: {
+      records: Array<{
+        path: string;
+        metadata: {
+          status: string;
+          decisions: Array<{ id: string; origin: string; authority: string }>;
+        };
+      }>;
+    };
+  };
+  const cd = full.catalog.records.find((r) => r.path === "creative-direction/lighthouse.md");
+  assert.ok(cd);
+  assert.equal(cd.metadata.status, "approved");
+  assert.deepEqual(
+    cd.metadata.decisions.map(({ id, origin, authority }) => ({ id, origin, authority })),
+    [
+      { id: "setting", origin: "user", authority: "user-protected" },
+      { id: "foghorn-clue", origin: "agent", authority: "user-protected" },
+      { id: "pacing-proposal", origin: "agent", authority: "user-protected" },
+      { id: "tone-default", origin: "agent", authority: "delegated" },
+    ],
+  );
+  const readiness = await runNovelteaNarrative(
+    { subcommand: "validate", args: ["--summary", "--readiness"] },
+    { storyRoot: f.storyRoot },
+  );
+  assert.equal(readiness.exitCode, 0);
+  const summary = JSON.parse(readiness.stdout) as {
+    summary: { readiness: { wholeStoryMinima: { approved: { foundation: string } } } };
+  };
+  assert.equal(summary.summary.readiness.wholeStoryMinima.approved.foundation, "passed");
+});
+
+test("rejecting or giving feedback on Foundation approval revises draftSha and commits once when approved", async (t) => {
+  const f = await emptyFixture(t);
+  const draftV1 = [
+    "---",
+    "schema: '0.1'",
+    "type: creative-direction",
+    "id: creative-direction.outpost",
+    "title: Coastal Lighthouse",
+    "status: proposed",
+    "decisions:",
+    "  - id: setting",
+    "    statement: Set in a coastal lighthouse.",
+    "    origin: user",
+    "    authority: user-protected",
+    "  - id: tone-default",
+    "    statement: Quiet suspense.",
+    "    origin: agent",
+    "    authority: delegated",
+    "premise: A watchkeeper investigates a strange signal.",
+    "central_conflict: The storm isolates the station before help arrives.",
+    "genre: Mystery",
+    "tone: Quiet suspense",
+    "player_experience: Uncover the source of the signal.",
+    "scope: One winter night.",
+    "---",
+    "A lone lighthouse overlooks the black sea.",
+    "",
+  ].join("\n");
+
+  const runtime = scripted(
+    async (request) => {
+      assert.equal(request.role, "planner");
+      await tool(request, "dispatch_units", {
+        units: [{ objective: "Draft initial Creative Direction", skills: ["nt-story-discovery"] }],
+      });
+    },
+    async (request) => {
+      assert.equal(request.role, "author");
+      await tool(request, "write", { path: "creative-direction/outpost.md", content: draftV1 });
+    },
+    async (request) => {
+      assert.equal(request.role, "planner");
+      assert.match(request.prompt, /mountain weather station/);
+      await tool(request, "dispatch_units", {
+        units: [{ objective: "Revise setting to mountain weather station", skills: ["nt-story-discovery"] }],
+      });
+    },
+    async (request) => {
+      assert.equal(request.role, "author");
+      await tool(request, "edit", {
+        path: "creative-direction/outpost.md",
+        oldText: "title: Coastal Lighthouse",
+        newText: "title: Alpine Weather Station",
+      });
+      await tool(request, "edit", {
+        path: "creative-direction/outpost.md",
+        oldText: "Set in a coastal lighthouse.",
+        newText: "Set in a mountain weather station.",
+      });
+      await tool(request, "edit", {
+        path: "creative-direction/outpost.md",
+        oldText: "A lone lighthouse overlooks the black sea.",
+        newText: "A lone weather station clings to the snowy ridge.",
+      });
+    },
+    async (request) => {
+      assert.equal(request.role, "planner");
+      assert.match(request.prompt, /solar-powered/);
+      await tool(request, "dispatch_units", {
+        units: [{ objective: "Make station solar-powered", skills: ["nt-story-discovery"] }],
+      });
+    },
+    async (request) => {
+      assert.equal(request.role, "author");
+      await tool(request, "edit", {
+        path: "creative-direction/outpost.md",
+        oldText: "A lone weather station clings to the snowy ridge.",
+        newText: "A solar-powered weather station clings to the snowy ridge.",
+      });
+    },
+    complete,
+  );
+
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+
+  const firstPause = await engine.startTurn({
+    ...turn,
+    storyRoot: f.storyRoot,
+    objective: "Create a mysterious isolated-outpost Story",
+  });
+  assert.equal(firstPause.pendingAuthorPrompt?.kind, "foundation_approval");
+  assert.equal(firstPause.pendingAuthorPrompt.foundationTitle, "Coastal Lighthouse");
+  assert.ok(firstPause.draftSha);
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+
+  const secondPause = await engine.resumeTurn({
+    ownerId: turn.ownerId,
+    threadId: turn.threadId,
+    response: {
+      kind: "foundation_approval",
+      decision: "revise",
+      feedback: "Move the setting to a mountain weather station.",
+    },
+  });
+  assert.equal(secondPause.pendingAuthorPrompt?.kind, "foundation_approval");
+  assert.equal(secondPause.pendingAuthorPrompt.foundationTitle, "Alpine Weather Station");
+  assert.ok(secondPause.draftSha && secondPause.draftSha !== firstPause.draftSha);
+  assert.equal(f.git("rev-parse", `${secondPause.draftSha}^`), f.base);
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+
+  const thirdPause = await engine.resumeTurn({
+    ownerId: turn.ownerId,
+    threadId: turn.threadId,
+    response: {
+      kind: "foundation_approval",
+      decision: "reject",
+      feedback: "Make the weather station solar-powered.",
+    },
+  });
+  assert.equal(thirdPause.pendingAuthorPrompt?.kind, "foundation_approval");
+  assert.ok(thirdPause.draftSha && thirdPause.draftSha !== secondPause.draftSha);
+  assert.equal(f.git("rev-parse", `${thirdPause.draftSha}^`), f.base);
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+
+  const finished = await engine.resumeTurn({
+    ownerId: turn.ownerId,
+    threadId: turn.threadId,
+    response: { kind: "foundation_approval", decision: "approve" },
+  });
+  assert.equal(finished.pendingAuthorPrompt, null);
+  assert.equal(finished.draftSha, null);
+  assert.equal(finished.commitSha, f.git("rev-parse", "HEAD"));
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
+  assert.equal(f.git("status", "--porcelain"), "");
+
+  const committedText = await readFile(join(f.storyRoot, "creative-direction/outpost.md"), "utf8");
+  assert.match(committedText, /^status: approved$/m);
+  assert.match(committedText, /solar-powered weather station/);
+  assert.match(committedText, /authority: delegated/);
+});
+
+test("explicit unattended delegation skips Foundation approval while validating with noveltea CLI", async (t) => {
+  const f = await emptyFixture(t);
+  const draftFoundation = [
+    "---",
+    "schema: '0.1'",
+    "type: creative-direction",
+    "id: creative-direction.unattended",
+    "title: Unattended Harbor",
+    "status: draft",
+    "decisions:",
+    "  - id: premise-choice",
+    "    statement: Autonomous harbor mystery.",
+    "    origin: agent",
+    "    authority: delegated",
+    "premise: A harbor pilot traces a missing buoy.",
+    "central_conflict: The fog conceals the salvage vessel.",
+    "genre: Mystery",
+    "tone: Brisk",
+    "player_experience: Solve the harbor disappearance.",
+    "scope: Short mystery.",
+    "---",
+    "The missing buoy drifts beyond the breakwater.",
+    "",
+  ].join("\n");
+  const scout = record("character", "nora", "motivation: Find the missing buoy.\n", "Nora charts the outer shoals.");
+
+  const runtime = scripted(
+    async (request) => {
+      assert.equal(request.role, "planner");
+      assert.match(request.prompt, /Foundation approval required: false/);
+      await tool(request, "dispatch_units", {
+        units: [
+          { objective: "Write Creative Direction", skills: ["nt-story-discovery"] },
+          { objective: "Create protagonist", skills: ["nt-character-development"] },
+        ],
+      });
+    },
+    async (request) => {
+      await tool(request, "write", { path: "creative-direction/unattended.md", content: draftFoundation });
+    },
+    async (request) => {
+      assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+      await tool(request, "dispatch_units", {
+        units: [{ objective: "Create protagonist", skills: ["nt-character-development"] }],
+      });
+    },
+    async (request) => {
+      await tool(request, "write", { path: "characters/nora.md", content: scout });
+    },
+    complete,
+  );
+
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({
+    ...turn,
+    storyRoot: f.storyRoot,
+    objective: "Generate unattended Story foundation and protagonist",
+    mode: "autonomous",
+    requireFoundationApproval: false,
+  });
+  assert.equal(state.pendingAuthorPrompt, null);
+  assert.equal(state.draftSha, null);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "2");
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
+  const validated = await runNovelteaNarrative(
+    { subcommand: "validate", args: ["--summary", "--readiness"] },
+    { storyRoot: f.storyRoot },
+  );
+  assert.equal(validated.exitCode, 0);
+});
+
+test("delegating Foundation approval via a Question set response skips the subsequent Foundation pause", async (t) => {
+  const f = await emptyFixture(t);
+  const draftFoundation = [
+    "---",
+    "schema: '0.1'",
+    "type: creative-direction",
+    "id: creative-direction.delegated",
+    "title: Delegated Run",
+    "status: draft",
+    "decisions:",
+    "  - id: premise-choice",
+    "    statement: Delegated premise.",
+    "    origin: agent",
+    "    authority: delegated",
+    "premise: A courier delivers a locked case across town.",
+    "central_conflict: Two factions claim ownership of the case.",
+    "genre: Thriller",
+    "tone: Taut",
+    "player_experience: Decide who receives the case.",
+    "scope: Single afternoon.",
+    "---",
+    "Rain drums against the courier's satchel.",
+    "",
+  ].join("\n");
+
+  const runtime = scripted(
+    async (request) => {
+      await tool(request, "ask_author", {
+        questions: [{ id: "direction", prompt: "Any constraints before drafting?" }],
+      });
+    },
+    async (request) => {
+      assert.match(request.prompt, /Foundation approval required: false/);
+      await tool(request, "dispatch_units", {
+        units: [{ objective: "Write Creative Direction", skills: ["nt-story-discovery"] }],
+      });
+    },
+    async (request) => {
+      await tool(request, "write", { path: "creative-direction/delegated.md", content: draftFoundation });
+    },
+    complete,
+  );
+
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const paused = await engine.startTurn({
+    ...turn,
+    storyRoot: f.storyRoot,
+    objective: "Start a courier thriller",
+  });
+  assert.equal(paused.pendingAuthorPrompt?.kind, "question_set");
+
+  const completed = await engine.resumeTurn({
+    ownerId: turn.ownerId,
+    threadId: turn.threadId,
+    response: {
+      kind: "question_set",
+      answers: [{ kind: "delegate", questionId: "direction" }],
+      delegateRemaining: true,
+      delegateFoundationApproval: true,
+    },
+  });
+  assert.equal(completed.pendingAuthorPrompt, null);
+  assert.equal(completed.requireFoundationApproval, false);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+});
+
+test("guardrails reject invalid resumeTurn payloads and author_unit ask_author after file writes", async (t) => {
+  const f = await fixture(t);
+  const runtime = scripted(
+    async (request) => {
+      await tool(request, "ask_author", {
+        questions: [
+          {
+            id: "choice",
+            prompt: "Pick an option",
+            options: [{ id: "a", label: "Option A" }],
+            allowFreeText: false,
+            allowDelegation: false,
+          },
+        ],
+        allowDelegateRemaining: false,
+      });
+    },
+    dispatch(turn.objective),
+    async (request) => {
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+      await tool(request, "ask_author", {
+        questions: [{ id: "q1", prompt: "Should I keep this?" }],
+      });
+    },
+  );
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+
+  await assert.rejects(
+    engine.resumeTurn({
+      ownerId: turn.ownerId,
+      threadId: "nonexistent-thread",
+      response: { kind: "question_set", answers: [] },
+    }),
+    /not paused/,
+  );
+
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(paused.pendingAuthorPrompt?.kind, "question_set");
+
+  await assert.rejects(
+    engine.resumeTurn({
+      ownerId: turn.ownerId,
+      threadId: turn.threadId,
+      response: {
+        kind: "question_set",
+        answers: [{ kind: "option", questionId: "choice", optionId: "missing" }],
+      },
+    }),
+    /Unknown optionId/,
+  );
+
+  await assert.rejects(
+    engine.resumeTurn({
+      ownerId: turn.ownerId,
+      threadId: turn.threadId,
+      response: {
+        kind: "question_set",
+        answers: [{ kind: "free_text", questionId: "choice", text: "Custom" }],
+      },
+    }),
+    /Free-text answers are not allowed/,
+  );
+
+  await assert.rejects(
+    engine.startTurn({ ...turn, storyRoot: f.storyRoot }),
+    /call resumeTurn/,
+  );
+
+  await assert.rejects(
+    engine.resumeTurn({
+      ownerId: turn.ownerId,
+      threadId: turn.threadId,
+      response: {
+        kind: "question_set",
+        answers: [{ kind: "option", questionId: "choice", optionId: "a" }],
+      },
+    }),
+    /cannot call ask_author after modifying/,
+  );
+});
+
+test("Foundation approval handles CRLF YAML, flow decisions with braces/text, and concurrent resumeTurn locking", async (t) => {
+  const f = await emptyFixture(t);
+  const crlfFlowFoundation = [
+    "---",
+    "schema: '0.1'",
+    "type: creative-direction",
+    "id: creative-direction.crlf",
+    "title: CRLF Station",
+    "status: 'proposed'",
+    "decisions:",
+    "  - { id: user-rule, statement: \"Keep {braces} and authority: delegated literal.\", origin: user, authority: user-protected }",
+    "  - { id: accept-me, statement: \"Mention authority: delegated in prose.\", origin: agent, authority: delegated }",
+    "  - { id: stay-delegated, statement: \"Leave this default delegated.\", origin: agent, authority: delegated }",
+    "premise: A signal operator tracks a drifting buoy.",
+    "central_conflict: The beacon repeats an impossible timestamp.",
+    "genre: Mystery",
+    "tone: Dry",
+    "player_experience: Decode the beacon.",
+    "scope: Short mystery.",
+    "---",
+    "Wind rattles the antenna mast.",
+    "",
+  ].join("\r\n");
+
+  let releasePlanner!: () => void;
+  let notifyPlannerStarted!: () => void;
+  const plannerStarted = new Promise<void>((resolve) => { notifyPlannerStarted = resolve; });
+  const runtime = scripted(
+    async (request) => {
+      await tool(request, "dispatch_units", {
+        units: [{ objective: "Draft CRLF Foundation", skills: ["nt-story-discovery"] }],
+      });
+    },
+    async (request) => {
+      await tool(request, "write", { path: "creative-direction/crlf.md", content: crlfFlowFoundation });
+    },
+    async (request) => {
+      notifyPlannerStarted();
+      await new Promise<void>((done) => { releasePlanner = done; });
+      await complete(request);
+    },
+  );
+
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const paused = await engine.startTurn({
+    ...turn,
+    storyRoot: f.storyRoot,
+    objective: "Draft CRLF Foundation",
+  });
+  assert.equal(paused.pendingAuthorPrompt?.kind, "foundation_approval");
+
+  const firstResume = engine.resumeTurn({
+    ownerId: turn.ownerId,
+    threadId: turn.threadId,
+    response: {
+      kind: "foundation_approval",
+      decision: "approve",
+      acceptedDecisionIds: ["accept-me"],
+    },
+  });
+  // Second concurrent resumeTurn must fail immediately even before getState/realpath resolves.
+  await assert.rejects(
+    engine.resumeTurn({
+      ownerId: turn.ownerId,
+      threadId: turn.threadId,
+      response: { kind: "foundation_approval", decision: "approve" },
+    }),
+    /already running/,
+  );
+  await plannerStarted;
+  releasePlanner();
+  const done = await firstResume;
+  assert.equal(done.pendingAuthorPrompt, null);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+
+  const validated = await runNovelteaNarrative({ subcommand: "validate" }, { storyRoot: f.storyRoot });
+  assert.equal(validated.exitCode, 0);
+  const full = JSON.parse(validated.stdout) as {
+    catalog: {
+      records: Array<{
+        path: string;
+        metadata: {
+          status: string;
+          decisions: Array<{ id: string; statement: string; origin: string; authority: string }>;
+        };
+      }>;
+    };
+  };
+  const cd = full.catalog.records.find((r) => r.path === "creative-direction/crlf.md");
+  assert.ok(cd);
+  assert.equal(cd.metadata.status, "approved");
+  assert.deepEqual(cd.metadata.decisions, [
+    {
+      id: "user-rule",
+      statement: "Keep {braces} and authority: delegated literal.",
+      origin: "user",
+      authority: "user-protected",
+    },
+    {
+      id: "accept-me",
+      statement: "Mention authority: delegated in prose.",
+      origin: "agent",
+      authority: "user-protected",
+    },
+    {
+      id: "stay-delegated",
+      statement: "Leave this default delegated.",
+      origin: "agent",
+      authority: "delegated",
+    },
+  ]);
 });

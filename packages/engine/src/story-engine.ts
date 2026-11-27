@@ -1,18 +1,36 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
+import { Annotation, Command, END, interrupt, START, StateGraph } from "@langchain/langgraph";
 import { SqliteSaver } from "@langchain/langgraph-checkpoint-sqlite";
 import { z } from "zod";
+import {
+  createAskAuthorTool,
+  parseAuthorResponse,
+  responseSchemaForPrompt,
+  type AuthorExchange,
+  type AuthorPrompt,
+  type AuthorResponse,
+  type AuthorResponseInput,
+  type QuestionSetPrompt,
+} from "./author-prompt.js";
+import {
+  inspectFoundationRecord,
+  inspectValidationSummary,
+  stageApprovedFoundation,
+} from "./foundation.js";
 import { createLocalWorkspaceBackend } from "./local-workspace-backend.js";
 import { createPiWorkspaceTools } from "./pi-tools.js";
 import type { PiRoleConfigs, PiRunRequest, PiRuntimeProvider } from "./pi-runtime.js";
 import { ACTIVE_NOVELTEA_SKILLS, resolveInstalledSkills, type NovelTeaSkillName } from "./skills.js";
 import { openThreadWorktree } from "./thread-worktree.js";
 
-const startTurnSchema = z.object({
+const threadKeySchema = z.object({
   ownerId: z.string().min(1),
   threadId: z.string().regex(/^[a-zA-Z0-9_-]+$/),
+});
+
+const startTurnSchema = threadKeySchema.extend({
   storyRoot: z.string().min(1),
   objective: z.string().trim().min(1),
   mode: z.enum(["collaborative", "autonomous"]).default("collaborative"),
@@ -25,12 +43,17 @@ const unitSchema = z.object({
 });
 export type UnitDispatch = z.infer<typeof unitSchema>;
 export type PlanUnit = UnitDispatch & { status: "pending" | "committed" };
-const authorPromptSchema = z.object({ question: z.string().trim().min(1) });
-export type AuthorPrompt = z.infer<typeof authorPromptSchema>;
+export type { AuthorExchange, AuthorPrompt, AuthorResponse, AuthorResponseInput };
 export interface ReviewFeedback {
   summary: string;
   blockers: string[];
   suggestions: string[];
+}
+
+export interface ResumeTurnInput {
+  readonly ownerId: string;
+  readonly threadId: string;
+  readonly response: AuthorResponseInput;
 }
 
 const Turn = Annotation.Root({
@@ -43,9 +66,12 @@ const Turn = Annotation.Root({
   requireFoundationApproval: Annotation<boolean>(),
   commitSha: Annotation<string>(),
   draftSha: Annotation<string | null>(),
+  draftRefs: Annotation<string[]>(),
+  storyHasFoundation: Annotation<boolean>(),
   plan: Annotation<PlanUnit[]>(),
   activeUnits: Annotation<(UnitDispatch & { draftStep: string })[]>(),
   pendingAuthorPrompt: Annotation<AuthorPrompt | null>(),
+  authorResponses: Annotation<AuthorExchange[]>(),
   reviewerFeedback: Annotation<ReviewFeedback[]>(),
   writerSessionId: Annotation<string | null>(),
   validationRetryCount: Annotation<number>(),
@@ -74,19 +100,20 @@ async function initialTurnState(input: StartTurnInput): Promise<TurnState> {
   await worktree.assertClean();
   return {
     ...parsed, storyRoot, ...await worktree.head(),
-    draftSha: null, plan: [], activeUnits: [], pendingAuthorPrompt: null,
+    draftSha: null, draftRefs: [], storyHasFoundation: false, plan: [], activeUnits: [],
+    pendingAuthorPrompt: null, authorResponses: [],
     reviewerFeedback: [], writerSessionId: null, validationRetryCount: 0, reviewRound: 0,
     usage: { calls: 0, tokens: 0, elapsedMs: 0 },
   };
 }
 
 type LeadDecision =
-  | { kind: "ask_author"; prompt: AuthorPrompt }
+  | { kind: "ask_author"; prompt: QuestionSetPrompt }
   | { kind: "dispatch_units"; units: UnitDispatch[] }
   | { kind: "complete_turn" };
 
 function leadTools(choose: (decision: LeadDecision) => void): ToolDefinition[] {
-  function control<T extends z.ZodObject>(name: LeadDecision["kind"], description: string, schema: T,
+  function control<T extends z.ZodObject>(name: "dispatch_units" | "complete_turn", description: string, schema: T,
     toDecision: (input: z.infer<T>) => LeadDecision): ToolDefinition {
     return {
       name, label: name, description,
@@ -98,13 +125,27 @@ function leadTools(choose: (decision: LeadDecision) => void): ToolDefinition[] {
     };
   }
   return [
-    control("ask_author", "Ask the author a question when unable to proceed.", authorPromptSchema,
-      (prompt) => ({ kind: "ask_author", prompt })),
+    createAskAuthorTool((prompt) => { choose({ kind: "ask_author", prompt }); }),
     control("dispatch_units", "Propose an ordered plan and dispatch its first Work unit. The remaining units can be revised at the next checkpoint.",
       z.object({ units: z.array(unitSchema).min(1) }), ({ units }) => ({ kind: "dispatch_units", units })),
     control("complete_turn", "Finish when the Turn objective is met.", z.object({}),
       () => ({ kind: "complete_turn" })),
   ];
+}
+
+function threadCheckpointKey(ownerId: string, threadId: string): string {
+  return JSON.stringify([ownerId, threadId]);
+}
+
+function formatAuthorContext(authorResponses: readonly AuthorExchange[]): string {
+  return authorResponses.length ? `\nAuthor responses: ${JSON.stringify(authorResponses)}` : "";
+}
+
+async function openReconciledWorktree(state: TurnState, expectedSha: string) {
+  const worktree = await openThreadWorktree(state.storyRoot);
+  await worktree.assertHead(state.branchRef, state.commitSha);
+  await worktree.reconcile(expectedSha, state.threadId);
+  return worktree;
 }
 
 function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver) {
@@ -138,68 +179,170 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
   async function intakeAndPlan(input: typeof GraphState.State): Promise<Partial<typeof GraphState.State>> {
     const start = input.turn;
     const state = start ? await initialTurnState(start) : input;
-    const worktree = await openThreadWorktree(state.storyRoot);
-    await worktree.assertHead(state.branchRef, state.commitSha);
-    await worktree.reconcile(state.draftSha ?? state.commitSha, state.threadId);
+    const worktree = await openReconciledWorktree(state, state.draftSha ?? state.commitSha);
     const { workspace, inventory } = await piWorkspace(state);
     const [readiness, metrics] = await Promise.all([
       workspace.novelteaNarrative({ subcommand: "validate", args: ["--summary", "--readiness"] }),
       workspace.novelteaNarrative({ subcommand: "metrics" }),
     ]);
+    const storyHasFoundation = start
+      ? inspectValidationSummary(readiness.stdout).hasCreativeDirection
+      : state.storyHasFoundation;
     const skills = (["nt-story-orchestrate", "nt-story-discovery", "nt-catalog"] as const)
       .map((name) => inventory.get(name));
     const decisions: LeadDecision[] = [];
+    const stagedContext = state.draftSha ? `\nStaged draftSha: ${state.draftSha}` : "";
     const usage = await runPi(state, {
       role: "planner", sessionId: randomUUID(), skills,
       tools: [
         ...createPiWorkspaceTools(workspace, { profile: "read-only" }),
         ...leadTools((decision) => { decisions.push(decision); }),
       ],
-      prompt: `Reassess any pending Work units against the current Story. Dispatch the next bounded Work unit with an updated plan, or finish the Turn. Use exactly one control tool.\n` +
+      prompt: `Reassess any pending Work units against the current Story. Dispatch the next bounded Work unit with an updated plan, ask the author a Question set, or finish the Turn. Use exactly one control tool.\n` +
         `Objective: ${state.objective}\nMode: ${state.mode}\nFoundation approval required: ${state.requireFoundationApproval}\n` +
-        `Plan: ${JSON.stringify(state.plan)}\nReadiness: ${readiness.output}\nMetrics: ${metrics.output}`,
+        `Plan: ${JSON.stringify(state.plan)}${stagedContext}${formatAuthorContext(state.authorResponses)}\nReadiness: ${readiness.output}\nMetrics: ${metrics.output}`,
     });
     const decision = decisions[0];
     if (!decision || decisions.length !== 1) throw new Error("Planner must emit exactly one control decision.");
-    const update = { ...(start ? { ...state, turn: null } : {}), usage };
-    if (decision.kind === "ask_author") return { ...update, pendingAuthorPrompt: decision.prompt };
+    const update = { ...(start ? { ...state, storyHasFoundation, turn: null } : {}), usage };
+    if (decision.kind === "ask_author") {
+      return { ...update, activeUnits: [], pendingAuthorPrompt: decision.prompt };
+    }
     const committed = state.plan.filter((unit) => unit.status === "committed");
-    if (decision.kind === "complete_turn") return { ...update, plan: committed };
+    if (decision.kind === "complete_turn") {
+      if (state.draftSha) {
+        await worktree.reconcile(state.commitSha, state.threadId);
+        await worktree.discardDrafts(state.draftRefs);
+      }
+      return {
+        ...update,
+        draftSha: null,
+        draftRefs: [],
+        activeUnits: [],
+        pendingAuthorPrompt: null,
+        plan: committed,
+      };
+    }
     return {
       ...update,
+      pendingAuthorPrompt: null,
       activeUnits: decision.units.slice(0, 1).map((unit) => ({ ...unit, draftStep: randomUUID() })),
       plan: [...committed, ...decision.units.map((unit): PlanUnit => ({ ...unit, status: "pending" }))],
     };
   }
 
+  async function awaitAuthor(state: TurnState) {
+    const prompt = state.pendingAuthorPrompt;
+    if (!prompt) throw new Error("await_author invoked without a pendingAuthorPrompt.");
+    const response = interrupt(prompt, {
+      responseSchema: responseSchemaForPrompt(prompt),
+    }) as AuthorResponse;
+    const authorResponses = [...state.authorResponses, { prompt, response }];
+
+    if (prompt.kind === "foundation_approval") {
+      if (response.kind !== "foundation_approval") {
+        throw new Error("Expected a foundation_approval response.");
+      }
+      if (response.decision === "approve") {
+        const unit = state.activeUnits[0];
+        if (!state.draftSha || !unit) {
+          throw new Error("No staged Foundation draft to approve.");
+        }
+        const worktree = await openReconciledWorktree(state, state.draftSha);
+        const approvedStep = `${unit.draftStep}-approved`;
+        const approvedRef = draftRef(state, approvedStep);
+        const approvedDraftSha = await stageApprovedFoundation({
+          worktree,
+          storyRoot: state.storyRoot,
+          commitSha: state.commitSha,
+          threadId: state.threadId,
+          prompt,
+          acceptedDecisionIds: response.acceptedDecisionIds,
+          approvedRef,
+          objective: unit.objective,
+          novelteaBinary: options.novelteaBinary,
+        });
+        return new Command({
+          goto: "commit_checkpoint",
+          update: {
+            draftSha: approvedDraftSha,
+            draftRefs: [...new Set([...state.draftRefs, approvedRef])],
+            activeUnits: [{ ...unit, draftStep: approvedStep }],
+            pendingAuthorPrompt: null,
+            authorResponses,
+          },
+        });
+      }
+      return new Command({
+        goto: "intake_and_plan",
+        update: { pendingAuthorPrompt: null, authorResponses },
+      });
+    }
+
+    if (response.kind !== "question_set") {
+      throw new Error("Expected a question_set response.");
+    }
+    return new Command({
+      goto: "intake_and_plan",
+      update: {
+        pendingAuthorPrompt: null,
+        authorResponses,
+        requireFoundationApproval: response.delegateFoundationApproval
+          ? false
+          : state.requireFoundationApproval,
+      },
+    });
+  }
+
   async function authorUnit(state: TurnState) {
     const unit = state.activeUnits[0];
     if (!unit) throw new Error("No Work unit was dispatched.");
-    const worktree = await openThreadWorktree(state.storyRoot);
-    await worktree.assertHead(state.branchRef, state.commitSha);
-    await worktree.reconcile(state.draftSha ?? state.commitSha, state.threadId);
+    const baselineSha = state.draftSha ?? state.commitSha;
+    const worktree = await openReconciledWorktree(state, baselineSha);
     const { workspace, inventory } = await piWorkspace(state);
     const skillNames = new Set<NovelTeaSkillName>(["nt-catalog", ...unit.skills]);
     const writerSessionId = randomUUID();
+    const authorPrompts: QuestionSetPrompt[] = [];
     const usage = await runPi(state, {
       role: "author", sessionId: writerSessionId,
       skills: [...skillNames].map((name) => inventory.get(name)),
-      tools: createPiWorkspaceTools(workspace, { profile: "writer" }),
-      prompt: `Turn objective: ${state.objective}\nWork unit: ${unit.objective}\n` +
-        "Use the supplied tools and skills to edit canonical draft records in /story. Stay within the Work unit objective.",
+      tools: [
+        ...createPiWorkspaceTools(workspace, { profile: "writer" }),
+        createAskAuthorTool((prompt) => { authorPrompts.push(prompt); }),
+      ],
+      prompt: `Turn objective: ${state.objective}\nWork unit: ${unit.objective}${formatAuthorContext(state.authorResponses)}\n` +
+        "Use the supplied tools and skills to edit canonical draft records in /story. Stay within the Work unit objective, or call ask_author without making writes if blocked on author direction.",
     });
     await worktree.assertHead(state.branchRef, state.commitSha);
+    if (authorPrompts.length > 0) {
+      if (authorPrompts.length !== 1) {
+        throw new Error("Author may emit at most one ask_author Question set per Work unit.");
+      }
+      if (!(await worktree.matchesTree(baselineSha))) {
+        throw new Error("Author cannot call ask_author after modifying Story files.");
+      }
+      return {
+        pendingAuthorPrompt: authorPrompts[0]!,
+        activeUnits: [],
+        writerSessionId: null,
+        usage,
+      };
+    }
+    const ref = draftRef(state, unit.draftStep);
     const draftSha = await worktree.snapshotDraft({
-      baseSha: state.commitSha, ref: draftRef(state, unit.draftStep), threadId: state.threadId, objective: unit.objective,
+      baseSha: state.commitSha, ref, threadId: state.threadId, objective: unit.objective,
     });
-    return { draftSha, writerSessionId, usage };
+    return {
+      draftSha,
+      draftRefs: [...new Set([...state.draftRefs, ref])],
+      writerSessionId,
+      usage,
+    };
   }
 
   async function mergeAndValidate(state: TurnState) {
     if (!state.draftSha) throw new Error("No staged draft to validate.");
-    const worktree = await openThreadWorktree(state.storyRoot);
-    await worktree.assertHead(state.branchRef, state.commitSha);
-    await worktree.reconcile(state.draftSha, state.threadId);
+    await openReconciledWorktree(state, state.draftSha);
     const workspace = await createLocalWorkspaceBackend({
       storyRoot: state.storyRoot, novelteaBinary: options.novelteaBinary,
     });
@@ -207,6 +350,20 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       subcommand: "validate", args: ["--base", state.commitSha, "--summary", "--readiness"],
     });
     if (validation.exitCode !== 0) throw new Error(`Draft validation failed: ${validation.output}`);
+    if (!state.storyHasFoundation && state.requireFoundationApproval) {
+      const foundation = await inspectFoundationRecord(workspace);
+      return {
+        pendingAuthorPrompt: {
+          kind: "foundation_approval" as const,
+          summary: `Approve Creative Direction "${foundation.title}" (${foundation.id}) before committing.`,
+          draftSha: state.draftSha,
+          foundationPath: foundation.path,
+          foundationId: foundation.id,
+          foundationTitle: foundation.title,
+          decisions: [...foundation.decisions],
+        },
+      };
+    }
     return {};
   }
 
@@ -218,25 +375,37 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     const worktree = await openThreadWorktree(state.storyRoot);
     await worktree.checkpoint({
       branchRef: state.branchRef, commitSha: state.commitSha, threadId: state.threadId,
-      draftRef: draftRef(state, unit.draftStep), draftSha,
+      draftRef: draftRef(state, unit.draftStep), draftSha, pruneDraftRefs: state.draftRefs,
     });
     return {
-      commitSha: draftSha, draftSha: null, writerSessionId: null, reviewRound: 0,
-      validationRetryCount: 0, activeUnits: [],
+      commitSha: draftSha, draftSha: null, draftRefs: [], storyHasFoundation: true,
+      writerSessionId: null, reviewRound: 0, validationRetryCount: 0, activeUnits: [],
       plan: plan.map((unit, index): PlanUnit => index === completed ? { ...unit, status: "committed" } : unit),
     };
   }
 
   return new StateGraph({ stateSchema: GraphState, input: TurnInput, output: Turn })
     .addNode("intake_and_plan", intakeAndPlan)
+    .addNode("await_author", awaitAuthor, { ends: ["intake_and_plan", "commit_checkpoint"] })
     .addNode("author_unit", authorUnit)
     .addNode("merge_and_validate", mergeAndValidate)
     .addNode("commit_checkpoint", commitCheckpoint)
     .addEdge(START, "intake_and_plan")
-    .addConditionalEdges("intake_and_plan", (state) => state.activeUnits.length ? "author_unit" : END,
-      ["author_unit", END])
-    .addEdge("author_unit", "merge_and_validate")
-    .addEdge("merge_and_validate", "commit_checkpoint")
+    .addConditionalEdges(
+      "intake_and_plan",
+      (state) => state.pendingAuthorPrompt ? "await_author" : state.activeUnits.length ? "author_unit" : END,
+      ["await_author", "author_unit", END],
+    )
+    .addConditionalEdges(
+      "author_unit",
+      (state) => state.pendingAuthorPrompt ? "await_author" : "merge_and_validate",
+      ["await_author", "merge_and_validate"],
+    )
+    .addConditionalEdges(
+      "merge_and_validate",
+      (state) => state.pendingAuthorPrompt ? "await_author" : "commit_checkpoint",
+      ["await_author", "commit_checkpoint"],
+    )
     .addEdge("commit_checkpoint", "intake_and_plan")
     .compile({ checkpointer });
 }
@@ -251,22 +420,62 @@ export class StoryEngine {
     this.graph = compileTurnGraph(options, this.#checkpointer);
   }
 
-  async startTurn(input: StartTurnInput): Promise<TurnState> {
-    const parsed = startTurnSchema.parse(input);
-    const thread_id = JSON.stringify([parsed.ownerId, parsed.threadId]);
-    const storyRoot = await realpath(parsed.storyRoot);
+  async #withLocks<T>(thread_id: string, storyRoot: string, fn: () => Promise<T>): Promise<T> {
     if (this.#running.has(thread_id) || this.#running.has(storyRoot)) {
       throw new Error("A Turn is already running for this Thread or worktree.");
     }
     this.#running.add(thread_id);
     this.#running.add(storyRoot);
     try {
+      return await fn();
+    } finally {
+      this.#running.delete(thread_id);
+      this.#running.delete(storyRoot);
+    }
+  }
+
+  async startTurn(input: StartTurnInput): Promise<TurnState> {
+    const parsed = startTurnSchema.parse(input);
+    const thread_id = threadCheckpointKey(parsed.ownerId, parsed.threadId);
+    const storyRoot = await realpath(parsed.storyRoot);
+    return this.#withLocks(thread_id, storyRoot, async () => {
+      const existing = await this.graph.getState({ configurable: { thread_id } });
+      if (existing.next.includes("await_author")) {
+        throw new Error("Thread is paused waiting for author input; call resumeTurn.");
+      }
       return await this.graph.invoke({ turn: { ...parsed, storyRoot } }, {
+        configurable: { thread_id }, durability: "sync",
+      });
+    });
+  }
+
+  async resumeTurn(input: ResumeTurnInput): Promise<TurnState> {
+    const { ownerId, threadId } = threadKeySchema.parse(input);
+    const thread_id = threadCheckpointKey(ownerId, threadId);
+    if (this.#running.has(thread_id)) {
+      throw new Error("A Turn is already running for this Thread or worktree.");
+    }
+    this.#running.add(thread_id);
+    let storyRoot: string | null = null;
+    try {
+      const snapshot = await this.graph.getState({ configurable: { thread_id } });
+      const prompt = snapshot.values?.pendingAuthorPrompt ?? null;
+      if (!snapshot.next.includes("await_author") || !prompt || !snapshot.values?.storyRoot) {
+        throw new Error("Thread is not paused waiting for author input.");
+      }
+      const response = parseAuthorResponse(prompt, input.response);
+      storyRoot = await realpath(snapshot.values.storyRoot);
+      if (this.#running.has(storyRoot)) {
+        storyRoot = null;
+        throw new Error("A Turn is already running for this Thread or worktree.");
+      }
+      this.#running.add(storyRoot);
+      return await this.graph.invoke(new Command({ resume: response }), {
         configurable: { thread_id }, durability: "sync",
       });
     } finally {
       this.#running.delete(thread_id);
-      this.#running.delete(storyRoot);
+      if (storyRoot) this.#running.delete(storyRoot);
     }
   }
 

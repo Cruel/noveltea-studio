@@ -30,12 +30,28 @@ export {
   StoryEngine,
   type StoryEngineOptions,
   type StartTurnInput,
+  type ResumeTurnInput,
   type TurnState,
   type PlanUnit,
   type UnitDispatch,
   type AuthorPrompt,
+  type AuthorResponse,
+  type AuthorResponseInput,
+  type AuthorExchange,
   type ReviewFeedback,
 } from "./story-engine.js";
+export type {
+  AuthorQuestion,
+  AuthorQuestionOption,
+  CreativeDecisionSummary,
+  FoundationApprovalPrompt,
+  FoundationApprovalResponse,
+  FoundationApprovalResponseInput,
+  QuestionAnswer,
+  QuestionSetPrompt,
+  QuestionSetResponse,
+  QuestionSetResponseInput,
+} from "./author-prompt.js";
 export type { PiRole, PiRoleConfig, PiRoleConfigs, PiRunRequest, PiRuntimeProvider } from "./pi-runtime.js";
 export type {
   DeleteFileParams,

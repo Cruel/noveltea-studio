@@ -1,0 +1,260 @@
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { z } from "zod";
+
+export const authorQuestionOptionSchema = z.object({
+  id: z.string().trim().min(1),
+  label: z.string().trim().min(1),
+  description: z.string().trim().min(1).optional(),
+});
+
+export const authorQuestionSchema = z
+  .object({
+    id: z.string().trim().min(1),
+    prompt: z.string().trim().min(1),
+    options: z.array(authorQuestionOptionSchema).default([]),
+    allowFreeText: z.boolean().default(true),
+    allowDelegation: z.boolean().default(true),
+    recommendedOptionId: z.string().trim().min(1).optional(),
+    recommendation: z.string().trim().min(1).optional(),
+  })
+  .superRefine((question, ctx) => {
+    const optionIds = new Set<string>();
+    for (const option of question.options) {
+      if (optionIds.has(option.id)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Duplicate option id "${option.id}" in question "${question.id}".`,
+        });
+      }
+      optionIds.add(option.id);
+    }
+    if (question.recommendedOptionId && !optionIds.has(question.recommendedOptionId)) {
+      ctx.addIssue({
+        code: "custom",
+        message: `recommendedOptionId "${question.recommendedOptionId}" does not match any option in question "${question.id}".`,
+      });
+    }
+    if (question.options.length === 0 && !question.allowFreeText && !question.allowDelegation) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Question "${question.id}" must allow options, free text, or delegation.`,
+      });
+    }
+  });
+
+export const askAuthorToolSchema = z
+  .object({
+    summary: z.string().trim().min(1).optional(),
+    questions: z.array(authorQuestionSchema).min(1),
+    allowDelegateRemaining: z.boolean().default(true),
+  })
+  .superRefine((set, ctx) => {
+    const ids = new Set<string>();
+    for (const question of set.questions) {
+      if (ids.has(question.id)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Duplicate question id "${question.id}".`,
+        });
+      }
+      ids.add(question.id);
+    }
+  });
+
+export type AuthorQuestionOption = z.infer<typeof authorQuestionOptionSchema>;
+export type AuthorQuestion = z.infer<typeof authorQuestionSchema>;
+
+export interface QuestionSetPrompt {
+  kind: "question_set";
+  summary?: string;
+  questions: AuthorQuestion[];
+  allowDelegateRemaining: boolean;
+}
+
+export interface CreativeDecisionSummary {
+  id: string;
+  statement: string;
+  origin: "user" | "agent";
+  authority: "user-protected" | "delegated";
+}
+
+export interface FoundationApprovalPrompt {
+  kind: "foundation_approval";
+  summary: string;
+  draftSha: string;
+  foundationPath: string;
+  foundationId: string;
+  foundationTitle: string;
+  decisions: CreativeDecisionSummary[];
+}
+
+export type AuthorPrompt = QuestionSetPrompt | FoundationApprovalPrompt;
+
+export const questionAnswerSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("option"),
+    questionId: z.string().trim().min(1),
+    optionId: z.string().trim().min(1),
+    note: z.string().trim().min(1).optional(),
+  }),
+  z.object({
+    kind: z.literal("free_text"),
+    questionId: z.string().trim().min(1),
+    text: z.string().trim().min(1),
+  }),
+  z.object({
+    kind: z.literal("delegate"),
+    questionId: z.string().trim().min(1),
+  }),
+]);
+
+export const questionSetResponseSchema = z.object({
+  kind: z.literal("question_set"),
+  answers: z.array(questionAnswerSchema).default([]),
+  delegateRemaining: z.boolean().default(false),
+  delegateFoundationApproval: z.boolean().default(false),
+  note: z.string().trim().min(1).optional(),
+});
+
+export const foundationApprovalResponseSchema = z.discriminatedUnion("decision", [
+  z.object({
+    kind: z.literal("foundation_approval"),
+    decision: z.literal("approve"),
+    acceptedDecisionIds: z.array(z.string().trim().min(1)).default([]),
+    note: z.string().trim().min(1).optional(),
+  }),
+  z.object({
+    kind: z.literal("foundation_approval"),
+    decision: z.literal("revise"),
+    feedback: z.string().trim().min(1),
+  }),
+  z.object({
+    kind: z.literal("foundation_approval"),
+    decision: z.literal("reject"),
+    feedback: z.string().trim().min(1),
+  }),
+]);
+
+export type QuestionAnswer = z.infer<typeof questionAnswerSchema>;
+export type QuestionSetResponse = z.infer<typeof questionSetResponseSchema>;
+export type QuestionSetResponseInput = z.input<typeof questionSetResponseSchema>;
+export type FoundationApprovalResponse = z.infer<typeof foundationApprovalResponseSchema>;
+export type FoundationApprovalResponseInput = z.input<typeof foundationApprovalResponseSchema>;
+export type AuthorResponse = QuestionSetResponse | FoundationApprovalResponse;
+export type AuthorResponseInput = QuestionSetResponseInput | FoundationApprovalResponseInput;
+
+export interface AuthorExchange {
+  prompt: AuthorPrompt;
+  response: AuthorResponse;
+}
+
+export function parseAskAuthorPrompt(input: unknown): QuestionSetPrompt {
+  const parsed = askAuthorToolSchema.parse(input);
+  return {
+    kind: "question_set",
+    ...(parsed.summary ? { summary: parsed.summary } : {}),
+    questions: parsed.questions,
+    allowDelegateRemaining: parsed.allowDelegateRemaining,
+  };
+}
+
+export function createAskAuthorTool(
+  onPrompt: (prompt: QuestionSetPrompt) => Promise<void> | void,
+): ToolDefinition {
+  return {
+    name: "ask_author",
+    label: "ask_author",
+    description:
+      "Ask the author a bounded Question set with structured options, free-text input, optional recommendations, and Studio delegation.",
+    parameters: z.toJSONSchema(askAuthorToolSchema) as unknown as ToolDefinition["parameters"],
+    async execute(_id, args) {
+      const prompt = parseAskAuthorPrompt(args);
+      await onPrompt(prompt);
+      return { content: [{ type: "text", text: "Question set recorded." }], details: undefined };
+    },
+  };
+}
+
+export function responseSchemaForPrompt(prompt: AuthorPrompt) {
+  if (prompt.kind === "foundation_approval") {
+    return foundationApprovalResponseSchema.superRefine((response, ctx) => {
+      if (response.decision !== "approve") return;
+      const validIds = new Set(prompt.decisions.map((decision) => decision.id));
+      const seen = new Set<string>();
+      for (const id of response.acceptedDecisionIds) {
+        if (!validIds.has(id)) {
+          ctx.addIssue({
+            code: "custom",
+            message: `Unknown Creative Decision id "${id}" in acceptedDecisionIds.`,
+          });
+        } else if (seen.has(id)) {
+          ctx.addIssue({
+            code: "custom",
+            message: `Duplicate Creative Decision id "${id}" in acceptedDecisionIds.`,
+          });
+        }
+        seen.add(id);
+      }
+    });
+  }
+  return questionSetResponseSchema.superRefine((response, ctx) => {
+    const byId = new Map(prompt.questions.map((question) => [question.id, question]));
+    const answered = new Set<string>();
+    for (const answer of response.answers) {
+      const question = byId.get(answer.questionId);
+      if (!question) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Unknown questionId "${answer.questionId}".`,
+        });
+        continue;
+      }
+      if (answered.has(answer.questionId)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Duplicate answer for questionId "${answer.questionId}".`,
+        });
+        continue;
+      }
+      answered.add(answer.questionId);
+      if (answer.kind === "option") {
+        if (!question.options.some((option) => option.id === answer.optionId)) {
+          ctx.addIssue({
+            code: "custom",
+            message: `Unknown optionId "${answer.optionId}" for question "${answer.questionId}".`,
+          });
+        }
+      } else if (answer.kind === "free_text" && !question.allowFreeText) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Free-text answers are not allowed for question "${answer.questionId}".`,
+        });
+      } else if (answer.kind === "delegate" && !question.allowDelegation) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Studio delegation is not allowed for question "${answer.questionId}".`,
+        });
+      }
+    }
+    if (response.delegateRemaining) {
+      if (!prompt.allowDelegateRemaining) {
+        ctx.addIssue({
+          code: "custom",
+          message: "Delegating remaining questions is not allowed for this Question set.",
+        });
+      }
+      for (const question of prompt.questions) {
+        if (!answered.has(question.id) && !question.allowDelegation) {
+          ctx.addIssue({
+            code: "custom",
+            message: `Question "${question.id}" cannot be delegated via delegateRemaining.`,
+          });
+        }
+      }
+    }
+  });
+}
+
+export function parseAuthorResponse(prompt: AuthorPrompt, input: unknown): AuthorResponse {
+  return responseSchemaForPrompt(prompt).parse(input);
+}

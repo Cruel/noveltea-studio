@@ -76,8 +76,18 @@ export async function openThreadWorktree(storyRoot: string) {
     if (!(await matchesTree(expectedSha))) throw new Error("Could not restore the Thread checkpoint tree.");
   }
 
+  async function deleteRefCommands(refs: readonly string[], excludeRef?: string): Promise<string[]> {
+    const commands: string[] = [];
+    for (const ref of new Set(refs)) {
+      if (ref === excludeRef) continue;
+      const sha = await readRef(ref);
+      if (sha) commands.push(`delete ${ref} ${sha}`);
+    }
+    return commands;
+  }
+
   return {
-    head, assertHead, assertClean, reconcile,
+    head, assertHead, assertClean, matchesTree, reconcile,
     async snapshotDraft({ baseSha, ref, threadId, objective }: {
       baseSha: string; ref: string; threadId: string; objective: string;
     }) {
@@ -92,8 +102,17 @@ export async function openThreadWorktree(storyRoot: string) {
       }
       return sha;
     },
-    async checkpoint({ branchRef, commitSha, draftRef, draftSha, threadId }: {
-      branchRef: string; commitSha: string; draftRef: string; draftSha: string; threadId: string;
+    async discardDrafts(refs: readonly string[]) {
+      const commands = await deleteRefCommands(refs);
+      if (commands.length > 0) await updateRefs(...commands);
+    },
+    async checkpoint({ branchRef, commitSha, draftRef, draftSha, threadId, pruneDraftRefs = [] }: {
+      branchRef: string;
+      commitSha: string;
+      draftRef: string;
+      draftSha: string;
+      threadId: string;
+      pruneDraftRefs?: readonly string[];
     }) {
       if (await git("rev-list", "--parents", "-n", "1", draftSha) !== `${draftSha} ${commitSha}`) {
         throw new Error("Draft is not a direct child of the expected Thread checkpoint.");
@@ -108,8 +127,13 @@ export async function openThreadWorktree(storyRoot: string) {
       if (await git("rev-parse", "--verify", draftRef) !== draftSha) {
         throw new Error("Draft ref no longer points to the verified draft.");
       }
+      const commands = [
+        `update ${branchRef} ${draftSha} ${commitSha}`,
+        `delete ${draftRef} ${draftSha}`,
+        ...await deleteRefCommands(pruneDraftRefs, draftRef),
+      ];
       // Promote the verified commit object: the index already contains its tree.
-      await updateRefs(`update ${branchRef} ${draftSha} ${commitSha}`, `delete ${draftRef} ${draftSha}`);
+      await updateRefs(...commands);
     },
   };
 }
