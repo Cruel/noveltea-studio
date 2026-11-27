@@ -140,7 +140,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     const state = start ? await initialTurnState(start) : input;
     const worktree = await openThreadWorktree(state.storyRoot);
     await worktree.assertHead(state.branchRef, state.commitSha);
-    await worktree.assertClean();
+    await worktree.reconcile(state.draftSha ?? state.commitSha, state.threadId);
     const { workspace, inventory } = await piWorkspace(state);
     const [readiness, metrics] = await Promise.all([
       workspace.novelteaNarrative({ subcommand: "validate", args: ["--summary", "--readiness"] }),
@@ -177,7 +177,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     if (!unit) throw new Error("No Work unit was dispatched.");
     const worktree = await openThreadWorktree(state.storyRoot);
     await worktree.assertHead(state.branchRef, state.commitSha);
-    await worktree.assertClean();
+    await worktree.reconcile(state.draftSha ?? state.commitSha, state.threadId);
     const { workspace, inventory } = await piWorkspace(state);
     const skillNames = new Set<NovelTeaSkillName>(["nt-catalog", ...unit.skills]);
     const writerSessionId = randomUUID();
@@ -197,7 +197,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     if (!state.draftSha) throw new Error("No staged draft to validate.");
     const worktree = await openThreadWorktree(state.storyRoot);
     await worktree.assertHead(state.branchRef, state.commitSha);
-    await worktree.reconcileDraft(state.draftSha);
+    await worktree.reconcile(state.draftSha, state.threadId);
     const workspace = await createLocalWorkspaceBackend({
       storyRoot: state.storyRoot, novelteaBinary: options.novelteaBinary,
     });
@@ -214,7 +214,10 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     const completed = plan.findIndex((unit) => unit.status === "pending");
     if (completed < 0) throw new Error("The verified Work unit is missing from the Turn plan.");
     const worktree = await openThreadWorktree(state.storyRoot);
-    await worktree.checkpoint({ branchRef: state.branchRef, commitSha: state.commitSha, draftRef: draftRef(state, writerSessionId), draftSha });
+    await worktree.checkpoint({
+      branchRef: state.branchRef, commitSha: state.commitSha, threadId: state.threadId,
+      draftRef: draftRef(state, writerSessionId), draftSha,
+    });
     return {
       commitSha: draftSha, draftSha: null, writerSessionId: null, reviewRound: 0,
       validationRetryCount: 0, activeUnits: [],
@@ -256,7 +259,9 @@ export class StoryEngine {
     this.#running.add(thread_id);
     this.#running.add(storyRoot);
     try {
-      return await this.graph.invoke({ turn: { ...parsed, storyRoot } }, { configurable: { thread_id } });
+      return await this.graph.invoke({ turn: { ...parsed, storyRoot } }, {
+        configurable: { thread_id }, durability: "sync",
+      });
     } finally {
       this.#running.delete(thread_id);
       this.#running.delete(storyRoot);

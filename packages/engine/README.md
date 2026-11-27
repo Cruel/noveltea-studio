@@ -23,6 +23,10 @@ try {
 
 The runtime receives the selected role settings, an engine-assigned Pi session ID, host-resolved skills, and the only tools it should expose. Each Work unit gets a fresh writer session. A batch proposes an ordered plan and dispatches its first Work unit; the planner reassesses the remaining plan after each checkpoint. The engine calls the native `noveltea` CLI on `PATH` (or `novelteaBinary`) and won't promote a draft if validation exits nonzero. Failed validation leaves its hidden ref and checkpoint intact. `ask_author` returns a pending question without writing to Git; interrupt/resume and Foundation approval are follow-up work, as are Editorial review and the built-in live Pi adapter.
 
+## Crash recovery
+
+Reopen the same SQLite database and replay the saved graph run with `engine.graph.invoke(null, { configurable: { thread_id: JSON.stringify([ownerId, threadId]) }, durability: "sync" })`. Do not start a new Turn to replay an interrupted one. The engine preserves unexpected Git-visible edits on a `refs/noveltea/rescue/<threadId>/...` ref before restoring the saved tree. If Git already promoted the expected draft, replay adopts that commit rather than creating another. A new Turn still requires a clean worktree.
+
 ## LangGraph Studio
 
 From the repository root, set `NOVELTEA_STUDIO_CONFIG` to the path of a local module whose default export is `StoryEngineOptions` (including a runtime). Then run:

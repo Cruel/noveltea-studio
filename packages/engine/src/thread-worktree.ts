@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { promisify } from "node:util";
 
@@ -32,39 +33,48 @@ export async function openThreadWorktree(storyRoot: string) {
     }
   }
 
-  async function assertDraftTree(draftSha: string) {
-    const tree = await git("rev-parse", "--verify", `${draftSha}^{tree}`);
-    if (await git("write-tree") !== tree ||
-        await git("diff", "--name-only", "--") ||
-        await git("ls-files", "--others", "--exclude-standard")) {
-      throw new Error("Thread worktree no longer matches the staged draft.");
+  async function matchesTree(commitSha: string) {
+    const tree = await git("rev-parse", "--verify", `${commitSha}^{tree}`);
+    return await git("write-tree") === tree &&
+      !(await git("diff", "--name-only", "--")) &&
+      !(await git("ls-files", "--others", "--exclude-standard"));
+  }
+
+  async function snapshot(parentSha: string, ref: string, message: string) {
+    await git("add", "-A", "--", ".");
+    const sha = await git("commit-tree", await git("write-tree"), "-p", parentSha, "-m", message);
+    await git("update-ref", ref, sha, "");
+    return sha;
+  }
+
+  async function reconcile(expectedSha: string, threadId: string) {
+    if (await matchesTree(expectedSha)) return;
+    if (await git("status", "--porcelain=v1", "--untracked-files=all")) {
+      await snapshot(expectedSha, `refs/noveltea/rescue/${threadId}/${randomUUID()}`, "Rescue interrupted Story edits");
     }
+    // The rescue stages new files too, so read-tree can remove them when
+    // restoring the checkpoint. It updates the index and worktree, not HEAD.
+    await git("read-tree", "--reset", "-u", expectedSha);
+    if (!(await matchesTree(expectedSha))) throw new Error("Could not restore the Thread checkpoint tree.");
   }
 
   return {
-    head, assertHead, assertClean,
-    async snapshot(commitSha: string, draftRef: string, objective: string) {
-      await git("add", "-A", "--", ".");
-      const draftSha = await git("commit-tree", await git("write-tree"), "-p", commitSha, "-m", objective);
-      await git("update-ref", draftRef, draftSha, "");
-      return draftSha;
-    },
-    async reconcileDraft(draftSha: string) {
-      // The writer normally leaves this exact tree staged. Restore it if the
-      // worktree is clean, but never overwrite unexpected changes.
-      if (!(await git("status", "--porcelain=v1", "--untracked-files=all"))) {
-        await git("read-tree", "--reset", "-u", draftSha);
-      }
-      await assertDraftTree(draftSha);
-    },
-    async checkpoint({ branchRef, commitSha, draftRef, draftSha }: {
-      branchRef: string; commitSha: string; draftRef: string; draftSha: string;
+    head, assertHead, assertClean, snapshot, reconcile,
+    async checkpoint({ branchRef, commitSha, draftRef, draftSha, threadId }: {
+      branchRef: string; commitSha: string; draftRef: string; draftSha: string; threadId: string;
     }) {
-      await assertHead(branchRef, commitSha);
-      await assertDraftTree(draftSha);
-      if (await git("rev-parse", "--verify", draftRef) !== draftSha ||
-          await git("rev-list", "--parents", "-n", "1", draftSha) !== `${draftSha} ${commitSha}`) {
-        throw new Error("Draft ref no longer points to the expected direct child of Thread HEAD.");
+      if (await git("rev-list", "--parents", "-n", "1", draftSha) !== `${draftSha} ${commitSha}`) {
+        throw new Error("Draft is not a direct child of the expected Thread checkpoint.");
+      }
+      const actual = await head();
+      if (actual.branchRef !== branchRef || (actual.commitSha !== commitSha && actual.commitSha !== draftSha)) {
+        throw new Error("Thread HEAD no longer matches the Turn checkpoint.");
+      }
+      await reconcile(draftSha, threadId);
+      // The Git transaction may have completed before LangGraph saved this node's result.
+      if (actual.commitSha === draftSha) return;
+      if (await git("rev-parse", "--verify", draftRef) !== draftSha) {
+        throw new Error("Draft ref no longer points to the verified draft.");
       }
       // Promote the verified commit object: the index already contains its tree.
       const transaction = exec("git", ["update-ref", "--stdin"], { cwd });

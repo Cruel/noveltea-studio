@@ -192,3 +192,60 @@ test("ask_author returns a structured pending question without editing the Threa
   assert.equal(f.git("rev-parse", "HEAD"), f.base);
   assert.equal(f.git("status", "--porcelain"), "");
 });
+
+test("replaying commit_checkpoint adopts an already-promoted draft without another commit", async (t) => {
+  const f = await fixture(t);
+  const runtime = scripted(dispatch(turn.objective), async (request) => {
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+  }, complete);
+  const config = { configurable: { thread_id: "promotion-replay" } };
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  try {
+    const staged = await engine.graph.invoke({ turn: { ...turn, storyRoot: f.storyRoot } }, {
+      ...config, interruptBefore: ["commit_checkpoint"],
+    });
+    assert.ok(staged.draftSha);
+    const ref = f.git("for-each-ref", "--format=%(refname)", `refs/noveltea/drafts/${turn.threadId}`);
+    // Simulate the completed Git transaction whose LangGraph result was lost.
+    f.git("update-ref", "refs/heads/thread", staged.draftSha, f.base);
+    f.git("update-ref", "-d", ref, staged.draftSha);
+  } finally {
+    engine.close();
+  }
+  const reopened = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => reopened.close());
+  const state = await reopened.graph.invoke(null, config);
+  assert.equal(state.commitSha, f.git("rev-parse", "HEAD"));
+  assert.equal(state.draftSha, null);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
+  assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("restarting an interrupted writer rescues its partial edits before re-running the Work unit", async (t) => {
+  const f = await fixture(t);
+  const runtime = scripted(dispatch(turn.objective), async (request) => {
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "partial" });
+    await tool(request, "write", { path: "characters/partial.md", content: "Unfinished Character" });
+    throw new Error("Writer interrupted");
+  }, async (request) => {
+    assert.equal(f.git("status", "--porcelain"), "");
+    const rescue = f.git("for-each-ref", "--format=%(objectname)", "refs/noveltea/rescue");
+    assert.equal(f.git("rev-parse", `${rescue}^`), f.base);
+    assert.match(f.git("show", `${rescue}:characters/mara.md`), /watches the partial/);
+    assert.equal(f.git("show", `${rescue}:characters/partial.md`), "Unfinished Character");
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+  }, complete);
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  try {
+    await assert.rejects(engine.startTurn({ ...turn, storyRoot: f.storyRoot }), /Writer interrupted/);
+    assert.equal(f.git("rev-parse", "HEAD"), f.base);
+  } finally {
+    engine.close();
+  }
+  const reopened = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => reopened.close());
+  const state = await reopened.graph.invoke(null, { configurable: { thread_id: JSON.stringify([turn.ownerId, turn.threadId]) } });
+  assert.equal(state.commitSha, f.git("rev-parse", "HEAD"));
+  assert.equal(f.git("status", "--porcelain"), "");
+});
