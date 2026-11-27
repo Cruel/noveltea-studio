@@ -26,6 +26,17 @@ export {
   type NovelTeaSkillName,
   type ResolveInstalledSkillsOptions,
 } from "./skills.js";
+export {
+  StoryEngine,
+  type StoryEngineOptions,
+  type StartTurnInput,
+  type TurnState,
+  type PlanUnit,
+  type UnitDispatch,
+  type AuthorPrompt,
+  type ReviewFeedback,
+} from "./story-engine.js";
+export type { PiRole, PiRoleConfig, PiRoleConfigs, PiRunRequest, PiRuntimeProvider } from "./pi-runtime.js";
 export type {
   DeleteFileParams,
   DeleteFileResult,
