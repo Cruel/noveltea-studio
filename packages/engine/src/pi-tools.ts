@@ -1,6 +1,6 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
-import { formatGitStatusEntries } from "./local-git.js";
+import { formatGitStatusEntries } from "./git-status-format.js";
 import { NOVELTEA_NARRATIVE_SUBCOMMANDS } from "./noveltea-narrative.js";
 import type { WorkspaceToolBackend } from "./workspace-backend.js";
 

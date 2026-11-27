@@ -2,6 +2,7 @@ import { execFile as execFileCallback } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { promisify } from "node:util";
 import { assertSafeGitRef, isInsideRoot, truncateUtf8Bytes } from "./fs-utils.js";
+import { formatGitStatusEntries } from "./git-status-format.js";
 import { resolveConfinedPath, toPosixRelative } from "./path-confinement.js";
 import type {
   GitDiffParams,
@@ -12,21 +13,6 @@ import type {
 
 const execFile = promisify(execFileCallback);
 const GIT_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
-const UNSAFE_STATUS_PATH_CHARS = /[\x00-\x1f\x7f"\\]/;
-
-function formatStatusPath(filePath: string): string {
-  return UNSAFE_STATUS_PATH_CHARS.test(filePath) ? JSON.stringify(filePath) : filePath;
-}
-
-export function formatGitStatusEntries(entries: readonly GitStatusEntry[]): string {
-  return entries
-    .map((entry) =>
-      entry.originalPath
-        ? `${entry.status} ${formatStatusPath(entry.originalPath)} -> ${formatStatusPath(entry.path)}`
-        : `${entry.status} ${formatStatusPath(entry.path)}`,
-    )
-    .join("\n");
-}
 
 export interface LocalGitInspector {
   gitStatus(): Promise<GitStatusResult>;
