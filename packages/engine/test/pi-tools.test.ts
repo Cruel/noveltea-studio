@@ -176,6 +176,27 @@ test("Pi writer and read-only tools execute file, git, skill-read, attachedSourc
     });
     assert.match(narrativeText, /"success":true/);
 
+    // Oversized stderr from noveltea_narrative is bounded in the Pi tool output too
+    const noisyBinary = join(storyRoot, "..", "noisy-cli.mjs");
+    await writeFile(
+      noisyBinary,
+      `#!${process.execPath}\nprocess.stdout.write("A".repeat(400));\nprocess.stderr.write("B".repeat(5000));\nprocess.exit(1);\n`,
+      "utf8",
+    );
+    const { chmod } = await import("node:fs/promises");
+    await chmod(noisyBinary, 0o755);
+    const cappedBackend = await createLocalWorkspaceBackend({
+      storyRoot,
+      novelteaBinary: noisyBinary,
+      maxNarrativeOutputBytes: 512,
+    });
+    const cappedTools = createPiWorkspaceTools(cappedBackend, { profile: "read-only" });
+    const cappedText = await executeTool(cappedTools, "noveltea_narrative", {
+      subcommand: "validate",
+    });
+    assert.ok(Buffer.byteLength(cappedText, "utf8") < 900);
+    assert.match(cappedText, /output truncated/i);
+
     // Confirm packages/engine has zero Web/HTTP, auth, or React dependencies (ADR 0006)
     const pkgJson = JSON.parse(
       await readFile(new URL("../package.json", import.meta.url), "utf8"),

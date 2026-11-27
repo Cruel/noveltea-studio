@@ -3,30 +3,6 @@ import { z } from "zod";
 import { NOVELTEA_NARRATIVE_SUBCOMMANDS } from "./noveltea-narrative.js";
 import type { WorkspaceToolBackend } from "./workspace-backend.js";
 
-export const WRITER_TOOL_NAMES = [
-  "read",
-  "write",
-  "edit",
-  "move",
-  "delete",
-  "grep",
-  "find",
-  "ls",
-  "git_status",
-  "git_diff",
-  "noveltea_narrative",
-] as const;
-
-export const READ_ONLY_TOOL_NAMES = [
-  "read",
-  "grep",
-  "find",
-  "ls",
-  "git_status",
-  "git_diff",
-  "noveltea_narrative",
-] as const;
-
 export type PiWorkspaceToolProfile = "writer" | "read-only";
 
 export interface CreatePiWorkspaceToolsOptions {
@@ -380,13 +356,55 @@ function createNovelteaNarrativeTool(backend: WorkspaceToolBackend): ToolDefinit
     async execute(_toolCallId, params) {
       const parsed = NovelteaNarrativeParamsSchema.parse(params);
       const res = await backend.novelteaNarrative(parsed);
-      if (res.stdout && res.stderr) {
-        return textResult(`${res.stdout}\n[stderr]\n${res.stderr}`);
-      }
-      return textResult(res.stdout || res.stderr || `noveltea exited with code ${res.exitCode}`);
+      return textResult(res.output || `noveltea exited with code ${res.exitCode}`);
     },
   };
 }
+
+const TOOL_FACTORIES = {
+  read: createReadTool,
+  write: createWriteTool,
+  edit: createEditTool,
+  move: createMoveTool,
+  delete: createDeleteTool,
+  grep: createGrepTool,
+  find: createFindTool,
+  ls: createLsTool,
+  git_status: createGitStatusTool,
+  git_diff: createGitDiffTool,
+  noveltea_narrative: createNovelteaNarrativeTool,
+} as const satisfies Record<string, (backend: WorkspaceToolBackend) => ToolDefinition>;
+
+type WorkspaceToolName = keyof typeof TOOL_FACTORIES;
+
+export const WRITER_TOOL_NAMES = [
+  "read",
+  "write",
+  "edit",
+  "move",
+  "delete",
+  "grep",
+  "find",
+  "ls",
+  "git_status",
+  "git_diff",
+  "noveltea_narrative",
+] as const satisfies readonly WorkspaceToolName[];
+
+export const READ_ONLY_TOOL_NAMES = [
+  "read",
+  "grep",
+  "find",
+  "ls",
+  "git_status",
+  "git_diff",
+  "noveltea_narrative",
+] as const satisfies readonly WorkspaceToolName[];
+
+const PROFILE_TOOL_NAMES: Record<PiWorkspaceToolProfile, readonly WorkspaceToolName[]> = {
+  writer: WRITER_TOOL_NAMES,
+  "read-only": READ_ONLY_TOOL_NAMES,
+};
 
 /**
  * Constructs the complete Pi agent tool surface for a WorkspaceToolBackend.
@@ -396,29 +414,5 @@ export function createPiWorkspaceTools(
   backend: WorkspaceToolBackend,
   options: CreatePiWorkspaceToolsOptions,
 ): ToolDefinition[] {
-  if (options.profile === "read-only") {
-    return [
-      createReadTool(backend),
-      createGrepTool(backend),
-      createFindTool(backend),
-      createLsTool(backend),
-      createGitStatusTool(backend),
-      createGitDiffTool(backend),
-      createNovelteaNarrativeTool(backend),
-    ];
-  }
-
-  return [
-    createReadTool(backend),
-    createWriteTool(backend),
-    createEditTool(backend),
-    createMoveTool(backend),
-    createDeleteTool(backend),
-    createGrepTool(backend),
-    createFindTool(backend),
-    createLsTool(backend),
-    createGitStatusTool(backend),
-    createGitDiffTool(backend),
-    createNovelteaNarrativeTool(backend),
-  ];
+  return PROFILE_TOOL_NAMES[options.profile].map((name) => TOOL_FACTORIES[name](backend));
 }

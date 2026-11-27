@@ -34,6 +34,7 @@ export interface NovelteaNarrativeResult {
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
+  readonly output: string;
   readonly truncated: boolean;
   readonly commandArgs: readonly string[];
 }
@@ -258,18 +259,52 @@ export async function runNovelteaNarrative(
     }
   }
 
-  const rawBytes = Buffer.byteLength(stdout, "utf8");
-  const capped = truncateUtf8Bytes(
-    stdout,
+  const combinedRaw = stdout && stderr ? `${stdout}\n[stderr]\n${stderr}` : stdout || stderr;
+  const combinedRawBytes = Buffer.byteLength(combinedRaw, "utf8");
+  const makeNotice = (rawSize: number) =>
+    `\n... [output truncated at ${maxOutputBytes} bytes (raw size ${rawSize} bytes); ` +
+    "re-run with --summary or --position <narrative-position-id> to keep output compact]";
+
+  if (combinedRawBytes <= maxOutputBytes) {
+    return {
+      exitCode,
+      stdout,
+      stderr,
+      output: combinedRaw,
+      truncated: false,
+      commandArgs,
+    };
+  }
+
+  const cappedOutput = truncateUtf8Bytes(
+    combinedRaw,
     maxOutputBytes,
-    `\n... [output truncated at ${maxOutputBytes} bytes (raw size ${rawBytes} bytes); ` +
-      "re-run with --summary or --position <narrative-position-id> to keep output compact]",
+    makeNotice(combinedRawBytes),
   );
+
+  let cappedStdout = stdout;
+  let cappedStderr = stderr;
+  if (!stderr) {
+    cappedStdout = cappedOutput.value;
+  } else if (!stdout) {
+    cappedStderr = cappedOutput.value;
+  } else {
+    const stdoutBytes = Buffer.byteLength(stdout, "utf8");
+    const stderrBytes = Buffer.byteLength(stderr, "utf8");
+    const stderrShare = Math.min(stderrBytes, Math.floor(maxOutputBytes / 2));
+    const stdoutBudget = Math.max(0, maxOutputBytes - stderrShare);
+    const actualStdoutBytes = Math.min(stdoutBytes, stdoutBudget);
+    const stderrBudget = Math.max(0, maxOutputBytes - actualStdoutBytes);
+    cappedStdout = truncateUtf8Bytes(stdout, stdoutBudget, makeNotice(stdoutBytes)).value;
+    cappedStderr = truncateUtf8Bytes(stderr, stderrBudget, makeNotice(stderrBytes)).value;
+  }
+
   return {
     exitCode,
-    stdout: capped.value,
-    stderr,
-    truncated: capped.truncated,
+    stdout: cappedStdout,
+    stderr: cappedStderr,
+    output: cappedOutput.value,
+    truncated: true,
     commandArgs,
   };
 }

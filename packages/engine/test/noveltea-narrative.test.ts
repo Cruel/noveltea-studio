@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
-import { cp, mkdtemp, rm } from "node:fs/promises";
+import { chmod, cp, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -204,5 +204,30 @@ test("runNovelteaNarrative truncates oversized full JSON responses with a compac
     assert.match(res.stdout, /--summary/);
     assert.match(res.stdout, /--position/);
     assert.ok(Buffer.byteLength(res.stdout, "utf8") < 1600);
+  });
+});
+
+test("runNovelteaNarrative enforces a single output byte budget across stdout and stderr", async () => {
+  await withTempStoryRepo(async ({ repoDir, storyRoot }) => {
+    const noisyBinary = join(repoDir, "noisy-noveltea.mjs");
+    await writeFile(
+      noisyBinary,
+      `#!${process.execPath}\n` +
+        `process.stdout.write("S".repeat(600));\n` +
+        `process.stderr.write("E".repeat(4000));\n` +
+        `process.exit(1);\n`,
+      "utf8",
+    );
+    await chmod(noisyBinary, 0o755);
+
+    const res = await runNovelteaNarrative(
+      { subcommand: "validate" },
+      { storyRoot, binary: noisyBinary, maxOutputBytes: 512 },
+    );
+    assert.equal(res.exitCode, 1);
+    assert.equal(res.truncated, true);
+    assert.ok(Buffer.byteLength(res.output, "utf8") < 900);
+    assert.ok(Buffer.byteLength(res.stderr, "utf8") < 900);
+    assert.match(res.output, /output truncated/i);
   });
 });

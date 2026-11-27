@@ -302,3 +302,106 @@ test("LocalWorkspaceToolBackend reports working-tree and commit-to-commit Story 
     await assert.rejects(() => backend.gitDiff({ baseSha: "main" }));
   });
 });
+
+test("LocalWorkspaceToolBackend rejects attachedSources overlapping or nested with storyRoot", async () => {
+  await withTempWorktree(async ({ repoDir, storyRoot }) => {
+    const nestedInsideStory = join(storyRoot, "nested-sources");
+    await mkdir(nestedInsideStory, { recursive: true });
+    const symlinkToStory = join(repoDir, "story-alias");
+    await symlink(storyRoot, symlinkToStory);
+
+    // Identical root
+    await assert.rejects(
+      () => createLocalWorkspaceBackend({ storyRoot, attachedSourcesRoot: storyRoot }),
+      /isolated|overlap|nested/i,
+    );
+    // attachedSources nested inside storyRoot
+    await assert.rejects(
+      () => createLocalWorkspaceBackend({ storyRoot, attachedSourcesRoot: nestedInsideStory }),
+      /isolated|overlap|nested/i,
+    );
+    // storyRoot nested inside attachedSources
+    await assert.rejects(
+      () => createLocalWorkspaceBackend({ storyRoot, attachedSourcesRoot: repoDir }),
+      /isolated|overlap|nested/i,
+    );
+    // Symlink alias resolving to storyRoot
+    await assert.rejects(
+      () => createLocalWorkspaceBackend({ storyRoot, attachedSourcesRoot: symlinkToStory }),
+      /isolated|overlap|nested/i,
+    );
+  });
+});
+
+test("LocalWorkspaceToolBackend enforces literal Git pathspecs in gitDiff", async () => {
+  await withTempWorktree(async ({ storyRoot, initialSha }) => {
+    const backend = await createLocalWorkspaceBackend({ storyRoot });
+
+    await backend.edit({
+      path: "characters/ada.md",
+      oldText: "Ada watches the pier.",
+      newText: "Ada watches the foghorn.",
+    });
+
+    // Exact literal path shows the diff
+    const exactDiff = await backend.gitDiff({
+      baseSha: initialSha,
+      path: "characters/ada.md",
+    });
+    assert.match(exactDiff.diff, /foghorn/);
+
+    // Glob / pathspec wildcards must be treated literally and not match characters/ada.md
+    const globDiff = await backend.gitDiff({
+      baseSha: initialSha,
+      path: "characters/*.md",
+    });
+    assert.equal(globDiff.diff.trim(), "");
+
+    const magicDiff = await backend.gitDiff({
+      baseSha: initialSha,
+      path: ":(glob)characters/*.md",
+    });
+    assert.equal(magicDiff.diff.trim(), "");
+  });
+});
+
+test("LocalWorkspaceToolBackend bounds grep and find traversal by maxFileCount and clamps result limits", async () => {
+  await withTempWorktree(async ({ storyRoot }) => {
+    // Seed 5 files directly in storyRoot (1 existing ada.md + 4 more)
+    for (const name of ["b.md", "c.md", "d.md", "e.md"]) {
+      await writeFile(join(storyRoot, "characters", name), `match-line ${name}\nmatch-line-2 ${name}\n`, "utf8");
+    }
+
+    const backend = await createLocalWorkspaceBackend({
+      storyRoot,
+      maxFileCount: 2,
+      maxGrepMatches: 3,
+      maxFindResults: 2,
+    });
+
+    // Traversal stops at maxFileCount=2 even when caller asks for a huge limit
+    const findRes = await backend.find({ maxResults: 9999 });
+    assert.equal(findRes.entries.length, 2);
+    assert.equal(findRes.truncated, true);
+
+    const grepCappedByFiles = await backend.grep({ pattern: "match-line", maxMatches: 9999 });
+    // Only 2 files visited (ada.md has 0 matches, b.md has 2 matches -> 2 matches total, truncated by file cap)
+    assert.equal(grepCappedByFiles.matches.length, 2);
+    assert.equal(grepCappedByFiles.truncated, true);
+
+    // With higher file count, caller maxMatches is still clamped to host maxGrepMatches=3
+    const matchCappedBackend = await createLocalWorkspaceBackend({
+      storyRoot,
+      maxFileCount: 20,
+      maxGrepMatches: 3,
+      maxFindResults: 2,
+    });
+    const grepClamped = await matchCappedBackend.grep({ pattern: "match-line", maxMatches: 9999 });
+    assert.equal(grepClamped.matches.length, 3);
+    assert.equal(grepClamped.truncated, true);
+
+    const findClamped = await matchCappedBackend.find({ maxResults: 9999 });
+    assert.equal(findClamped.entries.length, 2);
+    assert.equal(findClamped.truncated, true);
+  });
+});
