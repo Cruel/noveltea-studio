@@ -203,7 +203,8 @@ test("runNovelteaNarrative truncates oversized full JSON responses with a compac
     assert.equal(res.truncated, true);
     assert.match(res.stdout, /--summary/);
     assert.match(res.stdout, /--position/);
-    assert.ok(Buffer.byteLength(res.stdout, "utf8") < 1600);
+    assert.ok(Buffer.byteLength(res.stdout, "utf8") <= 1024);
+    assert.ok(Buffer.byteLength(res.output, "utf8") <= 1024);
   });
 });
 
@@ -226,8 +227,10 @@ test("runNovelteaNarrative enforces a single output byte budget across stdout an
     );
     assert.equal(res.exitCode, 1);
     assert.equal(res.truncated, true);
-    assert.ok(Buffer.byteLength(res.output, "utf8") < 900);
-    assert.ok(Buffer.byteLength(res.stderr, "utf8") < 900);
+    assert.ok(Buffer.byteLength(res.output, "utf8") <= 512);
+    assert.ok(
+      Buffer.byteLength(res.stdout, "utf8") + Buffer.byteLength(res.stderr, "utf8") <= 512,
+    );
     assert.match(res.output, /output truncated/i);
   });
 });

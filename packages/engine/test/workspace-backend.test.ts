@@ -405,3 +405,54 @@ test("LocalWorkspaceToolBackend bounds grep and find traversal by maxFileCount a
     assert.equal(findClamped.truncated, true);
   });
 });
+
+test("LocalWorkspaceToolBackend bounds traversal work across many empty directories via maxVisitedEntries", async () => {
+  await withTempWorktree(async ({ storyRoot }) => {
+    for (let i = 0; i < 30; i += 1) {
+      await mkdir(join(storyRoot, `empty-${String(i).padStart(2, "0")}`), { recursive: true });
+    }
+    await writeFile(join(storyRoot, "empty-29", "late.md"), "hidden late match\n", "utf8");
+
+    const backend = await createLocalWorkspaceBackend({
+      storyRoot,
+      maxFileCount: 50,
+      maxVisitedEntries: 10,
+    });
+
+    const findRes = await backend.find();
+    assert.equal(findRes.truncated, true);
+    assert.ok(!findRes.entries.includes("empty-29/late.md"));
+
+    const grepRes = await backend.grep({ pattern: "hidden late match" });
+    assert.equal(grepRes.truncated, true);
+    assert.equal(grepRes.matches.length, 0);
+  });
+});
+
+test("LocalWorkspaceToolBackend gitStatus handles filenames containing ' -> ' and true renames accurately", async () => {
+  await withTempWorktree(async ({ repoDir, storyRoot }) => {
+    const backend = await createLocalWorkspaceBackend({ storyRoot });
+
+    // Ordinary untracked file whose name literally contains " -> "
+    await backend.write({
+      path: "facts/alpha -> beta.md",
+      content: "Not a rename.\n",
+    });
+    // Actual Git rename of a tracked file
+    await execFile("git", ["mv", "story/characters/ada.md", "story/characters/ada-renamed.md"], {
+      cwd: repoDir,
+    });
+
+    const status = await backend.gitStatus();
+    assert.equal(status.clean, false);
+
+    const literalEntry = status.entries.find((e) => e.path === "facts/alpha -> beta.md");
+    assert.ok(literalEntry, `expected literal arrow filename entry in ${JSON.stringify(status.entries)}`);
+    assert.equal(literalEntry.originalPath, undefined);
+
+    const renameEntry = status.entries.find((e) => e.path === "characters/ada-renamed.md");
+    assert.ok(renameEntry, `expected rename entry in ${JSON.stringify(status.entries)}`);
+    assert.equal(renameEntry.originalPath, "characters/ada.md");
+    assert.match(renameEntry.status, /^R/);
+  });
+});

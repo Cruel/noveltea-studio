@@ -15,6 +15,17 @@ export function assertSafeGitRef(refValue: string, label: string): void {
   }
 }
 
+function sliceUtf8ToMaxBytes(buf: Buffer, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (buf.byteLength <= maxBytes) return buf.toString("utf8");
+  // Back off past UTF-8 continuation bytes (0b10xxxxxx) so we never split a code point
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
 export function truncateUtf8Bytes(
   text: string,
   maxBytes: number,
@@ -24,13 +35,18 @@ export function truncateUtf8Bytes(
   if (buf.byteLength <= maxBytes) {
     return { value: text, truncated: false, rawBytes: buf.byteLength };
   }
-  // Back off past UTF-8 continuation bytes (0b10xxxxxx) so we never split a code point
-  let end = maxBytes;
-  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
-    end -= 1;
+  const safeMax = Math.max(0, Math.floor(maxBytes));
+  const noticeBuf = Buffer.from(notice, "utf8");
+  if (noticeBuf.byteLength >= safeMax) {
+    return {
+      value: sliceUtf8ToMaxBytes(noticeBuf, safeMax),
+      truncated: true,
+      rawBytes: buf.byteLength,
+    };
   }
+  const payloadBudget = safeMax - noticeBuf.byteLength;
   return {
-    value: buf.subarray(0, end).toString("utf8") + notice,
+    value: sliceUtf8ToMaxBytes(buf, payloadBudget) + notice,
     truncated: true,
     rawBytes: buf.byteLength,
   };

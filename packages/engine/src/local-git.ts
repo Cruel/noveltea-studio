@@ -61,10 +61,9 @@ export function createLocalGitInspector(
         "git",
         [
           "--literal-pathspecs",
-          "-c",
-          "core.quotepath=false",
           "status",
           "--porcelain=v1",
+          "-z",
           "--untracked-files=all",
           "--",
           pathspec,
@@ -73,33 +72,38 @@ export function createLocalGitInspector(
       );
 
       const entries: GitStatusEntry[] = [];
-      for (const line of stdout.split("\n")) {
-        if (line.length < 4) continue;
-        const status = line.slice(0, 2);
-        const body = line.slice(3);
-        const arrowIdx = body.indexOf(" -> ");
-        if (arrowIdx !== -1) {
-          const originalPath = stripStoryPrefixFromGitPath(
-            body.slice(0, arrowIdx),
-            storyRelToGit,
-          );
-          const nextPath = stripStoryPrefixFromGitPath(
-            body.slice(arrowIdx + 4),
-            storyRelToGit,
-          );
+      const tokens = stdout.split("\0");
+      for (let i = 0; i < tokens.length; i += 1) {
+        const record = tokens[i];
+        if (!record || record.length < 4) continue;
+        const status = record.slice(0, 2);
+        const nextPath = stripStoryPrefixFromGitPath(record.slice(3), storyRelToGit);
+        const isRenameOrCopy =
+          status[0] === "R" ||
+          status[0] === "C" ||
+          status[1] === "R" ||
+          status[1] === "C";
+        if (isRenameOrCopy && i + 1 < tokens.length) {
+          i += 1;
+          const originalPath = stripStoryPrefixFromGitPath(tokens[i]!, storyRelToGit);
           entries.push({ status, path: nextPath, originalPath });
         } else {
-          entries.push({
-            status,
-            path: stripStoryPrefixFromGitPath(body, storyRelToGit),
-          });
+          entries.push({ status, path: nextPath });
         }
       }
+
+      const raw = entries
+        .map((e) =>
+          e.originalPath
+            ? `${e.status} ${e.originalPath} -> ${e.path}`
+            : `${e.status} ${e.path}`,
+        )
+        .join("\n");
 
       return {
         clean: entries.length === 0,
         entries,
-        raw: stdout.trimEnd(),
+        raw,
       };
     },
 

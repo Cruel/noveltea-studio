@@ -194,7 +194,7 @@ test("Pi writer and read-only tools execute file, git, skill-read, attachedSourc
     const cappedText = await executeTool(cappedTools, "noveltea_narrative", {
       subcommand: "validate",
     });
-    assert.ok(Buffer.byteLength(cappedText, "utf8") < 900);
+    assert.ok(Buffer.byteLength(cappedText, "utf8") <= 512);
     assert.match(cappedText, /output truncated/i);
 
     // Confirm packages/engine has zero Web/HTTP, auth, or React dependencies (ADR 0006)

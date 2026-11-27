@@ -54,6 +54,7 @@ export interface LocalWorkspaceBackendOptions {
   readonly novelteaBinary?: string;
   readonly maxFileBytes?: number;
   readonly maxFileCount?: number;
+  readonly maxVisitedEntries?: number;
   readonly maxReadLines?: number;
   readonly maxReadBytes?: number;
   readonly maxDiffBytes?: number;
@@ -64,6 +65,7 @@ export interface LocalWorkspaceBackendOptions {
 
 const DEFAULT_MAX_FILE_BYTES = 1024 * 1024;
 const DEFAULT_MAX_FILE_COUNT = 2_000;
+const DEFAULT_MAX_VISITED_ENTRIES = 10_000;
 const DEFAULT_MAX_READ_LINES = 500;
 const DEFAULT_MAX_READ_BYTES = 48 * 1024;
 const DEFAULT_MAX_DIFF_BYTES = 64 * 1024;
@@ -101,6 +103,7 @@ export async function createLocalWorkspaceBackend(
   const installedSkills = options.installedSkills ?? null;
   const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
   const maxFileCount = options.maxFileCount ?? DEFAULT_MAX_FILE_COUNT;
+  const maxVisitedEntries = options.maxVisitedEntries ?? DEFAULT_MAX_VISITED_ENTRIES;
   const maxReadLines = options.maxReadLines ?? DEFAULT_MAX_READ_LINES;
   const maxReadBytes = options.maxReadBytes ?? DEFAULT_MAX_READ_BYTES;
   const maxDiffBytes = options.maxDiffBytes ?? DEFAULT_MAX_DIFF_BYTES;
@@ -215,7 +218,10 @@ export async function createLocalWorkspaceBackend(
           throw new Error(`Cannot overwrite directory with file: ${resolved.relPath}`);
         }
       } else {
-        const existing = await collectRegularFiles(storyRootReal, storyRootReal, maxFileCount);
+        const existing = await collectRegularFiles(storyRootReal, storyRootReal, {
+          maxFiles: maxFileCount,
+          maxVisitedEntries,
+        });
         if (existing.capped || existing.files.length >= maxFileCount) {
           throw new Error(
             `Write exceeds max Story file count limit (${maxFileCount}): ${resolved.relPath}`,
@@ -352,7 +358,10 @@ export async function createLocalWorkspaceBackend(
       if (targetStat.isFile()) {
         files.push(resolved.relPath);
       } else if (targetStat.isDirectory()) {
-        const collected = await collectRegularFiles(rootReal, resolved.absPath, maxFileCount);
+        const collected = await collectRegularFiles(rootReal, resolved.absPath, {
+          maxFiles: maxFileCount,
+          maxVisitedEntries,
+        });
         files = collected.files;
         traversalCapped = collected.capped;
       }
@@ -403,7 +412,10 @@ export async function createLocalWorkspaceBackend(
       if (targetStat.isFile()) {
         allFiles.push(resolved.relPath);
       } else if (targetStat.isDirectory()) {
-        const collected = await collectRegularFiles(rootReal, resolved.absPath, maxFileCount);
+        const collected = await collectRegularFiles(rootReal, resolved.absPath, {
+          maxFiles: maxFileCount,
+          maxVisitedEntries,
+        });
         allFiles = collected.files;
         traversalCapped = collected.capped;
       }

@@ -12,6 +12,12 @@ export interface ResolvedConfinedPath {
 export interface CollectedFilesResult {
   readonly files: string[];
   readonly capped: boolean;
+  readonly visitedEntries: number;
+}
+
+export interface CollectRegularFilesLimits {
+  readonly maxFiles: number;
+  readonly maxVisitedEntries: number;
 }
 
 export function toPosixRelative(rootDir: string, targetPath: string): string {
@@ -148,14 +154,16 @@ export function matchesFindPattern(relPath: string, pattern: string): boolean {
 
 /**
  * Walks regular non-hidden files under `dirPath` without following symlinks,
- * stopping immediately once `maxFiles` files have been collected.
+ * stopping immediately once either `maxFiles` regular files have been collected
+ * or `maxVisitedEntries` directory entries have been inspected.
  */
 export async function collectRegularFiles(
   rootReal: string,
   dirPath: string,
-  maxFiles: number,
+  limits: CollectRegularFilesLimits,
 ): Promise<CollectedFilesResult> {
   const files: string[] = [];
+  let visitedEntries = 0;
   let capped = false;
 
   async function walk(currentDir: string): Promise<void> {
@@ -165,6 +173,11 @@ export async function collectRegularFiles(
 
     for (const entry of entries) {
       if (capped) return;
+      if (visitedEntries >= limits.maxVisitedEntries) {
+        capped = true;
+        return;
+      }
+      visitedEntries += 1;
       if (entry.name.startsWith(".")) continue;
       const absEntry = join(currentDir, entry.name);
       const entryStat = await lstat(absEntry);
@@ -174,7 +187,7 @@ export async function collectRegularFiles(
       if (entryStat.isDirectory()) {
         await walk(absEntry);
       } else if (entryStat.isFile()) {
-        if (files.length >= maxFiles) {
+        if (files.length >= limits.maxFiles) {
           capped = true;
           return;
         }
@@ -184,5 +197,5 @@ export async function collectRegularFiles(
   }
 
   await walk(dirPath);
-  return { files, capped };
+  return { files, capped, visitedEntries };
 }
