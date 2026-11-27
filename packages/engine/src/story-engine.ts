@@ -44,7 +44,7 @@ const Turn = Annotation.Root({
   commitSha: Annotation<string>(),
   draftSha: Annotation<string | null>(),
   plan: Annotation<PlanUnit[]>(),
-  activeUnits: Annotation<UnitDispatch[]>(),
+  activeUnits: Annotation<(UnitDispatch & { draftStep: string })[]>(),
   pendingAuthorPrompt: Annotation<AuthorPrompt | null>(),
   reviewerFeedback: Annotation<ReviewFeedback[]>(),
   writerSessionId: Annotation<string | null>(),
@@ -167,7 +167,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     if (decision.kind === "complete_turn") return { ...update, plan: committed };
     return {
       ...update,
-      activeUnits: decision.units.slice(0, 1),
+      activeUnits: decision.units.slice(0, 1).map((unit) => ({ ...unit, draftStep: randomUUID() })),
       plan: [...committed, ...decision.units.map((unit): PlanUnit => ({ ...unit, status: "pending" }))],
     };
   }
@@ -189,7 +189,9 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
         "Use the supplied tools and skills to edit canonical draft records in /story. Stay within the Work unit objective.",
     });
     await worktree.assertHead(state.branchRef, state.commitSha);
-    const draftSha = await worktree.snapshot(state.commitSha, draftRef(state, writerSessionId), unit.objective);
+    const draftSha = await worktree.snapshotDraft({
+      baseSha: state.commitSha, ref: draftRef(state, unit.draftStep), threadId: state.threadId, objective: unit.objective,
+    });
     return { draftSha, writerSessionId, usage };
   }
 
@@ -209,14 +211,14 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
   }
 
   async function commitCheckpoint(state: TurnState) {
-    const { draftSha, writerSessionId, plan, activeUnits } = state;
-    if (!draftSha || !writerSessionId || !activeUnits.length) throw new Error("No verified Work unit to commit.");
+    const { draftSha, plan, activeUnits: [unit] } = state;
+    if (!draftSha || !unit) throw new Error("No verified Work unit to commit.");
     const completed = plan.findIndex((unit) => unit.status === "pending");
     if (completed < 0) throw new Error("The verified Work unit is missing from the Turn plan.");
     const worktree = await openThreadWorktree(state.storyRoot);
     await worktree.checkpoint({
       branchRef: state.branchRef, commitSha: state.commitSha, threadId: state.threadId,
-      draftRef: draftRef(state, writerSessionId), draftSha,
+      draftRef: draftRef(state, unit.draftStep), draftSha,
     });
     return {
       commitSha: draftSha, draftSha: null, writerSessionId: null, reviewRound: 0,

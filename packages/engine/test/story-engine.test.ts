@@ -249,3 +249,38 @@ test("restarting an interrupted writer rescues its partial edits before re-runni
   assert.equal(state.commitSha, f.git("rev-parse", "HEAD"));
   assert.equal(f.git("status", "--porcelain"), "");
 });
+
+test("replaying a writer after snapshot creation prunes its draft without touching another Work unit's ref", async (t) => {
+  const f = await fixture(t);
+  const config = { configurable: { thread_id: "snapshot-replay" }, durability: "sync" as const };
+  const runtime = scripted(dispatch(turn.objective), async (request) => {
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+  }, complete);
+  const otherRef = `refs/noveltea/drafts/${turn.threadId}/another-work-unit`;
+  let orphan = "";
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  try {
+    const dispatched = await engine.graph.invoke({ turn: { ...turn, storyRoot: f.storyRoot } }, {
+      ...config, interruptBefore: ["author_unit"],
+    });
+    const step = dispatched.activeUnits[0]?.draftStep;
+    assert.ok(step);
+    // Reproduce the Git state after snapshot(), with the graph still waiting to run author_unit.
+    await writeFile(join(f.storyRoot, "characters/mara.md"), mara.replace("harbr", "interrupted draft"));
+    f.git("add", ".");
+    orphan = f.git("commit-tree", f.git("write-tree"), "-p", f.base, "-m", turn.objective);
+    f.git("update-ref", `refs/noveltea/drafts/${turn.threadId}/${step}`, orphan);
+    f.git("update-ref", otherRef, f.base);
+  } finally {
+    engine.close();
+  }
+  const reopened = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => reopened.close());
+  const state = await reopened.graph.invoke(null, config);
+  assert.equal(state.commitSha, f.git("rev-parse", "HEAD"));
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  assert.equal(f.git("for-each-ref", "--format=%(refname)", "refs/noveltea/drafts"), otherRef);
+  assert.equal(f.git("rev-parse", otherRef), f.base);
+  assert.ok(f.git("for-each-ref", "--format=%(objectname)", "refs/noveltea/rescue").split("\n").includes(orphan));
+  assert.equal(f.git("status", "--porcelain"), "");
+});

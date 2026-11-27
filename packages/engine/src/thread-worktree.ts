@@ -40,17 +40,35 @@ export async function openThreadWorktree(storyRoot: string) {
       !(await git("ls-files", "--others", "--exclude-standard"));
   }
 
-  async function snapshot(parentSha: string, ref: string, message: string) {
+  async function snapshotTree(parentSha: string, message: string) {
     await git("add", "-A", "--", ".");
-    const sha = await git("commit-tree", await git("write-tree"), "-p", parentSha, "-m", message);
-    await git("update-ref", ref, sha, "");
-    return sha;
+    return git("commit-tree", await git("write-tree"), "-p", parentSha, "-m", message);
+  }
+
+  function rescueRef(threadId: string) {
+    return `refs/noveltea/rescue/${threadId}/${randomUUID()}`;
+  }
+
+  async function updateRefs(...commands: string[]) {
+    const transaction = exec("git", ["update-ref", "--stdin"], { cwd });
+    transaction.child.stdin?.end(`${commands.join("\n")}\n`);
+    await transaction;
+  }
+
+  async function readRef(ref: string): Promise<string | null> {
+    try {
+      return await git("rev-parse", "--verify", "--quiet", ref);
+    } catch (error) {
+      if ((error as { code?: unknown }).code === 1) return null;
+      throw error;
+    }
   }
 
   async function reconcile(expectedSha: string, threadId: string) {
     if (await matchesTree(expectedSha)) return;
     if (await git("status", "--porcelain=v1", "--untracked-files=all")) {
-      await snapshot(expectedSha, `refs/noveltea/rescue/${threadId}/${randomUUID()}`, "Rescue interrupted Story edits");
+      const sha = await snapshotTree(expectedSha, "Rescue interrupted Story edits");
+      await git("update-ref", rescueRef(threadId), sha, "");
     }
     // The rescue stages new files too, so read-tree can remove them when
     // restoring the checkpoint. It updates the index and worktree, not HEAD.
@@ -59,7 +77,21 @@ export async function openThreadWorktree(storyRoot: string) {
   }
 
   return {
-    head, assertHead, assertClean, snapshot, reconcile,
+    head, assertHead, assertClean, reconcile,
+    async snapshotDraft({ baseSha, ref, threadId, objective }: {
+      baseSha: string; ref: string; threadId: string; objective: string;
+    }) {
+      // The dispatch owns this slot. A previous writer attempt may have published
+      // a snapshot here without persisting its result to LangGraph.
+      const previous = await readRef(ref);
+      const sha = await snapshotTree(baseSha, objective);
+      if (previous && previous !== sha) {
+        await updateRefs(`create ${rescueRef(threadId)} ${previous}`, `update ${ref} ${sha} ${previous}`);
+      } else if (!previous) {
+        await git("update-ref", ref, sha, "");
+      }
+      return sha;
+    },
     async checkpoint({ branchRef, commitSha, draftRef, draftSha, threadId }: {
       branchRef: string; commitSha: string; draftRef: string; draftSha: string; threadId: string;
     }) {
@@ -77,9 +109,7 @@ export async function openThreadWorktree(storyRoot: string) {
         throw new Error("Draft ref no longer points to the verified draft.");
       }
       // Promote the verified commit object: the index already contains its tree.
-      const transaction = exec("git", ["update-ref", "--stdin"], { cwd });
-      transaction.child.stdin?.end(`update ${branchRef} ${draftSha} ${commitSha}\ndelete ${draftRef} ${draftSha}\n`);
-      await transaction;
+      await updateRefs(`update ${branchRef} ${draftSha} ${commitSha}`, `delete ${draftRef} ${draftSha}`);
     },
   };
 }
