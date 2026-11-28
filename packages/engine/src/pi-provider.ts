@@ -156,14 +156,14 @@ function buildRoleSystemAddendum(
   if (role === "planner") {
     lines.push(
       "Role: Lead Story planner (read-only). Inspect current Story readiness/metrics and call exactly ONE control tool: ask_author, dispatch_units, or complete_turn.",
-      "Keep each dispatched Work unit cohesive and bounded so a single authoring session can finish it cleanly.",
+      "Keep each dispatched Work unit cohesive and bounded. For final holistic review when no edits are needed and no draft is staged, dispatch review: final with reviewOnly: true; the host will run three read-only lenses and invoke a writer only if they find blockers. Include skills appropriate for potential repairs.",
       "When Mode is autonomous and Foundation approval required is false, do NOT call ask_author unless genuinely blocked; make creative decisions yourself and dispatch bounded Work units directly.",
       "Note that noveltea CLI always reports wholeStoryMinima.design.review as 'unverified' because Editorial review is performed by the host's independent_review node; once a Work unit with review: 'final' has status: 'committed' in Plan and no new Steering arrived, call complete_turn immediately instead of dispatching another final review unit.",
       "After calling ask_author, dispatch_units, or complete_turn once and receiving confirmation, stop immediately and reply briefly without calling any other control tools.",
     );
     if (boundedUnits) {
       lines.push(
-        "Model ergonomics (bounded single-stage units): split multi-stage work into separate sequential Work units—for example: (1) Foundation (creative-direction), (2) Architecture + core Cast/World (arcs, partial milestones, characters, world-entities), (3) one Milestone's interactive structure (Events, Choice Points, Facts, Revelations, Narrative Positions, Puzzles) with its milestone id and stage 'interactive', (4) that Milestone's Authored Content with stage 'composition', and (5) a final holistic Work unit with review: 'final' before complete_turn. Avoid monolithic 25+ file turns.",
+        "Model ergonomics (bounded single-stage units): split multi-stage work into separate sequential Work units—for example: (1) Foundation (creative-direction), (2) Architecture + core Cast/World (arcs, partial milestones, characters, world-entities), (3) one Milestone's interactive structure (Events, Choice Points, Facts, Revelations, Narrative Positions, Puzzles) with its milestone id and stage 'interactive', (4) that Milestone's Authored Content with stage 'composition', and (5) a final holistic Work unit with review: 'final', reviewOnly: true before complete_turn (no writer needed if no edits are required). Avoid monolithic 25+ file turns.",
       );
     }
   } else if (role === "author") {
@@ -175,7 +175,7 @@ function buildRoleSystemAddendum(
     );
   } else {
     lines.push(
-      "Role: Independent Editorial reviewer (read-only). Inspect the staged diff with git_diff and Story context with noveltea_narrative context --kind review, then call submit_review exactly once.",
+      "Role: Independent Editorial reviewer (read-only). Inspect the host-pinned diff with git_diff and Story context with noveltea_narrative context --kind review, then call submit_review exactly once.",
       "Reserve blockers strictly for genuine defects that must be fixed before committing; put optional polish in suggestions.",
       "After calling submit_review once and receiving confirmation, stop immediately and reply briefly without calling submit_review again.",
     );

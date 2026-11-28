@@ -4,7 +4,7 @@ status: accepted
 
 # Hidden Git Draft Snapshots for In-Flight Work
 
-In-flight Story edits across `author_unit`, `merge_and_validate`, `independent_review`, and `await_author` pauses are stored as immutable hidden Git commits under `refs/noveltea/drafts/...` (`state.draftSha`, parented directly on `state.commitSha`) rather than committing each draft round to the Thread branch or leaving files uncommitted. Only `commit_checkpoint` advances the Thread branch—producing exactly one clean Git commit per completed Work unit.
+In-flight Story edits across `author_unit`, `merge_and_validate`, `independent_review`, and `await_author` pauses are stored as immutable hidden Git commits under `refs/noveltea/drafts/...` (`state.draftSha`, parented directly on `state.commitSha`) rather than committing each draft round to the Thread branch or leaving files uncommitted. Only `commit_checkpoint` advances the Thread branch—producing exactly one clean Git commit per completed authoring Work unit. A final Editorial review of an already committed Story can complete without a new Git commit; any changes required by that review follow the same draft snapshot and checkpoint process.
 
 ## Considered Options
 

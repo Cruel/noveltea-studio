@@ -25,7 +25,7 @@ try {
 }
 ```
 
-The runtime receives the selected role settings, an engine-assigned Pi session ID, host-resolved skills, and the tools and extensions it should register. Each Work unit gets a fresh writer session and reuses it for validation and Editorial revisions. The planner dispatches the first unit in its plan and reassesses the rest after each checkpoint. For a scoped unit, `dispatch_units` accepts `milestone: { id, stage }`, where `stage` is a native readiness stage.
+The runtime receives the selected role settings, an engine-assigned Pi session ID, host-resolved skills, and the tools and extensions it should register. Each authoring Work unit gets a fresh writer session and reuses it for validation and Editorial revisions. A read-only final review starts without a writer session. The planner dispatches the first unit in its plan and reassesses the rest after each checkpoint. For a scoped unit, `dispatch_units` accepts `milestone: { id, stage }`, where `stage` is a native readiness stage.
 
 ## Real PiRuntimeProvider
 
@@ -46,7 +46,7 @@ NT_LIVE_TEST=1 pnpm --filter @noveltea/engine test
 
 Optional environment filters: `NT_LIVE_PROVIDER` (default `openai-codex`), `NT_LIVE_MODELS` (default `gpt-6.2-sol,gpt-6-luna`), `NT_LIVE_SCENARIOS` (`focused,autonomous,hitl`), `NT_LIVE_TELEMETRY_DIR` (default `.local/bakeoff`), and `NT_LIVE_KEEP_STORIES=1` to retain generated Story worktrees for prose inspection.
 
-After validation and any required approvals, a fresh, read-only reviewer uses `nt-narrative-review` to inspect the staged diff and Story context. In `dispatch_units`, use `review: "trivial"` for mechanical edits such as typo fixes, which still pass native validation. Other Work units receive Editorial review by default. Architecture and Milestone units always receive review. Use `review: "final"` for the last holistic Work unit on a full Story. It runs three parallel reviews covering continuity and branch-specific knowledge, clue and interaction fairness, and voice, pacing, and setting.
+After validation and any required approvals, a fresh, read-only reviewer uses `nt-narrative-review` to inspect the staged diff and Story context. In `dispatch_units`, use `review: "trivial"` for mechanical edits such as typo fixes, which still pass native validation. Other Work units receive Editorial review by default. Architecture and Milestone units always receive review. Use `review: "final"` for the last holistic Work unit on a full Story. Set `reviewOnly: true` with `review: "final"` when the Story needs only review and no draft is staged; include the authoring skills that may be needed for repairs. It runs three parallel reviews covering continuity and branch-specific knowledge, clue and interaction fairness, and voice, pacing, and setting. Each final lens inspects the whole Turn diff from `turnBaseSha` to `draftSha ?? commitSha` alongside native review context. A passing read-only review completes the plan entry without advancing the Thread branch. Blockers dispatch an author for repair, validation, any necessary approvals, and re-review before committing actual changes.
 
 Only blockers trigger automatic Editorial revisions. Advisory suggestions are retained in `reviewerFeedback`. After three blocked rounds, the `editorial_escalation` prompt includes the latest `draftSha` and blockers. Resume with that SHA and an `accept`, `steer`, or `discard` decision. Steer supplies feedback to the same writer session and starts a new review cycle.
 

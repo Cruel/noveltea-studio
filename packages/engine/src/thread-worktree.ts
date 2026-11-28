@@ -185,15 +185,16 @@ export async function openThreadWorktree(storyRoot: string) {
       const commands = await deleteRefCommands(refs);
       if (commands.length > 0) await updateRefs(...commands);
     },
-    async checkpoint({ branchRef, commitSha, draftRef, draftSha, threadId, pruneDraftRefs = [], signal }: {
+    async checkpoint({ branchRef, commitSha, draftRef, draftSha, threadId, pruneDraftRefs = [], skipEmpty = false, signal }: {
       branchRef: string;
       commitSha: string;
       draftRef: string;
       draftSha: string;
       threadId: string;
       pruneDraftRefs?: readonly string[];
+      skipEmpty?: boolean;
       signal?: AbortSignal;
-    }): Promise<{ rescueRef: string | null }> {
+    }): Promise<{ rescueRef: string | null; commitSha: string }> {
       await assertDirectParent(draftSha, commitSha);
       const actual = await head();
       if (actual.branchRef !== branchRef) {
@@ -202,22 +203,24 @@ export async function openThreadWorktree(storyRoot: string) {
       // The Git transaction may have completed before LangGraph saved this node's result.
       if (actual.commitSha === draftSha) {
         const rescueRef = await reconcile(draftSha, threadId, { branchRef, commitSha: draftSha });
-        return { rescueRef };
+        return { rescueRef, commitSha: draftSha };
       }
       const rescueRef = await reconcile(draftSha, threadId, { branchRef, commitSha });
       const existingDraftRef = await readRef(draftRef);
       if (existingDraftRef !== null && existingDraftRef !== draftSha) {
         throw new Error("Draft ref no longer points to the verified draft.");
       }
+      // A repair requested by a review-only unit may leave the Story unchanged.
+      const unchanged = skipEmpty && await matchesTree(commitSha);
       const commands = [
-        `update ${branchRef} ${draftSha} ${commitSha}`,
+        unchanged ? `verify ${branchRef} ${commitSha}` : `update ${branchRef} ${draftSha} ${commitSha}`,
         ...(existingDraftRef === draftSha ? [`delete ${draftRef} ${draftSha}`] : []),
         ...await deleteRefCommands(pruneDraftRefs, draftRef),
       ];
       // Promote the verified commit object: the index already contains its tree.
       signal?.throwIfAborted();
       await updateRefs(...commands);
-      return { rescueRef };
+      return { rescueRef, commitSha: unchanged ? commitSha : draftSha };
     },
     async forkWorktree({
       targetStoryRoot,

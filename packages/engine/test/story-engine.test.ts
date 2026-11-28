@@ -310,6 +310,223 @@ test("final Story review runs three read-only lenses in parallel and joins their
   assert.equal(f.git("status", "--porcelain"), "");
 });
 
+test("read-only final Editorial review sees the whole Turn without a writer or empty commit", async (t) => {
+  const f = await fixture(t);
+  const path = "characters/mara.md";
+  const review = async (request: PiRunRequest) => {
+    assert.equal(request.role, "reviewer");
+    assert.ok(!request.tools.some(({ name }) => ["write", "edit", "delete", "move"].includes(name)));
+    const diff = JSON.stringify((await tool(request, "git_diff")).content);
+    assert.match(diff, /Mara watches for returning boats/);
+    assert.match(diff, /The fog lifts/);
+    const context = await tool(request, "noveltea_narrative", { subcommand: "context", args: ["--kind", "review"] });
+    assert.match(JSON.stringify(context.content), /harbor/);
+    await passReview(request);
+  };
+  const runtime = scripted(
+    dispatch("Clarify the watch"),
+    async (request) => {
+      await tool(request, "edit", { path, oldText: "Mara watches the harbr.", newText: "Mara watches for returning boats." });
+    },
+    dispatch("Add the resolution"),
+    async (request) => {
+      await tool(request, "edit", { path: "creative-direction/harbor.md", oldText: "Mara keeps watch until the fleet comes home.", newText: "The fog lifts when the fleet comes home." });
+    },
+    async (request) => {
+      await tool(request, "dispatch_units", { units: [{
+        objective: "Review the whole Story", skills: ["nt-narrative-composition"], review: "final", reviewOnly: true,
+      }] });
+    },
+    review, review, review,
+    async (request) => {
+      assert.match(request.prompt, /"reviewOnly":true,"status":"committed"/);
+      await complete(request);
+    },
+  );
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(state.turnBaseSha, f.base);
+  assert.equal(state.reviewerFeedback.length, 3);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "2");
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
+  assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("blockers from a read-only final review trigger a bounded repair and whole-Turn re-review", async (t) => {
+  const f = await fixture(t);
+  const path = "characters/mara.md";
+  const directionPath = "creative-direction/harbor.md";
+  let firstCommit = "";
+  const review = (repaired: boolean) => async (request: PiRunRequest) => {
+    assert.equal(request.role, "reviewer");
+    const diff = JSON.stringify((await tool(request, "git_diff")).content);
+    assert.match(diff, /Mara watches for returning boats/);
+    assert.equal(f.git("rev-parse", "HEAD"), firstCommit);
+    if (repaired) {
+      assert.match(diff, /The fog lifts/);
+      await passReview(request);
+    } else {
+      assert.doesNotMatch(diff, /The fog lifts/);
+      const blockers = request.prompt.includes("Lens: Continuity") ? ["Explain when the fog lifts."] : [];
+      await tool(request, "submit_review", {
+        verdict: blockers.length ? "revise" : "pass", summary: "Holistic review", blockers, suggestions: [],
+      });
+    }
+  };
+  const runtime = scripted(
+    dispatch("Clarify the watch"),
+    async (request) => {
+      await tool(request, "edit", { path, oldText: "Mara watches the harbr.", newText: "Mara watches for returning boats." });
+    },
+    async (request) => {
+      firstCommit = f.git("rev-parse", "HEAD");
+      await tool(request, "dispatch_units", { units: [{
+        objective: "Review the whole Story", skills: ["nt-narrative-composition"], review: "final", reviewOnly: true,
+      }] });
+    },
+    review(false), review(false), review(false),
+    async (request) => {
+      assert.equal(request.role, "author");
+      assert.match(request.prompt, /Explain when the fog lifts/);
+      assert.equal(f.git("rev-parse", "HEAD"), firstCommit);
+      await tool(request, "edit", { path: directionPath, oldText: "Mara keeps watch until the fleet comes home.", newText: "The fog lifts when the fleet comes home." });
+    },
+    review(true), review(true), review(true),
+    complete,
+  );
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(state.turnBaseSha, f.base);
+  assert.equal(state.reviewerFeedback.length, 3);
+  assert.ok(state.reviewerFeedback.every(({ verdict }) => verdict === "pass"));
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "2");
+  assert.equal(f.git("rev-parse", "HEAD^"), firstCommit);
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
+  assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("a read-only final review does not promote an unchanged repair draft", async (t) => {
+  const f = await fixture(t);
+  const runtime = scripted(
+    async (request) => {
+      await tool(request, "dispatch_units", { units: [{
+        objective: "Review the existing Story", skills: ["nt-narrative-composition"], review: "final", reviewOnly: true,
+      }] });
+    },
+    async (request) => {
+      await tool(request, "submit_review", {
+        verdict: "revise", summary: "Check the existing motive.", blockers: ["Verify Mara's motive."], suggestions: [],
+      });
+    },
+    passReview, passReview,
+    async (request) => {
+      assert.equal(request.role, "author");
+      assert.match(request.prompt, /Verify Mara's motive/);
+      // The existing Story already addresses the finding; no edit is needed.
+    },
+    passReview, passReview, passReview,
+    complete,
+  );
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(state.commitSha, f.base);
+  assert.equal(state.draftSha, null);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "0");
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
+  assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("a read-only final review escalates persistent blockers against the latest repair draft", async (t) => {
+  const f = await fixture(t);
+  const block = async (request: PiRunRequest) => {
+    assert.equal(request.role, "reviewer");
+    await tool(request, "submit_review", {
+      verdict: "revise", summary: "Unresolved motive.", blockers: ["Clarify Mara's motive."], suggestions: [],
+    });
+  };
+  let writerSession = "";
+  const repair = async (request: PiRunRequest) => {
+    assert.equal(request.role, "author");
+    assert.match(request.prompt, /Clarify Mara's motive/);
+    writerSession ||= request.sessionId;
+    assert.equal(request.sessionId, writerSession);
+    // Even an unchanged repair must have a staged snapshot for escalation.
+  };
+  const engine = new StoryEngine({ ...f, roles, runtime: scripted(
+    async (request) => {
+      await tool(request, "dispatch_units", { units: [{
+        objective: "Review the existing Story", skills: ["nt-narrative-composition"], review: "final", reviewOnly: true,
+      }] });
+    },
+    block, block, block,
+    repair, block, block, block,
+    repair, block, block, block,
+  ) });
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot }).finally(() => engine.close());
+  assert.equal(paused.reviewRound, 3);
+  assert.ok(paused.draftSha);
+  assert.equal(paused.pendingAuthorPrompt?.kind, "editorial_escalation");
+  assert.equal(paused.pendingAuthorPrompt.draftSha, paused.draftSha);
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+  assert.equal(f.git("diff", f.base, paused.draftSha), "");
+  const resumed = new StoryEngine({ ...f, roles, runtime: scripted(complete) });
+  t.after(() => resumed.close());
+  const state = await resumed.resumeTurn({ ...turn, response: {
+    kind: "editorial_escalation", draftSha: paused.draftSha, decision: "accept",
+  } });
+  assert.equal(state.pendingAuthorPrompt, null);
+  assert.equal(state.commitSha, f.base);
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
+  assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("a read-only final review starts from the current Turn baseline and resumes after a budget pause", async (t) => {
+  const f = await fixture(t);
+  const path = "characters/mara.md";
+  const first = new StoryEngine({ ...f, roles, runtime: scripted(
+    dispatch("Clarify the watch"),
+    async (request) => {
+      await tool(request, "edit", { path, oldText: "Mara watches the harbr.", newText: "Mara watches for returning boats." });
+    },
+    complete,
+  ) });
+  const previous = await first.startTurn({ ...turn, storyRoot: f.storyRoot }).finally(() => first.close());
+  const runtime = scripted(
+    async (request) => {
+      await assert.rejects(tool(request, "dispatch_units", { units: [{
+        objective: "Invalid review", skills: [], review: "standard", reviewOnly: true,
+      }] }), /reviewOnly requires review: final/);
+      await tool(request, "dispatch_units", { units: [{
+        objective: "Review the existing Story", skills: [], review: "final", reviewOnly: true,
+      }] });
+    },
+  );
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  const paused = await engine.startTurn({
+    ...turn, storyRoot: f.storyRoot, objective: "Review without changes", budget: { maxModelCalls: 1 },
+  }).finally(() => engine.close());
+  assert.equal(paused.turnBaseSha, previous.commitSha);
+  assert.equal(paused.draftSha, null);
+  assert.deepEqual(paused.pendingAuthorPrompt, { kind: "turn_pause", reason: "budget", limit: "model_calls" });
+  const review = async (request: PiRunRequest) => {
+    assert.equal(request.role, "reviewer");
+    assert.match(request.prompt, new RegExp(`${previous.commitSha}\.\.${previous.commitSha}`));
+    const diff = JSON.stringify((await tool(request, "git_diff")).content);
+    assert.doesNotMatch(diff, /Mara watches for returning boats/);
+    await passReview(request);
+  };
+  const reopened = new StoryEngine({ ...f, roles, runtime: scripted(review, review, review, complete) });
+  t.after(() => reopened.close());
+  const state = await reopened.resumeTurn({ ...turn, response: { kind: "continue", budget: { maxModelCalls: 5 } } });
+  assert.equal(state.turnBaseSha, previous.commitSha);
+  assert.equal(state.commitSha, previous.commitSha);
+  assert.equal(state.pendingAuthorPrompt, null);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+});
+
 test("a final review budget pause preserves completed lenses and resumes only the unfinished lens", async (t) => {
   const f = await fixture(t);
   const objective = "Complete and review the Story";

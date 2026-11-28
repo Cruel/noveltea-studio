@@ -61,6 +61,7 @@ const unitSchema = z.object({
   objective: z.string().trim().min(1),
   skills: z.array(z.enum(ACTIVE_NOVELTEA_SKILLS)),
   review: z.enum(["trivial", "standard", "final"]).optional(),
+  reviewOnly: z.literal(true).optional(),
   milestone: z.object({
     id: z.string().trim().regex(/^milestone\.[a-z0-9-]+$/),
     stage: z.enum(["foundation", "architecture", "interactive", "composition", "review"]),
@@ -83,6 +84,12 @@ export type { AuthorExchange, AuthorPrompt, AuthorResponse, AuthorResponseInput,
 
 function needsEditorialReview(unit: UnitDispatch | undefined) {
   return !!unit && (unit.review !== "trivial" || !!unit.milestone || unit.skills.includes("nt-story-architecture"));
+}
+
+function reviewTargetSha(state: TurnState): string {
+  if (state.draftSha) return state.draftSha;
+  if (state.activeUnits[0]?.reviewOnly) return state.commitSha;
+  throw new Error("No staged Story to review.");
 }
 
 const continueTurnSchema = z.strictObject({ kind: z.literal("continue"), budget: turnBudgetSchema.optional() });
@@ -296,6 +303,7 @@ const Turn = Annotation.Root({
   mode: Annotation<"collaborative" | "autonomous">(),
   requireFoundationApproval: Annotation<boolean>(),
   commitSha: Annotation<string>(),
+  turnBaseSha: Annotation<string>(),
   draftSha: Annotation<string | null>(),
   draftRefs: Annotation<string[]>(),
   storyHasFoundation: Annotation<boolean>(),
@@ -354,7 +362,7 @@ async function initialTurnState(input: StartTurnInput, rescueOnReplay = false): 
     await worktree.assertClean();
   }
   return {
-    ...parsed, storyRoot, ...head,
+    ...parsed, storyRoot, ...head, turnBaseSha: head.commitSha,
     draftSha: null, draftRefs: [], storyHasFoundation: false, plan: [], activeUnits: [],
     pendingAuthorPrompt: null, authorResponses: [],
     ...workUnitReset, reviewerFeedback: [], validationFeedback: null,
@@ -368,7 +376,7 @@ type LeadDecision =
   | { kind: "dispatch_units"; units: UnitDispatch[] }
   | { kind: "complete_turn" };
 
-function leadTools(choose: (decision: LeadDecision) => void): ToolDefinition[] {
+function leadTools(choose: (decision: LeadDecision) => void, hasDraft: boolean): ToolDefinition[] {
   function control<T extends z.ZodObject>(name: "dispatch_units" | "complete_turn", description: string, schema: T,
     toDecision: (input: z.infer<T>) => LeadDecision): ToolDefinition {
     return {
@@ -385,9 +393,17 @@ function leadTools(choose: (decision: LeadDecision) => void): ToolDefinition[] {
     control("dispatch_units", "Propose an ordered plan and dispatch its first Work unit. " +
       "For a Milestone-scoped Work unit, specify its Milestone ID and native readiness stage. " +
       "Use review: trivial only for mechanical edits such as a minor typo fix. Substantive work defaults to Editorial review. " +
-      "Use review: final for the final holistic Work unit when completing a full Story. " +
+      "Use review: final for the final holistic Work unit when completing a full Story. Set reviewOnly: true when no edits are needed and no draft is staged; supply skills for any repairs requested by reviewers. " +
       "The remaining units can be revised at the next checkpoint.",
-      z.object({ units: z.array(unitSchema).min(1) }), ({ units }) => ({ kind: "dispatch_units", units })),
+      z.object({ units: z.array(unitSchema).min(1) }), ({ units }) => {
+        if (units.some((unit) => unit.reviewOnly && unit.review !== "final")) {
+          throw new Error("reviewOnly requires review: final.");
+        }
+        if (hasDraft && units[0]?.reviewOnly) {
+          throw new Error("A staged draft must be resolved through authoring and validation before read-only final review.");
+        }
+        return { kind: "dispatch_units", units };
+      }),
     control("complete_turn", "Finish when the Turn objective is met. For a full-Story objective, first dispatch " +
       "and complete a holistic Work unit with review: final.", z.object({}),
       () => ({ kind: "complete_turn" })),
@@ -643,7 +659,7 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver
       role: "planner", sessionId: randomUUID(), skills,
       tools: [
         ...createPiWorkspaceTools(workspace, { profile: "read-only" }),
-        ...leadTools((decision) => { decisions.push(decision); }),
+        ...leadTools((decision) => { decisions.push(decision); }, Boolean(state.draftSha)),
       ],
       prompt: `Reassess any pending Work units against the current Story. Dispatch the next bounded Work unit with an updated plan, ask the author a Question set, or finish the Turn. Use exactly one control tool.\n` +
         `Objective: ${state.objective}\nMode: ${state.mode}\nFoundation approval required: ${state.requireFoundationApproval}\n` +
@@ -856,7 +872,7 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver
       : "";
     const blockers = state.reviewerFeedback.flatMap((review) => review.blockers);
     const editorialContext = blockers.length
-      ? `\nResolve these Editorial review blockers in the staged draft: ${JSON.stringify(blockers)}\n`
+      ? `\nResolve these Editorial review blockers in the Story: ${JSON.stringify(blockers)}\n`
       : "";
     const authorPrompts: QuestionSetPrompt[] = [];
     const completed = await runPi(state, context, {
@@ -955,17 +971,24 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver
 
   async function commitCheckpoint(state: TurnState, context: NodeContext) {
     const { draftSha, plan, activeUnits: [unit] } = state;
-    if (!draftSha || !unit) throw new Error("No verified Work unit to commit.");
+    if (!unit || (!draftSha && !unit.reviewOnly)) throw new Error("No verified Work unit to commit.");
     const completed = plan.findIndex((unit) => unit.status === "pending");
     if (completed < 0) throw new Error("The verified Work unit is missing from the Turn plan.");
-    const worktree = await openThreadWorktree(state.storyRoot);
-    const { rescueRef } = await worktree.checkpoint({
-      branchRef: state.branchRef, commitSha: state.commitSha, threadId: state.threadId,
-      draftRef: draftRef(state, unit.draftStep), draftSha, pruneDraftRefs: state.draftRefs,
-      signal: context.activity?.controller.signal,
-    });
+    let commitSha = state.commitSha;
+    let rescueRef: string | null;
+    if (!draftSha) {
+      ({ rescueRef } = await openReconciledWorktree(state, commitSha, context));
+    } else {
+      const worktree = await openThreadWorktree(state.storyRoot);
+      ({ rescueRef, commitSha } = await worktree.checkpoint({
+        branchRef: state.branchRef, commitSha, threadId: state.threadId,
+        draftRef: draftRef(state, unit.draftStep), draftSha, pruneDraftRefs: state.draftRefs,
+        skipEmpty: unit.reviewOnly,
+        signal: context.activity?.controller.signal,
+      }));
+    }
     return {
-      commitSha: draftSha, draftSha: null, draftRefs: [], storyHasFoundation: true,
+      commitSha, draftSha: null, draftRefs: [], storyHasFoundation: draftSha ? true : state.storyHasFoundation,
       ...(rescueRef ? { rescueRef } : {}),
       ...workUnitReset, activeUnits: [],
       plan: plan.map((unit, index): PlanUnit => index === completed ? { ...unit, status: "committed" } : unit),
@@ -973,8 +996,10 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver
   }
 
   async function runReviewer(state: TurnState, context: NodeContext, lens?: ReviewLens) {
-    const { draftSha, commitSha, activeUnits: [unit] } = state;
-    if (!draftSha || !unit) throw new Error("No staged Work unit to review.");
+    const unit = state.activeUnits[0];
+    if (!unit) throw new Error("No Work unit to review.");
+    const baseSha = unit.review === "final" ? state.turnBaseSha : state.commitSha;
+    const targetSha = reviewTargetSha(state);
     const { workspace, inventory } = await piWorkspace(state);
     const reviews: ReviewFeedback[] = [];
     const completed = await runPi(state, context, {
@@ -982,17 +1007,17 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver
       skills: [inventory.get("nt-narrative-review"), inventory.get("nt-catalog")],
       tools: [
         ...createPiWorkspaceTools(workspace, {
-          profile: "read-only", gitDiffRange: { baseSha: commitSha, targetSha: draftSha },
+          profile: "read-only", gitDiffRange: { baseSha, targetSha },
         }),
         createSubmitReviewTool((review) => { reviews.push(review); }),
       ],
       prompt: (lens
-        ? `Review the entire staged Story independently using nt-narrative-review. Lens: ${FINAL_REVIEW_LENSES[lens]}.\n`
+        ? `Review the entire Story independently using nt-narrative-review. Lens: ${FINAL_REVIEW_LENSES[lens]}.\n`
         : "Review the staged Work unit independently using nt-narrative-review.\n") +
         `Turn objective: ${state.objective}\n` +
         `Work unit: ${unit.objective}${unit.milestone ? `\nMilestone: ${unit.milestone.id}` : ""}${formatAuthorContext(state.authorResponses)}\n` +
-        `Inspect git_diff for ${commitSha}..${draftSha} and use noveltea_narrative context --kind review for Story context.\n` +
-        "Submit exactly one verdict with submit_review. Reserve blockers for defects that must be fixed before committing. " +
+        `Inspect git_diff for ${baseSha}..${targetSha} and use noveltea_narrative context --kind review for Story context.\n` +
+        "Submit exactly one verdict with submit_review. Reserve blockers for defects that must be fixed before the Work unit is complete. " +
         "Put optional improvements in suggestions.",
     }, lens);
     if (!completed) return;
@@ -1006,12 +1031,15 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver
     const blockers = reviewerFeedback.flatMap((review) => review.blockers);
     if (!blockers.length) return update;
     if (update.reviewRound >= MAX_REVIEW_ROUNDS) {
+      // Only the first review-only round can run without a draft. Every
+      // intervening repair snapshots its result, even if its tree is unchanged.
+      if (!state.draftSha) throw new Error("Editorial escalation requires a staged repair draft.");
       return {
         ...update,
         pendingAuthorPrompt: {
           kind: "editorial_escalation",
           summary: "Editorial review still reports blockers after three rounds.",
-          draftSha: state.draftSha!,
+          draftSha: state.draftSha,
           blockers,
         },
       };
@@ -1029,16 +1057,16 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver
   }
 
   const beginReview = atBoundary("independent_review", async (state, context) => {
-    if (!state.draftSha) throw new Error("No staged draft to review.");
+    const targetSha = reviewTargetSha(state);
     if (state.activeUnits[0]?.review === "final") {
       const count = unfinishedLenses(state).length;
       const { maxModelCalls, maxTokens } = remainingBudget(state.budget, usageAtBoundary(context));
       if (maxModelCalls !== undefined && maxModelCalls < count) context.stoppedForBudget = "model_calls";
       else if (maxTokens !== undefined && maxTokens < count) context.stoppedForBudget = "tokens";
-      if (context.stoppedForBudget) await openReconciledWorktree(state, state.draftSha, context);
+      if (context.stoppedForBudget) await openReconciledWorktree(state, targetSha, context);
       return;
     }
-    await openReconciledWorktree(state, state.draftSha, context);
+    await openReconciledWorktree(state, targetSha, context);
     const review = await runReviewer(state, context);
     if (review) return finishReview(state, [review]);
   }, (state) => {
@@ -1058,14 +1086,14 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver
   });
 
   async function reviewLens({ lens, state }: LensJob, activity: TurnActivity<TurnState> | undefined) {
-    if (!state.draftSha) throw new Error("No staged Story to review.");
+    const targetSha = reviewTargetSha(state);
     const { context, deadline } = createNodeContext(activity, performance.now(), emptyUsage);
     const timer = startWallTimer(deadline, state.budget.maxWallTimeMs);
     // One reconciliation for overlapping readers, including when Send tasks replay after restart.
     // Keep the lease until all overlapping reviews settle so no reader can reset another's tree.
     let worktree = readingWorktrees.get(state.storyRoot);
     if (!worktree) {
-      worktree = { ready: openReconciledWorktree(state, state.draftSha), readers: 0 };
+      worktree = { ready: openReconciledWorktree(state, targetSha), readers: 0 };
       readingWorktrees.set(state.storyRoot, worktree);
     }
     worktree.readers++;
@@ -1109,9 +1137,8 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver
     };
     const cancel = activity?.controller.signal;
     if (cancel?.aborted) return cancelAt(state, update);
-    if (!state.draftSha) throw new Error("No staged Story to finish reviewing.");
     // The fan-in checkpoint can replay independently of its readers.
-    const reconciled = await openReconciledWorktree(state, state.draftSha);
+    const reconciled = await openReconciledWorktree(state, reviewTargetSha(state));
     if (reconciled.rescueRef) {
       rescueRef = reconciled.rescueRef;
       update = { ...update, rescueRef };
@@ -1150,9 +1177,9 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver
   return new StateGraph({ stateSchema: GraphState, input: TurnInput, output: Turn })
     .addNode("intake_and_plan", atBoundary("intake_and_plan", intakeAndPlan, (state, activity) => {
       if (state.pendingAuthorPrompt) return "await_author";
-      if (state.activeUnits.length) return "author_unit";
+      if (state.activeUnits.length) return state.activeUnits[0]?.reviewOnly ? "independent_review" : "author_unit";
       return activity?.steering.hasPending ? "intake_and_plan" : END;
-    }), { ends: ["await_author", "author_unit", "intake_and_plan", END] })
+    }), { ends: ["await_author", "author_unit", "independent_review", "intake_and_plan", END] })
     .addNode("await_author", awaitAuthor, {
       ends: ["intake_and_plan", "author_unit", "merge_and_validate", "independent_review", "commit_checkpoint", END],
     })
@@ -1420,6 +1447,7 @@ export class StoryEngine {
         ...pendingTurn,
         storyRoot,
         ...head,
+        turnBaseSha: head.commitSha,
         draftSha: null,
         draftRefs: [],
         storyHasFoundation: false,

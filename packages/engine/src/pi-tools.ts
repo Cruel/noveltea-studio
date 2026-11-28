@@ -310,7 +310,7 @@ function createGitDiffTool(backend: WorkspaceToolBackend, range?: CreatePiWorksp
     name: "git_diff",
     label: "Git Diff",
     description: range
-      ? "Inspect the staged Story diff against the committed Thread baseline."
+      ? "Inspect the Story diff between the host-pinned baseline and review target."
       : "Inspect read-only Git diffs scoped to /story against a base commit SHA (or between baseSha and targetSha).",
     parameters: objectSchema({
       ...(!range && {

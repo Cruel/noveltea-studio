@@ -52,7 +52,7 @@ const AUTONOMOUS_MYSTERY_PROMPT =
   "Deliver a complete playable Story with Creative Direction, Story Architecture and core Cast/World, " +
   "2 to 3 sequential Milestones with causal Events, at least one meaningful Choice Point with distinct outcomes, " +
   "complete player-facing Authored Content dialogue and narration, distinct playable endings, and a final holistic " +
-  "multi-lens Editorial review (review: 'final') before completing the Turn.";
+  "multi-lens Editorial review (review: 'final', reviewOnly: true when no edits are needed) before completing the Turn.";
 
 const FOCUSED_COLLAB_PROMPT =
   "In this existing harbor mystery Story, add one new Character (a wary ferry deckhand named Tavi), " +
