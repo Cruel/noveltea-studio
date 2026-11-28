@@ -841,6 +841,7 @@ test(
     const configPath = join(workRoot, "studio-live-config.mjs");
     const manifestPath = join(workRoot, "langgraph.json");
     const manifest = JSON.parse(await readFile(join(engineDir, "langgraph.json"), "utf8"));
+    delete manifest.env;
     manifest.graphs.story = relative(workRoot, join(engineDir, manifest.graphs.story));
     await writeFile(manifestPath, JSON.stringify(manifest));
     await symlink(join(engineDir, "node_modules"), join(workRoot, "node_modules"), "dir");

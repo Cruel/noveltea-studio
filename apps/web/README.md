@@ -11,6 +11,7 @@ Open http://127.0.0.1:3000. The Milestone 1 shell uses a seeded local admin, wit
 
 ## Persistence
 
+- `.env` (at the repository root, copied from `.env.example`): loaded automatically for local development, Vite, and LangGraph Studio without overwriting shell environment variables.
 - `STUDIO_DATA_DIR`: directory for managed repositories, linked Thread worktrees and the default SQLite database (defaults to `.local/studio` relative to the Web package).
 - `DATABASE_URL`: optional PostgreSQL connection URL. When set, startup migrates that database's selected schema instead of SQLite. The Git data directory remains local.
 - `pnpm --filter @noveltea/studio migrate`: apply the Kysely migrations explicitly; normal startup also migrates.

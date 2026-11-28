@@ -1,11 +1,40 @@
-import { resolve } from 'node:path'
+import { existsSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { DatabaseOptions } from './kysely-connection'
 
+let envLoaded = false
+
+function findRepoRoot(start: string): string | null {
+  let cursor = resolve(start)
+  for (let i = 0; i < 6; i++) {
+    if (existsSync(resolve(cursor, 'pnpm-workspace.yaml'))) return cursor
+    const parent = resolve(cursor, '..')
+    if (parent === cursor) break
+    cursor = parent
+  }
+  return null
+}
+
+/** Load the single repo-root .env once without overwriting variables already set in process.env. */
+export function loadStudioEnv() {
+  if (envLoaded) return
+  envLoaded = true
+  const repoRoot =
+    findRepoRoot(process.cwd()) ??
+    findRepoRoot(dirname(fileURLToPath(import.meta.url)))
+  if (!repoRoot) return
+  const envFile = resolve(repoRoot, '.env')
+  if (existsSync(envFile)) process.loadEnvFile(envFile)
+}
+
 export function studioDataDir() {
+  loadStudioEnv()
   return resolve(process.env.STUDIO_DATA_DIR || '.local/studio')
 }
 
 export function databaseOptions(): DatabaseOptions {
+  loadStudioEnv()
   return process.env.DATABASE_URL
     ? { backend: 'postgres', connection: { connectionString: process.env.DATABASE_URL } }
     : { backend: 'sqlite', path: resolve(studioDataDir(), 'studio.sqlite') }

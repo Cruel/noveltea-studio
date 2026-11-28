@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { MessageSquare } from 'lucide-react'
 import type { ServiceEvent, ThreadView, CreativeMode } from '../lib/turn-service'
 import { getThreadView, postTurn, postResume } from '../lib/turn-client'
+import { subscribeThreadEvents } from '../lib/thread-events'
 import { Button } from './ui/button'
 import { AuthorPromptCard, type ResumeResponse, type StagedDiff } from './author-prompt-card'
 
@@ -111,24 +112,22 @@ export function ThreadChat({ threadId, openDiff }: { threadId: string; openDiff?
   const [selectedMode, setMode] = useState<CreativeMode>()
   const [prompt, setPrompt] = useState('')
   useEffect(() => {
-    const source = new EventSource('/api/threads/' + encodeURIComponent(threadId) + '/events')
-    const snapshot = (event: MessageEvent<string>) => {
-      const view = JSON.parse(event.data) as ThreadView
-      client.setQueryData(['thread', threadId], view)
-      setActivity(activityFromSnapshot(view))
-      setConnection('Live')
-    }
-    const progress = (event: MessageEvent<string>) => {
-      const data = JSON.parse(event.data) as ServiceEvent
-      if (data.threadId !== threadId) return
-      setActivity(previous => applyActivityEvent(previous, data))
-      if (['thread_changed', 'steering_changed', 'turn_settled', 'usage_updated', 'checkpoint_committed', 'author_prompt_ready', 'review_completed', 'node_started', 'node_completed'].includes(data.type))
+    return subscribeThreadEvents(threadId, {
+      onSnapshot: view => {
+        client.setQueryData(['thread', threadId], view)
+        setActivity(activityFromSnapshot(view))
+        setConnection('Live')
+      },
+      onProgress: data => {
+        setActivity(previous => applyActivityEvent(previous, data))
+        if (['thread_changed', 'steering_changed', 'turn_settled', 'usage_updated', 'checkpoint_committed', 'author_prompt_ready', 'review_completed', 'node_started', 'node_completed'].includes(data.type))
+          void client.invalidateQueries({ queryKey: ['thread', threadId] })
+      },
+      onError: () => {
+        setConnection('Reconnecting…')
         void client.invalidateQueries({ queryKey: ['thread', threadId] })
-    }
-    source.addEventListener('snapshot', snapshot)
-    source.addEventListener('progress', progress)
-    source.onerror = () => { setConnection('Reconnecting…'); void client.invalidateQueries({ queryKey: ['thread', threadId] }) }
-    return () => source.close()
+      },
+    })
   }, [client, threadId])
   useEffect(() => {
     if (query.data) setActivity(activityFromSnapshot(query.data))

@@ -6,8 +6,8 @@ import { CheckpointTimeline } from './checkpoint-timeline'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
 import { getStagedDiff, getThreadView, postFork, postResume } from '../lib/turn-client'
 import { getStoryCatalog, getStoryDiff, getStoryFile, getStoryCheckpoints } from '../lib/studio.functions'
+import { subscribeThreadEvents } from '../lib/thread-events'
 import { applyInspectorEvent, inspectorEventRefreshesCatalog, recordHighlights, snapshotActivity, type Activity, type Catalog, type InspectorRevision, type Highlight, type StoryDiff, type StoryFile } from '../lib/story-inspector'
-import type { ServiceEvent, ThreadView } from '../lib/turn-service'
 
 const groups: Record<string, string> = {
   'creative-direction': 'Creative Direction', arc: 'Arcs', milestone: 'Milestones', character: 'Characters',
@@ -155,28 +155,25 @@ function ConnectedInspector({ threadId, selection, onForked }: { threadId: strin
     if (selection) { setTab(selection.tab); setRevision(selection.revision) }
   }, [selection])
   useEffect(() => {
-    const source = new EventSource('/api/threads/' + encodeURIComponent(threadId) + '/events')
     const refresh = () => {
       void client.invalidateQueries({ queryKey: ['story-catalog', threadId] })
       void client.invalidateQueries({ queryKey: ['story-checkpoints', threadId] })
       void client.invalidateQueries({ queryKey: ['checkpoint-timeline', threadId] })
     }
-    const snapshot = (event: MessageEvent<string>) => {
-      const view = JSON.parse(event.data) as ThreadView
-      setActivity(snapshotActivity(view)); setBusy(view.busy || view.inspection?.status === 'active'); refresh()
-    }
-    const progress = (event: MessageEvent<string>) => {
-      const data = JSON.parse(event.data) as ServiceEvent
-      if (data.threadId !== threadId) return
-      setActivity(previous => applyInspectorEvent(previous ?? { milestoneIds: [] }, data))
-      if (data.type === 'turn_started') setBusy(true)
-      if (data.type === 'turn_settled') setBusy(false)
-      if (inspectorEventRefreshesCatalog(data)) refresh()
-    }
-    source.addEventListener('snapshot', snapshot)
-    source.addEventListener('progress', progress)
-    source.onerror = refresh
-    return () => source.close()
+    return subscribeThreadEvents(threadId, {
+      onSnapshot: view => {
+        setActivity(snapshotActivity(view))
+        setBusy(view.busy || view.inspection?.status === 'active')
+        refresh()
+      },
+      onProgress: data => {
+        setActivity(previous => applyInspectorEvent(previous ?? { milestoneIds: [] }, data))
+        if (data.type === 'turn_started') setBusy(true)
+        if (data.type === 'turn_settled') setBusy(false)
+        if (inspectorEventRefreshesCatalog(data)) refresh()
+      },
+      onError: refresh,
+    })
   }, [client, threadId])
   const error = tab === 'timeline' ? timeline.error : query.error ?? (tab === 'explorer' ? file.error : tab === 'diff' ? diff.error : null)
   return <InspectorTabs tab={tab} setTab={setTab}>

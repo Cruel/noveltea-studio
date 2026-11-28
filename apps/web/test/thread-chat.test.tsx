@@ -4,7 +4,46 @@ import { JSDOM } from 'jsdom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { ThreadChat, ThreadChatView, activityFromSnapshot, applyActivityEvent } from '../src/components/thread-chat'
+import { subscribeThreadEvents } from '../src/lib/thread-events'
 import type { ThreadView } from '../src/lib/turn-service'
+test('subscribeThreadEvents shares one EventSource across multiple subscribers and closes on last unsubscribe', () => {
+  const originalSource = globalThis.EventSource
+  let created = 0
+  let closed = 0
+  let active!: EventTarget
+  class SharedTestSource extends EventTarget {
+    onerror: (() => void) | null = null
+    constructor() { super(); created += 1; active = this }
+    close() { closed += 1 }
+  }
+  globalThis.EventSource = SharedTestSource as unknown as typeof EventSource
+  try {
+    const seenA: string[] = []
+    const seenB: string[] = []
+    const unsubA = subscribeThreadEvents('shared-thread', {
+      onSnapshot: v => seenA.push('snap:' + v.defaultMode),
+      onProgress: e => seenA.push(e.type),
+    })
+    active.dispatchEvent(new MessageEvent('snapshot', { data: JSON.stringify(view) }))
+    const unsubB = subscribeThreadEvents('shared-thread', {
+      onSnapshot: v => seenB.push('snap:' + v.defaultMode),
+      onProgress: e => seenB.push(e.type),
+    })
+    assert.equal(created, 1)
+    assert.deepEqual(seenB, ['snap:collaborative'])
+    active.dispatchEvent(new MessageEvent('progress', {
+      data: JSON.stringify({ ownerId: 'owner', threadId: 'shared-thread', type: 'turn_started', kind: 'start' }),
+    }))
+    assert.deepEqual(seenA, ['snap:collaborative', 'turn_started'])
+    assert.deepEqual(seenB, ['snap:collaborative', 'turn_started'])
+    unsubA()
+    assert.equal(closed, 0)
+    unsubB()
+    assert.equal(closed, 1)
+  } finally {
+    globalThis.EventSource = originalSource
+  }
+})
 
 const key = { ownerId: 'owner', threadId: 'thread' }
 const usage = { calls: 3, tokens: 21, costUsd: 0.03, elapsedMs: 42 }

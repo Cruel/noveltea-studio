@@ -6,6 +6,7 @@ import tailwindcss from '@tailwindcss/vite'
 import { fileURLToPath, URL } from 'node:url'
 
 export default defineConfig({
+  envDir: '../..',
   server: { port: 3000, host: '127.0.0.1' },
   resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
   // Pi's OAuth and provider loaders resolve variable imports relative to

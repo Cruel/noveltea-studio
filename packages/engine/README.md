@@ -95,15 +95,15 @@ Configure `tracing: StoryEngineTracingOptions` on `StoryEngine` (or set standard
 
 ## LangGraph Studio
 
-From the repository root, copy the Studio templates and start the server:
+From the repository root, copy the root `.env.example` (if you do not already have a root `.env`) and the local Studio config template, set `NOVELTEA_STUDIO_CONFIG=./studio-config.local.mjs` in `.env`, and start the server:
 
 ```sh
-cp packages/engine/.env.example packages/engine/.env
+cp -n .env.example .env
 cp packages/engine/studio-config.example.mjs packages/engine/studio-config.local.mjs
 pnpm --filter @noveltea/engine studio
 ```
 
-LangGraph loads `packages/engine/.env`, and Git ignores both local files. `NOVELTEA_STUDIO_CONFIG` points to a module whose default export is `StudioGraphOptions` (same fields as `StoryEngineOptions`, with `checkpointPath` optional). You can also export it in your shell instead of using an `.env` file; use an absolute path or a path relative to `packages/engine`. To run a Turn, the example runtime uses your local Pi credentials. Make sure `noveltea` is on `PATH`, and set `NOVELTEA_SKILLS_DIR` in `.env` if the skills are not installed in a standard location.
+LangGraph loads the repo-root `.env` (`../../.env` from `packages/engine/langgraph.json`), and Git ignores both local files. `NOVELTEA_STUDIO_CONFIG` points to a module whose default export is `StudioGraphOptions` (same fields as `StoryEngineOptions`, with `checkpointPath` optional). You can also export it in your shell instead of using an `.env` file; use an absolute path or a path relative to `packages/engine`. To run a Turn, the example runtime uses your local Pi credentials. Make sure `noveltea` is on `PATH`, and set `NOVELTEA_SKILLS_DIR` in `.env` if the skills are not installed in a standard location.
 
 This serves [packages/engine/langgraph.json](langgraph.json) (`./src/studio-graph.ts:graph`), which calls `createStoryGraph(options)` to expose the production 6-node graph without creating a separate SQLite database. In Studio, submit graph input as `{"turn": {"ownerId": "local-owner", "threadId": "harbor-thread", "storyRoot": "/absolute/path/to/worktree", "objective": "Fix the spelling of harbor"}}`. Use a dedicated development worktree; runs make real Git commits.
 
