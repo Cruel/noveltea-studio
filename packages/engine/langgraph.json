@@ -1,6 +1,7 @@
 {
   "$schema": "https://langgra.ph/schema.json",
   "node_version": "22",
+  "env": ".env",
   "graphs": {
     "story": "./src/studio-graph.ts:graph"
   }
