@@ -14,6 +14,7 @@ export type ServiceEvent = TurnEvent | (ThreadKey & { type: 'thread_changed' })
 
 /** Transport-neutral boundary; no graph, Git path or checkpoint saver leaks to routes. */
 export interface TurnService {
+  inspectStagedDiff(key: ThreadKey, checkpointId: string): Promise<{ commitSha: string; draftSha: string; patch: string }>
   startTurn(input: StartRequest): Promise<void>
   resumeTurn(input: ResumeTurnInput): Promise<void>
   queueSteering(input: ThreadKey & { message: string }): Promise<Steering>

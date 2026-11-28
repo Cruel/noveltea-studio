@@ -6,6 +6,7 @@ import type { KyselySteeringStore } from '../db/steering-store'
 import type { StoryRepoManager } from './story-repo.server'
 import type { SettingsService } from './settings.server'
 import { budgetSchema } from './settings'
+import { summarizeAuthorResponse } from './author-response-summary'
 import type { ForkRequest, ServiceEvent, StartRequest, TurnService } from './turn-service'
 
 const keyOf = (key: ThreadKey) => JSON.stringify([key.ownerId, key.threadId])
@@ -116,6 +117,16 @@ export class EmbeddedTurnService implements TurnService {
     })
   }
 
+  async inspectStagedDiff(key: ThreadKey, checkpointId: string) {
+    await this.store.getThread(key.ownerId, key.threadId)
+    const inspection = await this.engine.inspectThread({ ...key, historyLimit: 1 })
+    if (!inspection || inspection.checkpointId !== checkpointId || !inspection.draftSha ||
+        !inspection.pendingAuthorPrompt || !('draftSha' in inspection.pendingAuthorPrompt) ||
+        inspection.pendingAuthorPrompt.draftSha !== inspection.draftSha) throw new Error('Staged draft changed; reload before inspecting')
+    const { commitSha, draftSha } = inspection
+    return { commitSha, draftSha, patch: await this.repos.stagedDiff(key.ownerId, key.threadId, commitSha, draftSha) }
+  }
+
   async resumeTurn(input: ResumeTurnInput) {
     const key = { ownerId: input.ownerId, threadId: input.threadId }
     await this.launch(key, async () => {
@@ -124,10 +135,19 @@ export class EmbeddedTurnService implements TurnService {
       const previous = await this.engine.inspectThread({ ...key, historyLimit: 1 })
       if (!previous || !['paused', 'interrupted'].includes(previous.status)) throw new Error('No resumable Turn')
       if (previous?.checkpointId !== thread.forkedFromCheckpointId) await this.summarize(key, previous)
-      if (input.checkpointId && input.checkpointId !== previous.checkpointId) throw new Error('The Thread checkpoint changed; reload before responding')
+      if ((previous.pendingAuthorPrompt && !input.checkpointId) || (input.checkpointId && input.checkpointId !== previous.checkpointId)) throw new Error('The Thread checkpoint changed; reload before responding')
       const response = parseResumeResponse(previous.pendingAuthorPrompt, input.response)
+      if (previous.pendingAuthorPrompt?.kind === 'turn_pause' && previous.pendingAuthorPrompt.reason === 'budget') {
+        const fields = { wall_time: ['maxWallTimeMs', 'elapsedMs'], model_calls: ['maxModelCalls', 'calls'],
+          tokens: ['maxTokens', 'tokens'], cost: ['maxCostUsd', 'costUsd'] } as const
+        const [field, usage] = fields[previous.pendingAuthorPrompt.limit]
+        const proposed = response?.kind === 'continue' ? response.budget?.[field] : undefined
+        if (proposed === undefined || proposed <= Math.max(previous.usage[usage], previous.budget[field] ?? 0)) {
+          throw new Error('Increase the exhausted Turn budget above the current limit and usage')
+        }
+      }
       await this.settings(key)
-      if (response) await this.append(key, 'author_response', 'Author response', response)
+      if (response) await this.append(key, 'author_response', summarizeAuthorResponse(previous.pendingAuthorPrompt, response), response)
       return () => this.engine.resumeTurn({ ...input, response })
     })
   }

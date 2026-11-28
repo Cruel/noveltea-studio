@@ -86,6 +86,7 @@ export interface FoundationApprovalPrompt {
   foundationPath: string;
   foundationId: string;
   foundationTitle: string;
+  direction?: { label: string; value: string }[];
   decisions: CreativeDecisionSummary[];
 }
 

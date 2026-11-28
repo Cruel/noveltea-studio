@@ -3,8 +3,9 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { MessageSquare } from 'lucide-react'
 import type { ServiceEvent, ThreadView, CreativeMode } from '../lib/turn-service'
 import { cancelTurn, requestPause, resumeTurn, queueSteering } from '../lib/studio.functions'
-import { getThreadView, postTurn } from '../lib/turn-client'
+import { getThreadView, postTurn, postResume } from '../lib/turn-client'
 import { Button } from './ui/button'
+import { AuthorPromptCard, type ResumeResponse, type StagedDiff } from './author-prompt-card'
 
 type Activity = { nodes: string[]; unit?: string; reviewRound?: number }
 const nodeLabel = (node: string) => node.replaceAll('_', ' ').replace(':', ' · ')
@@ -38,14 +39,14 @@ function MessageSummary({ message }: { message: ThreadView['messages'][number] }
   } catch { return null }
 }
 
-export function ThreadChatView({ view, activity, mode, setMode, prompt, setPrompt, submit, pending, error, connection, control }:
+export function ThreadChatView({ view, activity, mode, setMode, prompt, setPrompt, submit, pending, error, connection, control, respond, openDiff }:
   { view?: ThreadView; activity: Activity; mode: CreativeMode; setMode: (mode: CreativeMode) => void
     prompt: string; setPrompt: (prompt: string) => void; submit: () => void; pending: boolean; error?: string
-    connection: string; control: (action: 'pause' | 'cancel' | 'resume') => void }) {
+    connection: string; respond?: (checkpointId: string, response: ResumeResponse) => void; openDiff?: (diff: StagedDiff) => void; control: (action: 'pause' | 'cancel' | 'resume') => void }) {
   const inspection = view?.inspection
   const active = view?.busy || inspection?.status === 'active'
   const resumable = inspection?.status === 'paused' || inspection?.status === 'interrupted'
-  const canContinue = resumable && (!inspection?.pendingAuthorPrompt || inspection.pendingAuthorPrompt.kind === 'turn_pause')
+  const canContinue = resumable && !inspection?.pendingAuthorPrompt
   const canCompose = Boolean(view) && !resumable
   function onSubmit(event: FormEvent) { event.preventDefault(); if (prompt.trim() && canCompose && !pending) submit() }
   return <>
@@ -53,6 +54,9 @@ export function ThreadChatView({ view, activity, mode, setMode, prompt, setPromp
       {view?.messages.map(message => <article key={message.id}><small className="muted">{nodeLabel(message.kind)}</small><p>{message.body}</p><MessageSummary message={message} /></article>)}
       {view && !view.messages.length && <div className="empty"><MessageSquare size={26} /><strong>Your conversation starts here</strong>
         <p>Describe the Story you want to develop or a change to make.</p></div>}
+      {inspection?.pendingAuthorPrompt && !active && resumable && respond && <AuthorPromptCard
+        key={inspection.checkpointId} inspection={inspection} disabled={pending} openDiff={openDiff}
+        submit={response => respond(inspection.checkpointId!, response)} />}
       {!view && <p className="hint">Loading Thread…</p>}
     </div>
     {(active || resumable) && <div className="turn-activity" role="status">
@@ -83,7 +87,7 @@ export function ThreadChatView({ view, activity, mode, setMode, prompt, setPromp
   </>
 }
 
-export function ThreadChat({ threadId }: { threadId: string }) {
+export function ThreadChat({ threadId, openDiff }: { threadId: string; openDiff?: (diff: StagedDiff) => void }) {
   const client = useQueryClient()
   const queryKey = ['thread', threadId]
   const query = useQuery({ queryKey, queryFn: () => getThreadView(threadId),
@@ -119,7 +123,8 @@ export function ThreadChat({ threadId }: { threadId: string }) {
   const mode = selectedMode ?? query.data?.defaultMode ?? 'collaborative'
   const active = Boolean(query.data?.busy || query.data?.inspection?.status === 'active')
   const mutation = useMutation({
-    mutationFn: async (action: 'send' | 'pause' | 'cancel' | 'resume') => {
+    mutationFn: async (action: 'send' | 'pause' | 'cancel' | 'resume' | { checkpointId: string; response: ResumeResponse }) => {
+      if (typeof action === 'object') { await postResume(threadId, action); return }
       if (action === 'send') {
         if (active) await queueSteering({ data: { threadId, message: prompt } })
         else await postTurn(threadId, { objective: prompt, mode })
@@ -134,5 +139,6 @@ export function ThreadChat({ threadId }: { threadId: string }) {
   })
   return <ThreadChatView view={query.data} activity={activity} mode={mode} setMode={setMode} prompt={prompt}
     setPrompt={setPrompt} submit={() => mutation.mutate('send')} pending={mutation.isPending}
-    error={mutation.error?.message ?? query.error?.message} connection={connection} control={action => mutation.mutate(action)} />
+    error={mutation.error?.message ?? query.error?.message} connection={connection} control={action => mutation.mutate(action)}
+    respond={(checkpointId, response) => mutation.mutate({ checkpointId, response })} openDiff={openDiff} />
 }

@@ -438,6 +438,7 @@ export function createTurnNodes(
         foundationPath: foundation.path,
         foundationId: foundation.id,
         foundationTitle: foundation.title,
+        direction: foundation.direction,
         decisions: [...foundation.decisions],
       });
     }

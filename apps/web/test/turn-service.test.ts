@@ -215,3 +215,180 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     await rm(root, { recursive: true, force: true })
   }
 })
+
+const foundation = record('creative-direction', 'harbor',
+  'premise: A watchkeeper races the tide.\ncentral_conflict: The fleet cannot see the fog bank.\ngenre: Mystery\ntone: Quiet tension\nplayer_experience: Warn the fleet.\nscope: One evening on the quay.\n', 'Mara keeps watch.')
+  .replace('status: draft', 'status: proposed')
+  .replace('decisions: []', 'decisions:\n  - id: setting\n    statement: Set on the harbor.\n    origin: user\n    authority: user-protected\n  - id: pace\n    statement: Balanced pacing.\n    origin: agent\n    authority: delegated\n  - id: tone\n    statement: Quiet tension.\n    origin: agent\n    authority: delegated')
+
+type Step = (request: PiRunRequest) => Promise<unknown>
+const dispatch = (review = 'trivial') => (request: PiRunRequest) => tool(request, 'dispatch_units', {
+  units: [{ objective: 'Revise the Story', skills: ['nt-narrative-composition'], review }],
+})
+const finish: Step = request => tool(request, 'complete_turn')
+const pass: Step = request => tool(request, 'submit_review', { verdict: 'pass', summary: 'Works', blockers: [], suggestions: [] })
+
+async function hitlFixture(t: import('node:test').TestContext, steps: Step[], existing = true) {
+  const root = await mkdtemp(join(tmpdir(), 'studio-hitl-'))
+  const source = join(root, 'repo')
+  const skillsDir = join(root, 'skills')
+  await mkdir(source)
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+  git(source, 'init', '-qb', 'main')
+  git(source, 'config', 'user.name', 'Studio Test')
+  git(source, 'config', 'user.email', 'studio@example.test')
+  if (existing) {
+    await mkdir(join(source, 'creative-direction'))
+    await mkdir(join(source, 'characters'))
+    await writeFile(join(source, 'creative-direction/harbor.md'), foundation.replace('status: proposed', 'status: approved'))
+    await writeFile(join(source, 'characters/mara.md'), record('character', 'mara', 'motivation: Bring the boats home.\n', 'Mara watches the harbr.'))
+  }
+  git(source, 'add', '.'); git(source, 'commit', '--allow-empty', '-qm', 'Initial')
+  const base = git(source, 'rev-parse', 'HEAD')
+  for (const name of ACTIVE_NOVELTEA_SKILLS) {
+    await mkdir(join(skillsDir, name), { recursive: true })
+    await writeFile(join(skillsDir, name, 'SKILL.md'), '# ' + name)
+  }
+  const db = await openMigratedDatabase({ backend: 'sqlite', path: join(root, 'app.sqlite') })
+  const store = new StudioStore(db.shared)
+  const ownerId = 'owner'
+  await store.ensureUser({ id: ownerId, email: 'owner@test.invalid', name: 'Owner', role: 'admin' })
+  await store.setSettings(ownerId, [{ id: 'all', name: 'All roles', provider: 'test', modelId: 'model', thinking: 'medium', scopes: ['planner', 'author', 'reviewer'] }], {})
+  const repos = new StoryRepoManager(store, join(root, 'data'))
+  const story = await repos.createStory(ownerId, { title: 'Harbor', sourceKind: 'local', repoPath: source })
+  const [thread] = await store.listThreads(ownerId, story.id)
+  assert.ok(thread)
+  const key = { ownerId, threadId: thread.id }
+  const settings = new SettingsService(store, async () => ({ models: [{ provider: 'test', id: 'model', thinkingLevels: ['medium'] }], message: null }))
+  const runtime: PiRuntimeProvider = { async run(request) {
+    const step = steps.shift()
+    assert.ok(step, 'Unexpected Pi call: ' + request.role)
+    await step(request)
+    return { tokens: 7, costUsd: 0.01 }
+  } }
+  let saver = SqliteSaver.fromConnString(join(root, 'checkpoints.sqlite'))
+  const createService = () => new EmbeddedTurnService(store, repos, settings, { runtime, checkpointer: saver, skillsDir, steeringStore: new KyselySteeringStore(db.shared) })
+  let service = createService()
+  t.after(async () => { saver.db.close(); await db.shared.close(); await rm(root, { recursive: true, force: true }) })
+  const request = (method: string, body?: unknown, query = '') => threadTurnResponse(service, key,
+    new Request('http://localhost/turn' + query, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }))
+  const inspect = async () => await (await request('GET')).json() as ThreadView
+  const settle = async () => {
+    let view = await inspect()
+    while (view.busy) { await delay(10); view = await inspect() }
+    assert.notEqual(view.inspection?.status, 'interrupted', JSON.stringify(view.messages))
+    return view
+  }
+  const snapshot = async () => {
+    const reader = (await threadEventResponse(service, key, new AbortController().signal)).body!.getReader()
+    try { const frame = await readFrame(reader); assert.equal(frame.name, 'snapshot'); return frame.data as ThreadView }
+    finally { await reader.cancel() }
+  }
+  return { key, base, steps, inspect, settle, snapshot, request,
+    start: async () => { assert.equal((await request('POST', { objective: 'Develop the harbor Story', mode: 'collaborative' })).status, 202); return settle() },
+    resume: async (view: ThreadView, response: unknown) => {
+      const result = await request('PATCH', { checkpointId: view.inspection!.checkpointId, response })
+      assert.equal(result.status, 202, await result.text())
+      return settle()
+    },
+    restart: () => { saver.db.close(); saver = SqliteSaver.fromConnString(join(root, 'checkpoints.sqlite')); service = createService() },
+    setBudget: (budget: import('@noveltea/engine').TurnBudget) => store.setSettings(ownerId, [{ id: 'all', name: 'All roles', provider: 'test', modelId: 'model', thinking: 'medium', scopes: ['planner', 'author', 'reviewer'] }], budget),
+    git: (...args: string[]) => git(thread.worktreePath, ...args),
+  }
+}
+
+test('API/SSE Baseline discovery and selective Foundation approval survive a restart', { timeout: 30_000 }, async t => {
+  const f = await hitlFixture(t, [
+    request => tool(request, 'ask_author', { questions: [{ id: 'setting', prompt: 'Where?' }] }),
+    request => tool(request, 'dispatch_units', { units: [{ objective: 'Draft Creative Direction', skills: ['nt-story-discovery'] }] }),
+    request => tool(request, 'write', { path: 'creative-direction/harbor.md', content: foundation }),
+    pass, finish,
+  ], false)
+  const questions = await f.start()
+  assert.equal(questions.inspection?.pendingAuthorPrompt?.kind, 'question_set')
+  assert.deepEqual((await f.snapshot()).inspection?.pendingAuthorPrompt, questions.inspection?.pendingAuthorPrompt)
+  const staged = await f.resume(questions, { kind: 'question_set', answers: [{ kind: 'free_text', questionId: 'setting', text: 'Harbor' }] })
+  assert.equal(staged.inspection?.pendingAuthorPrompt?.kind, 'foundation_approval')
+  assert.ok(staged.inspection.pendingAuthorPrompt.direction?.some(field => field.label === 'Premise' && field.value === 'A watchkeeper races the tide.'))
+  assert.equal(f.git('rev-parse', 'HEAD'), f.base)
+  f.restart()
+  assert.deepEqual(await f.snapshot(), staged)
+  const diff = await f.request('GET', undefined, '?stagedDiff=' + staged.inspection!.checkpointId)
+  assert.equal(diff.status, 200)
+  assert.match((await diff.json()).patch, /\+    statement: Balanced pacing/)
+  const stale = await f.request('PATCH', { checkpointId: questions.inspection!.checkpointId, response: { kind: 'foundation_approval', decision: 'approve' } })
+  assert.equal(stale.status, 409)
+  const done = await f.resume(staged, { kind: 'foundation_approval', decision: 'approve', acceptedDecisionIds: ['pace'] })
+  assert.equal(done.inspection?.status, 'completed')
+  assert.equal(f.git('rev-list', '--count', f.base + '..HEAD'), '1')
+  const content = f.git('show', 'HEAD:creative-direction/harbor.md')
+  assert.match(content, /status: approved/)
+  assert.match(content, /id: pace\s+statement: Balanced pacing\.\s+origin: agent\s+authority: user-protected/)
+  assert.match(content, /id: tone\s+statement: Quiet tension\.\s+origin: agent\s+authority: delegated/)
+  assert.match(done.messages.find(m => m.kind === 'author_response' && m.body.includes('Protect:'))!.body, /pace/)
+  assert.equal(f.git('status', '--porcelain'), '')
+})
+
+test('API/SSE Protected canon approval is bound to the exact draft across restart', { timeout: 30_000 }, async t => {
+  for (const decision of ['approve', 'reject', 'revise'] as const) await t.test(decision, async t => {
+    const f = await hitlFixture(t, [dispatch(), request => tool(request, 'edit', {
+      path: 'creative-direction/harbor.md', oldText: 'Set on the harbor.', newText: 'Set in the mountains.',
+    }), ...(decision === 'revise' ? [async (request: PiRunRequest) => { assert.match(request.prompt, /Keep harbor/); await finish(request) }] : [finish])])
+    const staged = await f.start()
+    const prompt = staged.inspection?.pendingAuthorPrompt
+    assert.equal(prompt?.kind, 'protected_canon_approval')
+    assert.equal(prompt.findings[0]!.decisionId, 'creative-direction.harbor#setting')
+    assert.equal(prompt.findings[0]!.after?.statement, 'Set in the mountains.')
+    f.restart()
+    assert.deepEqual((await f.snapshot()).inspection?.pendingAuthorPrompt, prompt)
+    const wrong = await f.request('PATCH', { checkpointId: staged.inspection!.checkpointId, response: { kind: prompt.kind, decision: 'approve', draftSha: f.base } })
+    assert.equal(wrong.status, 409)
+    assert.deepEqual((await f.inspect()).messages, staged.messages)
+    const done = await f.resume(staged, { kind: prompt.kind, decision, draftSha: prompt.draftSha, ...(decision === 'approve' ? {} : { feedback: 'Keep harbor' }) })
+    assert.equal(done.inspection?.status, 'completed')
+    assert.equal(f.git('rev-list', '--count', f.base + '..HEAD'), decision === 'approve' ? '1' : '0')
+  })
+})
+
+test('API/SSE Validation escalation and Budget pause continue through author decisions', { timeout: 30_000 }, async t => {
+  await t.test('validation discard', async t => {
+    const f = await hitlFixture(t, [dispatch(), ...[0, 1, 2, 3].map(i => (request: PiRunRequest) =>
+      tool(request, 'write', { path: 'characters/ivo.md', content: '---\ntype: character\n---\nInvalid ' + i })), finish])
+    const staged = await f.start()
+    const prompt = (await f.snapshot()).inspection?.pendingAuthorPrompt
+    assert.equal(prompt?.kind, 'validation_escalation')
+    assert.ok(prompt.diagnostics.length)
+    const done = await f.resume(staged, { kind: prompt.kind, draftSha: prompt.draftSha, decision: 'discard', feedback: 'Leave Ivo out' })
+    assert.equal(done.inspection?.status, 'completed')
+    assert.equal(f.git('rev-parse', 'HEAD'), f.base)
+  })
+  await t.test('budget increase', async t => {
+    const f = await hitlFixture(t, [dispatch(), request => tool(request, 'edit', { path: 'characters/mara.md', oldText: 'harbr', newText: 'harbor' }), finish])
+    await f.setBudget({ maxModelCalls: 2 })
+    const paused = await f.start()
+    assert.deepEqual((await f.snapshot()).inspection?.pendingAuthorPrompt, { kind: 'turn_pause', reason: 'budget', limit: 'model_calls' })
+    const wrong = await f.request('PATCH', { checkpointId: paused.inspection!.checkpointId, response: { kind: 'continue', budget: { maxModelCalls: 2 } } })
+    assert.equal(wrong.status, 409)
+    const done = await f.resume(paused, { kind: 'continue', budget: { maxModelCalls: 4 } })
+    assert.equal(done.inspection?.status, 'completed')
+    assert.equal(done.inspection?.budget.maxModelCalls, 4)
+    assert.equal(f.git('rev-list', '--count', f.base + '..HEAD'), '1')
+  })
+})
+
+test('API/SSE Editorial escalation supports accepting, steering, and discarding', { timeout: 30_000 }, async t => {
+  for (const decision of ['accept', 'steer', 'discard'] as const) await t.test(decision, async t => {
+    const edit = (oldText: string, newText: string): Step => request => tool(request, 'edit', { path: 'characters/mara.md', oldText, newText })
+    const block = (round: number): Step => request => tool(request, 'submit_review', { verdict: 'revise', summary: 'Unclear motivation', blockers: ['Clarify motivation ' + round], suggestions: [] })
+    const f = await hitlFixture(t, [dispatch('standard'), edit('harbr', 'draft 1'), block(1), edit('draft 1', 'draft 2'), block(2), edit('draft 2', 'draft 3'), block(3),
+      ...(decision === 'steer' ? [edit('draft 3', 'harbor for her sister'), pass] : []), finish])
+    const staged = await f.start()
+    const prompt = (await f.snapshot()).inspection?.pendingAuthorPrompt
+    assert.equal(prompt?.kind, 'editorial_escalation')
+    assert.deepEqual(prompt.blockers, ['Clarify motivation 3'])
+    const done = await f.resume(staged, { kind: prompt.kind, draftSha: prompt.draftSha, decision, ...(decision === 'steer' ? { feedback: 'Clarify her sister' } : {}) })
+    assert.equal(done.inspection?.status, 'completed')
+    assert.equal(f.git('rev-list', '--count', f.base + '..HEAD'), decision === 'discard' ? '0' : '1')
+    assert.match(f.git('show', 'HEAD:characters/mara.md'), decision === 'discard' ? /harbr/ : decision === 'steer' ? /harbor for her sister/ : /draft 3/)
+  })
+})

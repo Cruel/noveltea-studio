@@ -14,6 +14,7 @@ export interface FoundationRecord {
   readonly title: string;
   readonly status: string;
   readonly decisions: readonly CreativeDecisionSummary[];
+  readonly direction: { label: string; value: string }[];
 }
 
 interface RawValidationSummary {
@@ -36,6 +37,12 @@ interface RawFullValidation {
         id?: string;
         title?: string;
         status?: string;
+      premise?: unknown;
+      central_conflict?: unknown;
+      genre?: unknown;
+      tone?: unknown;
+      player_experience?: unknown;
+      scope?: unknown;
         decisions?: Array<{
           id?: string;
           statement?: string;
@@ -103,6 +110,14 @@ export async function inspectFoundationRecord(
     title: match.metadata.title,
     status: match.metadata.status,
     decisions,
+    direction: [
+      ["Premise", match.metadata.premise],
+      ["Central conflict", match.metadata.central_conflict],
+      ["Genre", match.metadata.genre],
+      ["Tone", match.metadata.tone],
+      ["Player experience", match.metadata.player_experience],
+      ["Scope", match.metadata.scope],
+    ].flatMap(([label, value]) => typeof label === "string" && typeof value === "string" ? [{ label, value }] : []),
   };
 }
 

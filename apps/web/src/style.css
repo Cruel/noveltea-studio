@@ -67,3 +67,12 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .composer select { background: var(--color-muted); border-radius: 4px; padding: 4px; }
 .composer .connection { margin-left: auto; }
 .turn-activity { display: grid; gap: 4px; padding: 10px 16px; background: var(--color-muted); font-size: 12px; }
+.author-card { display: grid; gap: 8px; padding: 12px; background: var(--color-muted); border-radius: 6px; overflow-wrap: anywhere; }
+.author-card form, .prompt-fields, .author-card fieldset, .author-card label:not(.prompt-option) { display: grid; gap: 8px; min-width: 0; }
+.author-card h3, .author-card legend { font-weight: 600; }
+.author-card fieldset, .author-card .decision { padding: 8px 0; border-top: 1px solid var(--color-border); }
+.prompt-option { display: flex; align-items: baseline; gap: 8px; }
+.recommended { display: inline-flex; gap: 4px; align-items: center; color: #ebc875; font-size: 12px; }
+.author-card textarea, .author-card input[type=number] { background: var(--color-background); padding: 6px; border-radius: 4px; width: 100%; }
+.author-card pre, .staged-diff { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.staged-diff { padding: 12px; font-size: 12px; overflow: auto; }

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { ThreadKey } from '@noveltea/engine'
+import type { ThreadKey, ResumeTurnInput } from '@noveltea/engine'
 import type { ServiceEvent, TurnService } from './turn-service'
 
 /** Subscribe before reading the snapshot so no event can fall into a reconnect gap.
@@ -60,7 +60,22 @@ const startInput = z.strictObject({
 })
 
 export async function threadTurnResponse(service: TurnService, key: ThreadKey, request: Request) {
-  if (request.method === 'GET') return Response.json(await service.inspectThread(key), { headers: { 'Cache-Control': 'no-store' } })
+  if (request.method === 'GET') {
+    const checkpointId = new URL(request.url).searchParams.get('stagedDiff')
+    if (checkpointId) {
+      try { return Response.json(await service.inspectStagedDiff(key, checkpointId), { headers: { 'Cache-Control': 'no-store' } }) }
+      catch (error) { return new Response(error instanceof Error ? error.message : 'Could not inspect staged draft', { status: 409 }) }
+    }
+    return Response.json(await service.inspectThread(key), { headers: { 'Cache-Control': 'no-store' } })
+  }
+  if (request.method === 'PATCH') {
+    const parsed = z.strictObject({ checkpointId: z.string().min(1), response: z.unknown() }).safeParse(await request.json().catch(() => null))
+    if (!parsed.success) return new Response('Invalid author response', { status: 400 })
+    try {
+      await service.resumeTurn({ ...key, checkpointId: parsed.data.checkpointId, response: parsed.data.response as ResumeTurnInput['response'] })
+      return new Response(null, { status: 202 })
+    } catch (error) { return new Response(error instanceof Error ? error.message : 'Could not resume Turn', { status: 409 }) }
+  }
   const parsed = startInput.safeParse(await request.json().catch(() => null))
   if (!parsed.success) return new Response('Invalid Turn request', { status: 400 })
   try {

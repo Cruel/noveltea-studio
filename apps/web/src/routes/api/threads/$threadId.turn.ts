@@ -12,5 +12,5 @@ async function handle({ params, request }: { params: { threadId: string }; reque
 }
 
 export const Route = createFileRoute('/api/threads/$threadId/turn')({
-  server: { handlers: { GET: handle, POST: handle } },
+  server: { handlers: { GET: handle, POST: handle, PATCH: handle } },
 })

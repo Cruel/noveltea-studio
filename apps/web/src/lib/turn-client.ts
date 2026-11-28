@@ -12,3 +12,10 @@ export async function getThreadView(threadId: string): Promise<ThreadView> {
 export async function postTurn(threadId: string, input: { objective: string; mode: CreativeMode }) {
   await check(await fetch(url(threadId), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }))
 }
+
+export async function postResume(threadId: string, input: { checkpointId: string; response: import('@noveltea/engine').ResumeTurnInput['response'] }) {
+  await check(await fetch(url(threadId), { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }))
+}
+export async function getStagedDiff(threadId: string, checkpointId: string): Promise<{ commitSha: string; draftSha: string; patch: string }> {
+  return (await check(await fetch(url(threadId) + '?stagedDiff=' + encodeURIComponent(checkpointId)))).json()
+}
