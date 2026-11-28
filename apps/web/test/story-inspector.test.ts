@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, mkdir, rm, writeFile, symlink, readFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdtemp, mkdir, rm, writeFile, symlink, readFile, cp } from 'node:fs/promises'
+import { tmpdir, homedir } from 'node:os'
 import { join } from 'node:path'
 import { openMigratedDatabase } from '../src/db/migrations'
 import { StudioStore } from '../src/db/studio-store'
@@ -98,6 +98,38 @@ test('owner-scoped inspector reads immutable draft and committed Story trees, ne
         assert.deepEqual(staged.stagedPaths, ['characters/ada.md'])
       }
     }
+  } finally {
+    await connection.shared.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('inspector exposes native authored-content and route metrics and related context', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'studio-inspector-metrics-'))
+  const connection = await openMigratedDatabase({ backend: 'sqlite', path: ':memory:' })
+  try {
+    const store = new StudioStore(connection.shared)
+    const owner = await store.ensureUser({ id: 'owner', name: 'Owner', email: 'owner@local.invalid', role: 'author' })
+    const repo = join(dir, 'repo')
+    await mkdir(repo)
+    await git(repo, 'init', '-b', 'main')
+    await cp(join(homedir(), 'dev/noveltea-skills/skills/nt-catalog/examples/harbor-note'), join(repo, 'story'), { recursive: true })
+    await commit(repo, 'Harbor Note')
+    const repos = new StoryRepoManager(store, join(dir, 'data'))
+    const story = await repos.createStory(owner.id, { title: 'Harbor Note', sourceKind: 'local', repoPath: repo, storySubdir: 'story' })
+    const [thread] = await store.listThreads(owner.id, story.id)
+    const key = { ownerId: owner.id, threadId: thread!.id }
+    const inspector = new StoryInspectorService(repos, async () => null)
+    const catalog = await inspector.catalog(key)
+    assert.ok(catalog.totalWordCount !== null && catalog.totalWordCount > 0)
+    assert.equal(catalog.records.find(r => r.id === 'authored-content.note-text')?.wordCount, catalog.totalWordCount)
+    assert.equal(catalog.files.find(f => f.path === 'authored-content/note-text.md')?.wordCount, catalog.totalWordCount)
+    assert.ok(catalog.routes.length >= 2)
+    assert.ok(catalog.routes.every(r => r.wordCount !== null && r.wordCount > 0))
+    const context = await inspector.context(key, 'milestone.note-decided')
+    assert.equal(context.success, true)
+    assert.ok(context.manifest?.files.some(f => f.id === 'milestone.note-decided'))
+    await assert.rejects(inspector.context(key, 'missing.record'), /Story record not found/)
   } finally {
     await connection.shared.close()
     await rm(dir, { recursive: true, force: true })

@@ -176,7 +176,7 @@ export class StoryInspectorService {
       const records: StoryRecord[] = validation.catalog.records.flatMap(({ path, metadata }) =>
         indexed.has(path) && metadata?.id && metadata.type ? [{ id: metadata.id, type: metadata.type, title: metadata.title ?? metadata.id,
           status: metadata.status ?? 'unknown', path, wordCount: content.get(path) }] : [])
-      return { revision, commitSha, draftSha, records, files: entries.map(({ path, size }) => ({ path, size })),
+      return { revision, commitSha, draftSha, records, files: entries.map(({ path, size }) => ({ path, size, wordCount: content.get(path) })),
         diagnostics: validation.diagnostics.map(({ code, message, path }) => ({ code, message, ...(path && indexed.has(path) ? { path } : {}) })),
         valid: validation.success, readiness: stages(validation.readiness?.design), approvedReadiness: stages(validation.readiness?.approved),
         totalWordCount: metrics.metrics?.contentFootprint?.totalWordCount ?? null,

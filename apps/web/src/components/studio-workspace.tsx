@@ -5,6 +5,7 @@ import { ThreadChat } from './thread-chat'
 import { Button } from './ui/button'
 import { SettingsPanel } from './settings-panel'
 import { Inspector, type InspectorSelection } from './story-inspector'
+import type { InspectorRevision } from '../lib/story-inspector'
 import { archiveThread, createStory, createThread, deleteThread, getWorkspace, renameThread } from '../lib/studio.functions'
 
 type Workspace = Awaited<ReturnType<typeof getWorkspace>>

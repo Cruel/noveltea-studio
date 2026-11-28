@@ -9,7 +9,7 @@ const catalog: Catalog = {
   revision: 'draft', commitSha: 'base', draftSha: 'draft', valid: true,
   records: [{ id: 'milestone.one', type: 'milestone', path: 'milestones/one.md', title: 'One', status: 'draft' },
     { id: 'authored-content.text', type: 'authored-content', path: 'authored-content/text.md', title: 'Text', status: 'draft', wordCount: 42 }],
-  files: [{ path: 'milestones/one.md', size: 100 }], diagnostics: [], readiness: { foundation: 'passed' }, approvedReadiness: {},
+  files: [{ path: 'milestones/one.md', size: 100 }, { path: 'authored-content/text.md', size: 150, wordCount: 42 }], diagnostics: [], readiness: { foundation: 'passed' }, approvedReadiness: {},
   totalWordCount: 42, routes: [{ id: 'route', wordCount: 42, totalMinutes: 3 }], commits: [], stagedPaths: [], verifiedPaths: [], milestoneIds: [],
 }
 test('Story inspector has three tabs and Outline groups native records and activity', () => {
@@ -20,6 +20,10 @@ test('Story inspector has three tabs and Outline groups native records and activ
   })
   const highlights = recordHighlights(catalog, activity)
   assert.deepEqual(highlights, { 'milestone.one': 'working', 'authored-content.text': 'staged' })
+  const verified = applyInspectorEvent(activity, {
+    type: 'checkpoint_committed', ownerId: 'owner', threadId: 'thread', commitSha: 'verified', changedPaths: ['authored-content/text.md'],
+  })
+  assert.deepEqual(recordHighlights(catalog, verified), { 'authored-content.text': 'verified' })
   const outline = renderToStaticMarkup(<Outline catalog={catalog} highlights={highlights} open={() => {}} />)
   for (const value of ['Milestones', 'Authored Content', 'working', 'staged', '42', 'passed']) assert.match(outline, new RegExp(value))
 })
@@ -27,6 +31,7 @@ test('Explorer and Diff render read-only content without executing markup', () =
   const explorer = renderToStaticMarkup(<Explorer files={catalog.files} selected="milestones/one.md" select={() => {}}
     markdown={'---\nid: milestone.one\n---\n# Heading\n<script>alert(1)</script>'} />)
   assert.match(explorer, /one.md/)
+  assert.match(explorer, /42 words/)
   assert.match(explorer, /milestone.one/)
   assert.match(explorer, /<h1>Heading<\/h1>/)
   assert.doesNotMatch(explorer, /<script>/)

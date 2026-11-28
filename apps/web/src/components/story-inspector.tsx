@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { BookOpen, FileText, GitCompare } from 'lucide-react'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
 import { getStoryCatalog, getStoryDiff, getStoryFile } from '../lib/studio.functions'
-import { applyInspectorEvent, recordHighlights, snapshotActivity, type Activity, type Catalog, type Highlight, type StoryDiff, type StoryFile } from '../lib/story-inspector'
+import { applyInspectorEvent, inspectorEventRefreshesCatalog, recordHighlights, snapshotActivity, type Activity, type Catalog, type Highlight, type StoryDiff, type StoryFile } from '../lib/story-inspector'
 import type { ServiceEvent, ThreadView } from '../lib/turn-service'
 
 const groups: Record<string, string> = {
@@ -35,7 +35,7 @@ export function Outline({ catalog, highlights, open }: { catalog: Catalog; highl
   </div>
 }
 
-type Tree = { directories: Map<string, Tree>; files: { name: string; path: string }[] }
+type Tree = { directories: Map<string, Tree>; files: { name: string; path: string; wordCount?: number }[] }
 function fileTree(files: StoryFile[]): Tree {
   const root: Tree = { directories: new Map(), files: [] }
   for (const file of files) {
@@ -46,14 +46,14 @@ function fileTree(files: StoryFile[]): Tree {
       if (!node.directories.has(part)) node.directories.set(part, { directories: new Map(), files: [] })
       node = node.directories.get(part)!
     }
-    node.files.push({ name, path: file.path })
+    node.files.push({ name, path: file.path, wordCount: file.wordCount })
   }
   return root
 }
 function FileTree({ tree, selected, select }: { tree: Tree; selected?: string; select: (path: string) => void }) {
   return <ul className="story-file-tree">
     {[...tree.directories].map(([name, child]) => <li key={name}><details open><summary>{name}</summary><FileTree tree={child} selected={selected} select={select} /></details></li>)}
-    {tree.files.map(file => <li key={file.path}><button className="navigation" aria-current={file.path === selected ? 'true' : undefined} onClick={() => select(file.path)}>{file.name}</button></li>)}
+    {tree.files.map(file => <li key={file.path}><button className="navigation" aria-current={file.path === selected ? 'true' : undefined} onClick={() => select(file.path)}><span>{file.name}</span>{file.wordCount !== undefined && <small className="muted">{file.wordCount} words</small>}</button></li>)}
   </ul>
 }
 export function Explorer({ files, selected, select, markdown }: { files: StoryFile[]; selected?: string; select: (path: string) => void; markdown?: string }) {
@@ -102,14 +102,15 @@ export function Diff({ diff }: { diff: StoryDiff }) {
   </div>
 }
 
-const tabs = [{ id: 'outline', name: 'Outline', Icon: BookOpen }, { id: 'explorer', name: 'Explorer', Icon: FileText }, { id: 'diff', name: 'Diff', Icon: GitCompare }]
-export type InspectorSelection = { tab: string; revision?: string }
+const tabs = [{ id: 'outline', name: 'Outline', Icon: BookOpen }, { id: 'explorer', name: 'Explorer', Icon: FileText }, { id: 'diff', name: 'Diff', Icon: GitCompare }] as const
+type InspectorTab = typeof tabs[number]['id']
+export type InspectorSelection = { tab: InspectorTab; revision?: string }
 export function Inspector({ threadId, selection }: { threadId?: string; selection?: InspectorSelection } = {}) {
   return threadId ? <ConnectedInspector threadId={threadId} selection={selection} /> :
     <InspectorTabs tab="outline" setTab={() => {}}><div className="empty">Select a Thread to inspect its Story.</div></InspectorTabs>
 }
-function InspectorTabs({ tab, setTab, children }: { tab: string; setTab: (tab: string) => void; children: React.ReactNode }) {
-  return <Tabs value={tab} onValueChange={setTab} className="inspector-tabs">
+function InspectorTabs({ tab, setTab, children }: { tab: InspectorTab; setTab: (tab: InspectorTab) => void; children: React.ReactNode }) {
+  return <Tabs value={tab} onValueChange={value => { if (tabs.some(t => t.id === value)) setTab(value as InspectorTab) }} className="inspector-tabs">
     <TabsList variant="line" className="inspector-bar">{tabs.map(({ id, name, Icon }) =>
       <TabsTrigger key={id} value={id}><Icon />{name}</TabsTrigger>)}</TabsList>
     {tabs.map(({ id }) => <TabsContent key={id} value={id} className="inspector-content">{tab === id ? children : null}</TabsContent>)}
@@ -119,7 +120,7 @@ function InspectorTabs({ tab, setTab, children }: { tab: string; setTab: (tab: s
 /** One catalog query and transient activity overlay, independent of tab presentation. */
 function ConnectedInspector({ threadId, selection }: { threadId: string; selection?: InspectorSelection }) {
   const client = useQueryClient()
-  const [tab, setTab] = useState('outline')
+  const [tab, setTab] = useState<InspectorTab>('outline')
   const [selected, select] = useState<string>()
   const [revision, setRevision] = useState<string>()
   const [activity, setActivity] = useState<Activity>()
@@ -149,7 +150,7 @@ function ConnectedInspector({ threadId, selection }: { threadId: string; selecti
       setActivity(previous => applyInspectorEvent(previous ?? { milestoneIds: [] }, data))
       if (data.type === 'turn_started') setBusy(true)
       if (data.type === 'turn_settled') setBusy(false)
-      if (['draft_snapshotted', 'checkpoint_committed', 'unit_dispatched', 'turn_settled', 'thread_changed', 'node_completed', 'author_prompt_ready'].includes(data.type)) refresh()
+      if (inspectorEventRefreshesCatalog(data)) refresh()
     }
     source.addEventListener('snapshot', snapshot)
     source.addEventListener('progress', progress)

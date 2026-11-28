@@ -45,6 +45,20 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     assert.ok(ready, 'Local admin was not seeded before the first request: ' + logs)
     browser = await chromium.launch({ headless: true })
     const page = await browser.newPage()
+    await page.addInitScript(`
+      (() => {
+        const Native = window.EventSource;
+        const sources = new Set();
+        window.EventSource = class extends Native {
+          constructor(url, init) { super(url, init); sources.add(this); }
+          close() { sources.delete(this); super.close(); }
+        };
+        window.emitTestProgress = (threadId, payload) => {
+          for (const source of sources) if (source.url.endsWith('/' + threadId + '/events'))
+            source.dispatchEvent(new MessageEvent('progress', { data: JSON.stringify(payload) }));
+        };
+      })()
+    `)
     page.setDefaultTimeout(5000)
     const errors: string[] = []
     page.on('pageerror', error => errors.push(error.message))
@@ -264,6 +278,29 @@ initial_knowledge: []
     await inspector.getByRole('tab', { name: 'Diff' }).click()
     await inspector.getByText('+title: Original Ada', { exact: true }).waitFor()
     await inspector.getByLabel('Diff layout').selectOption('split')
+    await inspector.getByText('+title: Original Ada', { exact: true }).waitFor()
+
+    // Drive the real inspector query against the isolated Thread repository.
+    // The transport fixture emits the same checkpoint event as StoryEngine.
+    const inspectionDb = new Database(join(dir, 'data', 'studio.sqlite'), { readonly: true })
+    const inspected = inspectionDb.prepare("select id, worktree_path as path from threads where story_id = (select id from stories where title = 'Connected Story')").get() as { id: string; path: string }
+    inspectionDb.close()
+    const checkpoint = 'commit'
+    const threadGit = (...args: string[]) => execFileSync('git', args, { cwd: inspected.path, encoding: 'utf8' }).trim()
+    const priorSha = threadGit('rev-parse', 'HEAD')
+    await writeFile(join(inspected.path, 'story', 'characters', 'ada.md'), record('Verified Ada'))
+    threadGit('add', '.')
+    threadGit('-c', 'user.name=Test', '-c', 'user.email=test@local.invalid', 'commit', '-m', checkpoint)
+    const promotedSha = threadGit('rev-parse', 'HEAD')
+    await inspector.getByRole('tab', { name: 'Outline' }).click()
+    await page.evaluate(({ threadId, commitSha }) => {
+      const emit = (window as unknown as { emitTestProgress: (threadId: string, payload: unknown) => void }).emitTestProgress
+      emit(threadId, { type: 'checkpoint_committed', threadId, ownerId: 'local-admin', commitSha, changedPaths: ['characters/ada.md'] })
+    }, { threadId: inspected.id, commitSha: promotedSha })
+    await inspector.getByRole('button', { name: /Verified Ada.*verified/ }).waitFor()
+    await inspector.getByRole('tab', { name: 'Diff' }).click()
+    await inspector.getByText('+title: Verified Ada', { exact: true }).waitFor()
+    await inspector.getByLabel('Diff revision').selectOption(priorSha)
     await inspector.getByText('+title: Original Ada', { exact: true }).waitFor()
     await page.reload()
     await page.getByRole('button', { name: 'Connected Story', exact: true }).waitFor()
