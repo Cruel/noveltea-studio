@@ -89,10 +89,18 @@ export type { AuthorExchange, AuthorPrompt, AuthorResponse, AuthorResponseInput,
 function unitCommitMessage({ title, objective }: UnitDispatch): string {
   const firstLine = objective.split(/\r?\n|\r/, 1)[0]!.trim();
   const characters = Array.from(firstLine);
-  const prefix = characters.slice(0, MAX_UNIT_TITLE_LENGTH - 3).join("");
-  const fallback = characters.length <= MAX_UNIT_TITLE_LENGTH ? firstLine
-    : `${(prefix.replace(/\s+\S*$/, "") || prefix).trimEnd()}...`;
-  return `${title ?? fallback}\n\n${objective}`;
+  let fallback = firstLine;
+  if (characters.length > MAX_UNIT_TITLE_LENGTH) {
+    const maxPrefix = MAX_UNIT_TITLE_LENGTH - 3;
+    const prefix = characters.slice(0, maxPrefix).join("");
+    const nextChar = characters[maxPrefix];
+    const trimmed = nextChar !== undefined && /\s/.test(nextChar)
+      ? prefix.trimEnd()
+      : (prefix.replace(/\s+\S*$/, "") || prefix).trimEnd();
+    fallback = `${trimmed}...`;
+  }
+  const subject = title ?? fallback;
+  return subject === objective.trim() ? subject : `${subject}\n\n${objective}`;
 }
 
 function needsEditorialReview(unit: UnitDispatch | undefined) {
@@ -578,7 +586,7 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver
   }
 
   async function runPi(state: TurnState, context: NodeContext,
-    request: Omit<PiRunRequest, "ownerId" | "threadId" | "roleConfig" | "extensions" | "signal" | "remainingBudget">,
+    request: Omit<PiRunRequest, "ownerId" | "threadId" | "roleConfig" | "roles" | "extensions" | "signal" | "remainingBudget">,
     lens?: ReviewLens) {
     const cancel = context.activity?.controller.signal;
     cancel?.throwIfAborted();
@@ -609,6 +617,7 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver
           ownerId: state.ownerId,
           threadId: state.threadId,
           roleConfig,
+          ...(options.roles ? { roles: options.roles } : {}),
           extensions,
           signal,
           remainingBudget: remaining,

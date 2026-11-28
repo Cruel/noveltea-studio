@@ -26,6 +26,7 @@ export interface PiRunRequest {
   readonly threadId: string;
   readonly role: PiRole;
   readonly roleConfig: PiRoleConfig;
+  readonly roles?: PiRoleConfigs;
   readonly sessionId: string;
   readonly prompt: string;
   readonly skills: readonly InstalledSkill[];

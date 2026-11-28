@@ -166,6 +166,27 @@ test("Editorial blockers revise the staged draft in the same writer session befo
   assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
 });
 
+test("fallback commit subject keeps a complete word ending right before the 72-character boundary", async (t) => {
+  const f = await fixture(t);
+  // First 69 characters end right at the end of "during" followed by a space.
+  const objective = "Show why Mara keeps watch for her missing sister's boat safely during the storm.";
+  const engine = new StoryEngine({
+    ...f,
+    roles,
+    runtime: scripted(
+      dispatch(objective),
+      async (request) => {
+        await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+      },
+      complete,
+    ),
+  });
+  t.after(() => engine.close());
+  await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective });
+  assert.equal(f.git("log", "-1", "--format=%s"), "Show why Mara keeps watch for her missing sister's boat safely during...");
+  assert.equal(f.git("log", "-1", "--format=%b"), objective);
+});
+
 test("advisory-only Editorial feedback checkpoints the reviewed draft without another writer run", async (t) => {
   const f = await fixture(t);
   const runtime = scripted(
@@ -854,6 +875,9 @@ test("a trivial Work unit checkpoints exactly one clean Thread commit and prunes
     assert.equal(state.usage.tokens, 21);
     assert.equal(f.git("status", "--porcelain"), "");
     assert.equal(await readFile(join(f.storyRoot, "characters/mara.md"), "utf8"), mara.replace("harbr", "harbor"));
+    // Short single-line objective without title should not duplicate itself into the commit body.
+    assert.equal(f.git("log", "-1", "--format=%s"), turn.objective);
+    assert.equal(f.git("log", "-1", "--format=%b"), "");
   } finally {
     engine.close();
   }

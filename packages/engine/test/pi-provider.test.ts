@@ -950,11 +950,88 @@ test("createPiRuntimeProvider registers tracing extensions and reports unknown m
   );
 });
 
-test("mixed role preset assigns Sol to planning and Editorial review and Luna high to authoring", () => {
+test("mixed role preset assigns Sol to planning and Editorial review and Luna high to authoring with bounded planner guidance", async (t) => {
   const roles: PiRoleConfigs = createMixedRoleConfigs();
   assert.deepEqual(roles, {
     planner: { model: "gpt-6.2-sol", thinking: "medium" },
     author: { model: "gpt-6-luna", thinking: "high" },
     reviewer: { model: "gpt-6.2-sol", thinking: "medium" },
   });
+
+  const f = await createFixture(t);
+  const solModel = makeModel("openai-codex", "gpt-6.2-sol");
+  const lunaModel = makeModel("openai-codex", "gpt-6-luna");
+  const fake = createFakeModelRuntime([solModel, lunaModel], (call) => {
+    const lastMessage = call.context.messages.at(-1);
+    if (lastMessage?.role === "toolResult") {
+      return { text: "Done.", inputTokens: 10, outputTokens: 5, costUsd: 0.001 };
+    }
+    return {
+      toolCalls: [{ name: "complete_turn", arguments: {} }],
+      inputTokens: 20,
+      outputTokens: 10,
+      costUsd: 0.001,
+    };
+  });
+
+  const engine = new StoryEngine({
+    runtime: createPiRuntimeProvider({
+      modelRuntime: fake.runtime,
+      sessionsDir: f.sessionsDir,
+    }),
+    checkpointPath: f.checkpointPath,
+    skillsDir: f.skillsDir,
+    roles,
+    tracing: { enabled: false },
+  });
+  t.after(() => engine.close());
+
+  await engine.startTurn({
+    ownerId: "owner-mixed",
+    threadId: "thread-mixed",
+    storyRoot: f.storyRoot,
+    objective: "Check Story readiness",
+  });
+
+  assert.ok(fake.calls.length >= 1);
+  assert.equal(fake.calls[0]!.model.id, "gpt-6.2-sol");
+  assert.equal(fake.calls[0]!.options?.reasoning, "medium");
+  assert.match(fake.calls[0]!.systemPrompt, /bounded single-stage units/i);
+
+  // Pure Sol config should not inject Luna bounded-unit guidance by default.
+  const solOnlyFixture = await createFixture(t);
+  const solOnlyFake = createFakeModelRuntime([solModel], (call) => {
+    const lastMessage = call.context.messages.at(-1);
+    if (lastMessage?.role === "toolResult") {
+      return { text: "Done.", inputTokens: 10, outputTokens: 5, costUsd: 0.001 };
+    }
+    return {
+      toolCalls: [{ name: "complete_turn", arguments: {} }],
+      inputTokens: 20,
+      outputTokens: 10,
+      costUsd: 0.001,
+    };
+  });
+  const solOnlyEngine = new StoryEngine({
+    runtime: createPiRuntimeProvider({
+      modelRuntime: solOnlyFake.runtime,
+      sessionsDir: solOnlyFixture.sessionsDir,
+    }),
+    checkpointPath: solOnlyFixture.checkpointPath,
+    skillsDir: solOnlyFixture.skillsDir,
+    roles: {
+      planner: { model: "gpt-6.2-sol", thinking: "medium" },
+      author: { model: "gpt-6.2-sol", thinking: "medium" },
+      reviewer: { model: "gpt-6.2-sol", thinking: "medium" },
+    },
+    tracing: { enabled: false },
+  });
+  t.after(() => solOnlyEngine.close());
+  await solOnlyEngine.startTurn({
+    ownerId: "owner-sol",
+    threadId: "thread-sol",
+    storyRoot: solOnlyFixture.storyRoot,
+    objective: "Check Story readiness",
+  });
+  assert.doesNotMatch(solOnlyFake.calls[0]!.systemPrompt, /bounded single-stage units/i);
 });

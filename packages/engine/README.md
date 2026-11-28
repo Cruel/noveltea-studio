@@ -27,7 +27,7 @@ try {
 
 The runtime receives the selected role settings, an engine-assigned Pi session ID, host-resolved skills, and the tools and extensions it should register. Each authoring Work unit gets a fresh writer session and reuses it for validation and Editorial revisions. A read-only final review starts without a writer session. The planner dispatches the first unit in its plan and reassesses the rest after each checkpoint. For a scoped unit, `dispatch_units` accepts `milestone: { id, stage }`, where `stage` is a native readiness stage.
 
-Work units can include an optional single-line `title` (1–72 characters) for their Git commit subject. The full `objective` is retained in the commit body; without a title, the subject is derived from the objective's first line and shortened as needed. An author calling `ask_author` after changing the Story receives a recoverable tool error and should finish the draft for the normal validation and approval gates.
+Work units can include an optional single-line `title` (1–72 characters) for their Git commit subject. The full `objective` is retained in the commit body whenever it differs from the subject; without a title, the subject is derived from the objective's first line and shortened as needed. An author calling `ask_author` after changing the Story receives a recoverable tool error and should finish the draft for the normal validation and approval gates.
 
 ## Real PiRuntimeProvider
 
@@ -42,10 +42,10 @@ const roles = createMixedRoleConfigs();
 // Pass roles to StoryEngine (or StudioGraphOptions).
 ```
 
-The preset selects `gpt-6.2-sol` with medium thinking for planning and Editorial review, and `gpt-6-luna` with high thinking for authoring. Unqualified model IDs use the runtime's configured default provider; authentication remains host-managed. Existing role defaults are unchanged.
+The preset selects `gpt-6.2-sol` with medium thinking for planning and Editorial review, and `gpt-6-luna` with high thinking for authoring (automatically enabling bounded single-stage planner guidance for Luna). Unqualified model IDs use the runtime's configured default provider; authentication remains host-managed. Existing role defaults are unchanged.
 
 - **Credentials:** Uses local Pi credentials and environment auth (`ModelRuntime.create`) by default, or accepts a custom `modelRuntime` instance or `(ownerId) => ModelRuntime` factory for multi-user hosts.
-- **Role-aware execution:** Resolves per-role `model` (`<provider>/<model>` or `<model>` with `defaultProvider`) and `thinking` settings across `planner`, `author`, and `reviewer`. By default, enforces a `thinking: "high"` floor and bounded single-stage Work unit guidance whenever a role targets `gpt-6-luna`.
+- **Role-aware execution:** Resolves per-role `model` (`<provider>/<model>` or `<model>` with `defaultProvider`) and `thinking` settings across `planner`, `author`, and `reviewer`. By default, enforces a `thinking: "high"` floor for `gpt-6-luna` roles and enables bounded single-stage planner guidance whenever the planner or author targets `gpt-6-luna`.
 - **Confined tool & skill surface:** Registers strictly the tools (`WorkspaceToolBackend`, `noveltea_narrative`, and Zod-validated control tools — zero raw `bash`) and extensions (`createPiLangSmithExtension`) supplied by `StoryEngine`, and injects exact host-resolved paths for the consolidated 10-role `noveltea-skills` inventory plus `nt-catalog`.
 - **Session reuse, budgets & telemetry:** Persists Pi `.jsonl` sessions keyed by `ownerId`, `threadId`, and `sessionId` so `author_unit` reopens its context across validation and Editorial revision rounds; checks `remainingBudget` before each additional model call; honors `AbortSignal`; redacts raw provider error payloads; and reports incremental `calls`, `tokens`, and `costUsd`.
 
