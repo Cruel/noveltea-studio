@@ -1,3 +1,4 @@
+import type { StoryDiff } from './story-inspector'
 import type { CreativeMode, ThreadView } from './turn-service'
 
 const url = (threadId: string) => '/api/threads/' + encodeURIComponent(threadId) + '/turn'
@@ -20,6 +21,6 @@ export async function postTurn(threadId: string, input: TurnRequest) {
 export async function postResume(threadId: string, input: { checkpointId: string; response?: import('@noveltea/engine').ResumeTurnInput['response'] }) {
   await check(await fetch(url(threadId), { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }))
 }
-export async function getStagedDiff(threadId: string, checkpointId: string): Promise<{ commitSha: string; draftSha: string; patch: string }> {
+export async function getStagedDiff(threadId: string, checkpointId: string): Promise<StoryDiff> {
   return (await check(await fetch(url(threadId) + '?stagedDiff=' + encodeURIComponent(checkpointId)))).json()
 }

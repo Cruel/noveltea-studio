@@ -147,12 +147,6 @@ export class StoryRepoManager {
       worktreePath, storyRoot: join(worktreePath, story.storySubdir) }
   }
 
-  async stagedDiff(ownerId: string, threadId: string, commitSha: string, draftSha: string) {
-    const { storyRoot } = await this.resolveThread(ownerId, threadId)
-    if (![commitSha, draftSha].every(sha => /^[a-f0-9]{40,64}$/.test(sha))) throw new Error('Invalid staged revision')
-    return git(storyRoot, 'diff', '--no-ext-diff', '--no-textconv', '--no-color', commitSha, draftSha, '--', '.')
-  }
-
   async renameThread(ownerId: string, id: string, name: string) {
     return this.store.renameThread(ownerId, id, title(name))
   }

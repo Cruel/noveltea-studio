@@ -497,6 +497,18 @@ async function hitlFixture(t: import('node:test').TestContext, steps: Step[], ex
   }
 }
 
+async function assertStagedReview(f: Awaited<ReturnType<typeof hitlFixture>>, view: ThreadView, path: string, expected: RegExp) {
+  const inspection = view.inspection!
+  const response = await f.request('GET', undefined, '?stagedDiff=' + inspection.checkpointId)
+  assert.equal(response.status, 200)
+  const diff = await response.json()
+  assert.equal(diff.base, inspection.commitSha)
+  assert.equal(diff.revision, inspection.draftSha)
+  assert.match(diff.files.find((file: { path: string }) => file.path === path).patch, expected)
+  const stale = await f.request('GET', undefined, '?stagedDiff=stale-checkpoint')
+  assert.equal(stale.status, 409)
+}
+
 test('API/SSE Baseline discovery and selective Foundation approval survive a restart', { timeout: 30_000 }, async t => {
   const f = await hitlFixture(t, [
     request => tool(request, 'ask_author', { questions: [{ id: 'setting', prompt: 'Where?' }] }),
@@ -513,9 +525,7 @@ test('API/SSE Baseline discovery and selective Foundation approval survive a res
   assert.equal(f.git('rev-parse', 'HEAD'), f.base)
   f.restart()
   assert.deepEqual(await f.snapshot(), staged)
-  const diff = await f.request('GET', undefined, '?stagedDiff=' + staged.inspection!.checkpointId)
-  assert.equal(diff.status, 200)
-  assert.match((await diff.json()).patch, /\+    statement: Balanced pacing/)
+  await assertStagedReview(f, staged, 'creative-direction/harbor.md', /\+    statement: Balanced pacing/)
   const stale = await f.request('PATCH', { checkpointId: questions.inspection!.checkpointId, response: { kind: 'foundation_approval', decision: 'approve' } })
   assert.equal(stale.status, 409)
   const done = await f.resume(staged, { kind: 'foundation_approval', decision: 'approve', acceptedDecisionIds: ['pace'] })
@@ -541,6 +551,7 @@ test('API/SSE Protected canon approval is bound to the exact draft across restar
     assert.equal(prompt.findings[0]!.after?.statement, 'Set in the mountains.')
     f.restart()
     assert.deepEqual((await f.snapshot()).inspection?.pendingAuthorPrompt, prompt)
+    await assertStagedReview(f, staged, 'creative-direction/harbor.md', /\+.*Set in the mountains/)
     const wrong = await f.request('PATCH', { checkpointId: staged.inspection!.checkpointId, response: { kind: prompt.kind, decision: 'approve', draftSha: f.base } })
     assert.equal(wrong.status, 409)
     assert.deepEqual((await f.inspect()).messages, staged.messages)
@@ -563,6 +574,7 @@ test('API/SSE Validation escalation and Budget pause continue through author dec
     assert.equal(prompt?.kind, 'validation_escalation')
     assert.ok(prompt.diagnostics.length)
     assert.equal(prompt.canAccept, true)
+    await assertStagedReview(f, staged, 'characters/ivo.md', /\+Invalid 3/)
     const done = await f.resume(staged, { kind: prompt.kind, draftSha: prompt.draftSha, decision,
       ...(decision === 'accept' ? {} : { feedback: decision === 'revise' ? 'Correct Ivo' : 'Leave Ivo out' }) })
     assert.equal(done.inspection?.status, 'completed')
@@ -594,6 +606,7 @@ test('API/SSE Editorial escalation supports accepting, steering, and discarding'
     const prompt = (await f.snapshot()).inspection?.pendingAuthorPrompt
     assert.equal(prompt?.kind, 'editorial_escalation')
     assert.deepEqual(prompt.blockers, ['Clarify motivation 3'])
+    await assertStagedReview(f, staged, 'characters/mara.md', /\+.*draft 3/)
     const done = await f.resume(staged, { kind: prompt.kind, draftSha: prompt.draftSha, decision, ...(decision === 'steer' ? { feedback: 'Clarify her sister' } : {}) })
     assert.equal(done.inspection?.status, 'completed')
     assert.equal(f.git('rev-list', '--count', f.base + '..HEAD'), decision === 'discard' ? '0' : '1')

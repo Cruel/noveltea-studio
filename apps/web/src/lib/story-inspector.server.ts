@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { runNovelteaNarrative, type ThreadKey, type ThreadInspection } from '@noveltea/engine'
 import type { StoryRepoManager } from './story-repo.server'
-import type { Catalog, StoryDiff, StoryRecord, StoryContext } from './story-inspector'
+import type { Catalog, StoryDiff, StoryRecord, StoryContext, StoryCheckpoint } from './story-inspector'
 
 const exec = promisify(execFile)
 const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/
@@ -190,6 +190,21 @@ export class StoryInspectorService {
     const entry = (await source.reader.entries(selected)).find(e => e.path === path)
     if (!entry) throw new Error('Story file not found')
     return { revision: selected, path, markdown: await source.reader.blob(entry) }
+  }
+  async checkpoints(key: ThreadKey): Promise<StoryCheckpoint[]> {
+    await this.repos.resolveThread(key.ownerId, key.threadId)
+    const history = await this.inspect(key, true)
+    return (history?.checkpoints ?? []).flatMap(c => c.commitSha && SHA.test(c.commitSha) && (!c.draftSha || SHA.test(c.draftSha)) ?
+      [{ checkpointId: c.checkpointId, commitSha: c.commitSha, draftSha: c.draftSha, createdAt: c.createdAt }] : [])
+  }
+  async stagedDiff(key: ThreadKey, checkpointId: string): Promise<StoryDiff> {
+    const source = await this.source(key)
+    const { inspection, draftSha, commitSha, reader } = source
+    if (!inspection || inspection.checkpointId !== checkpointId || !draftSha ||
+        !inspection.pendingAuthorPrompt || !('draftSha' in inspection.pendingAuthorPrompt) ||
+        inspection.pendingAuthorPrompt.draftSha !== draftSha)
+      throw new Error('Staged draft changed; reload before inspecting')
+    return reader.diff(commitSha, draftSha)
   }
   async diff(key: ThreadKey, revision?: string) {
     const source = await this.source(key)

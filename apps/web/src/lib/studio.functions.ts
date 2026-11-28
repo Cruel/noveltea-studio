@@ -108,3 +108,8 @@ export const getStoryContext = createServerFn({ method: 'GET' }).validator(z.obj
   const { user, inspector } = await studioContext()
   return inspector.context({ ownerId: user.id, threadId: data.threadId }, data.id, data.revision)
 })
+
+export const getStoryCheckpoints = createServerFn({ method: 'GET' }).validator(id).handler(async ({ data }) => {
+  const { user, inspector } = await studioContext()
+  return inspector.checkpoints({ ownerId: user.id, threadId: data })
+})

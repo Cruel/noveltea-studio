@@ -3,8 +3,9 @@ import Markdown from 'react-markdown'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { BookOpen, FileText, GitCompare } from 'lucide-react'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
-import { getStoryCatalog, getStoryDiff, getStoryFile } from '../lib/studio.functions'
-import { applyInspectorEvent, inspectorEventRefreshesCatalog, recordHighlights, snapshotActivity, type Activity, type Catalog, type Highlight, type StoryDiff, type StoryFile } from '../lib/story-inspector'
+import { getStagedDiff } from '../lib/turn-client'
+import { getStoryCatalog, getStoryDiff, getStoryFile, getStoryCheckpoints } from '../lib/studio.functions'
+import { applyInspectorEvent, inspectorEventRefreshesCatalog, recordHighlights, snapshotActivity, type Activity, type Catalog, type InspectorRevision, type Highlight, type StoryDiff, type StoryFile } from '../lib/story-inspector'
 import type { ServiceEvent, ThreadView } from '../lib/turn-service'
 
 const groups: Record<string, string> = {
@@ -104,7 +105,7 @@ export function Diff({ diff }: { diff: StoryDiff }) {
 
 const tabs = [{ id: 'outline', name: 'Outline', Icon: BookOpen }, { id: 'explorer', name: 'Explorer', Icon: FileText }, { id: 'diff', name: 'Diff', Icon: GitCompare }] as const
 type InspectorTab = typeof tabs[number]['id']
-export type InspectorSelection = { tab: InspectorTab; revision?: string }
+export type InspectorSelection = { tab: InspectorTab; revision?: InspectorRevision }
 export function Inspector({ threadId, selection }: { threadId?: string; selection?: InspectorSelection } = {}) {
   return threadId ? <ConnectedInspector threadId={threadId} selection={selection} /> :
     <InspectorTabs tab="outline" setTab={() => {}}><div className="empty">Select a Thread to inspect its Story.</div></InspectorTabs>
@@ -122,7 +123,9 @@ function ConnectedInspector({ threadId, selection }: { threadId: string; selecti
   const client = useQueryClient()
   const [tab, setTab] = useState<InspectorTab>('outline')
   const [selected, select] = useState<string>()
-  const [revision, setRevision] = useState<string>()
+  const [selectionRevision, setRevision] = useState<InspectorRevision>()
+  const approval = typeof selectionRevision === 'object' ? selectionRevision : undefined
+  const revision = typeof selectionRevision === 'string' ? selectionRevision : approval?.draftSha
   const [activity, setActivity] = useState<Activity>()
   const [busy, setBusy] = useState(false)
   const query = useQuery({ queryKey: ['story-catalog', threadId], queryFn: () => getStoryCatalog({ data: threadId }),
@@ -131,15 +134,30 @@ function ConnectedInspector({ threadId, selection }: { threadId: string; selecti
   const file = useQuery({ queryKey: ['story-file', threadId, catalog?.revision, selected],
     queryFn: () => getStoryFile({ data: { threadId, path: selected!, revision: catalog!.revision } }),
     enabled: tab === 'explorer' && Boolean(catalog && selected && catalog.files.some(f => f.path === selected)) })
+  const history = useQuery({ queryKey: ['story-checkpoints', threadId], queryFn: () => getStoryCheckpoints({ data: threadId }), enabled: tab === 'diff' })
+  const historical = new Map<string, string>()
+  for (const checkpoint of history.data ?? []) {
+    if (checkpoint.draftSha) historical.set(checkpoint.draftSha, 'Checkpoint draft')
+    if (!catalog?.commits.some(c => c.sha === checkpoint.commitSha) && !historical.has(checkpoint.commitSha))
+      historical.set(checkpoint.commitSha, 'Checkpoint commit')
+  }
   const diffRevision = revision ?? catalog?.revision
-  const diff = useQuery({ queryKey: ['story-diff', threadId, diffRevision],
-    queryFn: () => getStoryDiff({ data: { threadId, revision: diffRevision } }), enabled: tab === 'diff' && Boolean(diffRevision) })
+  const diff = useQuery({ queryKey: ['story-diff', threadId, diffRevision, approval?.checkpointId, approval?.commitSha],
+    queryFn: async () => {
+      if (!approval) return getStoryDiff({ data: { threadId, revision: diffRevision } })
+      const result = await getStagedDiff(threadId, approval.checkpointId)
+      if (result.revision !== approval.draftSha || result.base !== approval.commitSha) throw new Error('Staged revision changed; reload before inspecting')
+      return result
+    }, enabled: tab === 'diff' && Boolean(diffRevision) })
   useEffect(() => {
     if (selection) { setTab(selection.tab); setRevision(selection.revision) }
   }, [selection])
   useEffect(() => {
     const source = new EventSource('/api/threads/' + encodeURIComponent(threadId) + '/events')
-    const refresh = () => void client.invalidateQueries({ queryKey: ['story-catalog', threadId] })
+    const refresh = () => {
+      void client.invalidateQueries({ queryKey: ['story-catalog', threadId] })
+      void client.invalidateQueries({ queryKey: ['story-checkpoints', threadId] })
+    }
     const snapshot = (event: MessageEvent<string>) => {
       const view = JSON.parse(event.data) as ThreadView
       setActivity(snapshotActivity(view)); setBusy(view.busy || view.inspection?.status === 'active'); refresh()
@@ -165,10 +183,12 @@ function ConnectedInspector({ threadId, selection }: { threadId: string; selecti
       {tab === 'outline' && <Outline catalog={catalog} highlights={recordHighlights(catalog, activity)} open={path => { select(path); setTab('explorer') }} />}
       {tab === 'explorer' && <Explorer files={catalog.files} selected={catalog.files.some(f => f.path === selected) ? selected : undefined} select={select} markdown={file.data?.markdown} />}
       {tab === 'diff' && <div className="story-inspector-body"><label>Revision <select aria-label="Diff revision" value={revision ?? ''} onChange={e => setRevision(e.target.value || undefined)}>
-        {revision && !catalog.commits.some(c => c.sha === revision) && <option value={revision}>{revision.slice(0, 8)} · Selected checkpoint</option>}
+        {revision && !catalog.commits.some(c => c.sha === revision) && !historical.has(revision) && <option value={revision}>{revision.slice(0, 8)} · Selected checkpoint</option>}
         <option value="">{catalog.draftSha ? 'Active staged draft' : 'Current commit'}</option>
         {catalog.commits.map(c => <option key={c.sha} value={c.sha}>{c.sha.slice(0, 8)} · {c.subject}</option>)}
-      </select></label>{diff.data ? <Diff diff={diff.data} /> : <p className="hint">Loading diff…</p>}</div>}
+        {[...historical].filter(([sha]) => !catalog.commits.some(c => c.sha === sha)).map(([sha, label]) =>
+          <option key={sha} value={sha}>{sha.slice(0, 8)} · {label}</option>)}
+      </select></label>{history.error && <p className="error" role="alert">{history.error.message}</p>}{diff.data ? <Diff diff={diff.data} /> : <p className="hint">Loading diff…</p>}</div>}
     </>}
   </InspectorTabs>
 }

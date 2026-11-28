@@ -76,7 +76,9 @@ test('owner-scoped inspector reads immutable draft and committed Story trees, ne
       inspection = null
       await assert.rejects(inspector.diff(key, draft), /not in this Thread history/)
       inspection = { commitSha: base, draftSha: null, status: 'completed', activeUnits: [],
-        checkpoints: [{ checkpointId: 'saved', draftSha: draft, commitSha: base }] } as unknown as ThreadInspection
+        checkpoints: [{ checkpointId: 'saved', draftSha: draft, commitSha: base, createdAt: null }] } as unknown as ThreadInspection
+      assert.deepEqual(await inspector.checkpoints(key), [{ checkpointId: 'saved', draftSha: draft, commitSha: base, createdAt: null }])
+      await assert.rejects(inspector.checkpoints({ ...key, ownerId: other.id }))
       assert.equal((await inspector.diff(key, draft)).base, base)
       assert.equal((await inspector.file(key, 'characters/ada.md', draft)).markdown, record('Staged Ada'))
       inspection = null

@@ -122,7 +122,7 @@ export function StudioWorkspace() {
             <div className="actions"><Button variant="destructive" disabled={busy} onClick={() => mutation.mutate(() => deleteThread({ data: deleteTarget.id }))}>Delete Thread</Button>
             <Button variant="ghost" disabled={busy} onClick={() => setDeleteTarget(null)}>Cancel</Button></div>
           </div>}
-          {thread && threadSettingsId === thread.id ? null : thread ? <ThreadChat key={thread.id} threadId={thread.id} openDiff={revision => setInspectorSelection({ threadId: thread.id, tab: 'diff', revision: typeof revision === 'string' ? revision : revision.draftSha })} /> :
+          {thread && threadSettingsId === thread.id ? null : thread ? <ThreadChat key={thread.id} threadId={thread.id} openDiff={(revision: InspectorRevision) => setInspectorSelection({ threadId: thread.id, tab: 'diff', revision })} /> :
             <div className="transcript"><div className="empty"><MessageSquare size={26} /><strong>Select or create a Story</strong>
               <p>Each Thread evolves its own Story revision.</p></div></div>}
         </section>

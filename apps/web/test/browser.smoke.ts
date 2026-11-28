@@ -148,13 +148,13 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     } }
     await page.route(endpoint + '/turn?stagedDiff=*', async route => {
       assert.equal(new URL(route.request().url()).searchParams.get('stagedDiff'), 'foundation-checkpoint')
-      await route.fulfill({ json: { commitSha: baseSha, draftSha, patch: '+Balanced pacing' } })
+      await route.fulfill({ json: { base: baseSha, revision: draftSha, files: [{ path: 'creative-direction/harbor.md', patch: '+Balanced pacing' }] } })
     })
     await page.reload()
     await page.getByRole('heading', { name: 'Foundation approval' }).waitFor()
     await page.getByText('A harbor mystery', { exact: false }).waitFor()
     await page.getByRole('button', { name: /Inspect staged diff/ }).click()
-    assert.equal(await page.getByRole('tab', { name: 'Diff' }).getAttribute('aria-selected'), 'true')
+    await page.getByRole('tab', { name: 'Diff', selected: true }).waitFor()
     await page.getByText('+Balanced pacing', { exact: true }).waitFor()
     await page.getByRole('checkbox', { name: /Balanced pacing/ }).check()
     await page.getByRole('button', { name: 'Approve selected decisions' }).click()

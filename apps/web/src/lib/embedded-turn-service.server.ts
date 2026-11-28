@@ -5,6 +5,7 @@ import type { StudioStore } from '../db/studio-store'
 import type { KyselySteeringStore } from '../db/steering-store'
 import type { StoryRepoManager } from './story-repo.server'
 import type { SettingsService } from './settings.server'
+import { StoryInspectorService } from './story-inspector.server'
 import { budgetSchema } from './settings'
 import { isBudgetIncrease } from './budget-increase'
 import { summarizeAuthorResponse } from './author-response-summary'
@@ -15,6 +16,7 @@ const messageId = (key: ThreadKey, checkpointId: string, status: string) =>
   createHash('sha256').update(JSON.stringify([keyOf(key), checkpointId, status])).digest('hex')
 
 export class EmbeddedTurnService implements TurnService {
+  readonly inspector: StoryInspectorService
   private readonly engine: StoryEngine<KyselySteeringStore>
   private readonly running = new Set<string>()
   private readonly listeners = new Map<string, Set<(event: ServiceEvent) => void>>()
@@ -28,6 +30,7 @@ export class EmbeddedTurnService implements TurnService {
       resolveRoleProfiles: async key => (await this.settings(key)).roleProfiles,
       onEvent: event => this.emit(event),
     })
+    this.inspector = new StoryInspectorService(repos, (key, history) => this.inspectStoryRevision(key, history))
   }
 
   private settings(key: ThreadKey) {
@@ -120,13 +123,7 @@ export class EmbeddedTurnService implements TurnService {
   }
 
   async inspectStagedDiff(key: ThreadKey, checkpointId: string) {
-    await this.store.getThread(key.ownerId, key.threadId)
-    const inspection = await this.engine.inspectThread({ ...key, historyLimit: 1 })
-    if (!inspection || inspection.checkpointId !== checkpointId || !inspection.draftSha ||
-        !inspection.pendingAuthorPrompt || !('draftSha' in inspection.pendingAuthorPrompt) ||
-        inspection.pendingAuthorPrompt.draftSha !== inspection.draftSha) throw new Error('Staged draft changed; reload before inspecting')
-    const { commitSha, draftSha } = inspection
-    return { commitSha, draftSha, patch: await this.repos.stagedDiff(key.ownerId, key.threadId, commitSha, draftSha) }
+    return this.inspector.stagedDiff(key, checkpointId)
   }
 
   async resumeTurn(input: ResumeTurnInput) {

@@ -8,7 +8,6 @@ import { databaseOptions, studioDataDir } from '../db/options'
 import { StudioStore } from '../db/studio-store'
 import { requireUser } from './session.server'
 import { SettingsService } from './settings.server'
-import { StoryInspectorService } from './story-inspector.server'
 import { StoryRepoManager } from './story-repo.server'
 
 async function initializeStudio() {
@@ -25,7 +24,7 @@ async function initializeStudio() {
       checkpointer: await openCheckpointer(options, studioDataDir()),
       steeringStore: new KyselySteeringStore(connection.shared),
     })
-    const inspector = new StoryInspectorService(repos, (key, includeHistory) => turns.inspectStoryRevision(key, includeHistory))
+    const inspector = turns.inspector
     return { store, repos, turns, settings, inspector }
   } catch (error) {
     await connection.shared.close()
