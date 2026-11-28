@@ -1,3 +1,4 @@
+import { repositorySubprocessEnv } from "./subprocess-env.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { promisify } from "node:util";
@@ -42,7 +43,7 @@ export function createLocalGitInspector(
     const { stdout } = await execFile(
       "git",
       ["rev-parse", "--show-toplevel"],
-      { cwd: storyRootReal, encoding: "utf8" },
+      { cwd: storyRootReal, env: repositorySubprocessEnv(), encoding: "utf8" },
     );
     const gitRootReal = await realpath(stdout.trim());
     if (!isInsideRoot(gitRootReal, storyRootReal)) {
@@ -70,7 +71,7 @@ export function createLocalGitInspector(
           "--",
           pathspec,
         ],
-        { cwd: gitRootReal, encoding: "utf8", maxBuffer: GIT_MAX_BUFFER_BYTES },
+        { cwd: gitRootReal, env: repositorySubprocessEnv(), encoding: "utf8", maxBuffer: GIT_MAX_BUFFER_BYTES },
       );
 
       const entries: GitStatusEntry[] = [];
@@ -135,6 +136,7 @@ export function createLocalGitInspector(
 
       const { stdout } = await execFile("git", args, {
         cwd: gitRootReal,
+        env: repositorySubprocessEnv(),
         encoding: "utf8",
         maxBuffer: GIT_MAX_BUFFER_BYTES,
       });

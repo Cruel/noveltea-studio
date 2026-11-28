@@ -15,10 +15,10 @@ function record(type: string, name: string, fields: string, body: string) {
 
 const mara = record("character", "mara", "motivation: Bring the boats home.\n", "Mara watches the harbr.");
 
-async function createStoryFixture(t: TestContext, files: Record<string, string>) {
+async function createStoryFixture(t: TestContext, files: Record<string, string>, nested = false) {
   const root = await mkdtemp(join(tmpdir(), "studio-turn-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const storyRoot = join(root, "story");
+  const storyRoot = nested ? join(root, "repo", "story") : join(root, "story");
   const skillsDir = join(root, "skills");
   await mkdir(storyRoot, { recursive: true });
   for (const [relPath, content] of Object.entries(files)) {
@@ -30,17 +30,20 @@ async function createStoryFixture(t: TestContext, files: Record<string, string>)
     await mkdir(join(skillsDir, name), { recursive: true });
     await writeFile(join(skillsDir, name, "SKILL.md"), `# ${name}\n`);
   }
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: storyRoot, encoding: "utf8" }).trim();
+  const repoRoot = nested ? join(root, "repo") : storyRoot;
+  if (nested) await writeFile(join(repoRoot, "README.md"), "Outside Story\n");
+  const gitEnv = { ...process.env };
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repoRoot, encoding: "utf8", env: gitEnv }).trim();
   git("init", "-qb", "thread");
   git("config", "user.name", "Studio Test");
   git("config", "user.email", "studio@example.test");
-  git("add", ".");
+  git("add", ...(nested ? ["story", "README.md"] : ["."]));
   git("commit", "-qm", "Initial Story");
   const base = git("rev-parse", "HEAD");
-  return { git, base, storyRoot, skillsDir, checkpointPath: join(root, "turns.sqlite") };
+  return { git, base, storyRoot, repoRoot, skillsDir, checkpointPath: join(root, "turns.sqlite") };
 }
 
-function fixture(t: TestContext, protectedCanon = false, files: Record<string, string> = {}) {
+function fixture(t: TestContext, protectedCanon = false, files: Record<string, string> = {}, nested = false) {
   return createStoryFixture(t, {
     "characters/mara.md": mara,
     "creative-direction/harbor.md": record(
@@ -52,7 +55,7 @@ function fixture(t: TestContext, protectedCanon = false, files: Record<string, s
       ? "decisions:\n  - id: setting\n    statement: Set on the harbor.\n    origin: user\n    authority: user-protected"
       : "decisions: []"),
     ...files,
-  });
+  }, nested);
 }
 
 function emptyFixture(t: TestContext) {
@@ -2871,4 +2874,115 @@ test("forkThread resets writerSessionId, skips cancelled/dirty commits on commit
     }),
     /already exists/i,
   );
+});
+
+test("nested Story resumes and forks an approval checkpoint with crash rescue without changing repository siblings", async (t) => {
+  const f = await fixture(t, true, {}, true);
+  for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"]) {
+    const previous = process.env[name];
+    process.env[name] = "/nonexistent/bogus-git-context";
+    t.after(() => { if (previous === undefined) delete process.env[name]; else process.env[name] = previous; });
+  }
+  const forkBase = await mkdtemp(join(tmpdir(), "studio-nested-fork-"));
+  t.after(() => rm(forkBase, { recursive: true, force: true }));
+  const engine = new StoryEngine({ ...f, roles, runtime: scripted(
+    dispatch("Revise Mara and protected setting", undefined, "standard"),
+    async (request) => {
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "misty pier" });
+      await changeProtectedSetting(request);
+    },
+    async (request) => {
+      const status = await tool(request, "git_status");
+      assert.match(JSON.stringify(status.content), /characters\/mara.md/);
+      const diff = await tool(request, "git_diff", { path: "characters/mara.md" });
+      assert.match(JSON.stringify(diff.content), /misty pier/);
+      await passReview(request);
+    },
+    complete,
+  ) });
+  t.after(() => engine.close());
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(paused.pendingAuthorPrompt?.kind, "protected_canon_approval");
+  assert.ok(paused.draftSha);
+  const targetStoryRoot = join(forkBase, "fork", "story");
+  const forkEngine = new StoryEngine({ ...f, roles, runtime: scripted(complete) });
+  t.after(() => forkEngine.close());
+  const fork = await forkEngine.forkThread({
+    ownerId: turn.ownerId, sourceThreadId: turn.threadId, targetThreadId: "nested-fork", targetStoryRoot,
+  });
+  assert.equal(fork.storyRoot, targetStoryRoot);
+  assert.equal(fork.inspection.status, "paused");
+  const sourceSnapshot = await engine.graph.getState({ configurable: { thread_id: JSON.stringify([turn.ownerId, turn.threadId]) } });
+  const forkSnapshot = await forkEngine.graph.getState({ configurable: { thread_id: JSON.stringify([turn.ownerId, "nested-fork"]) } });
+  const sourceInterrupts = sourceSnapshot.tasks.flatMap((task) => task.interrupts);
+  assert.ok(sourceInterrupts.length > 0, "Expected persisted LangGraph approval interrupt");
+  assert.deepEqual(forkSnapshot.tasks.flatMap((task) => task.interrupts), sourceInterrupts);
+  assert.equal(await readFile(join(forkBase, "fork", "README.md"), "utf8"), "Outside Story\n");
+  await forkEngine.resumeTurn({
+    ownerId: turn.ownerId, threadId: "nested-fork",
+    response: { kind: "protected_canon_approval", decision: "reject", draftSha: paused.draftSha, feedback: "Keep harbor protected." },
+  });
+  assert.match(await readFile(join(targetStoryRoot, "characters/mara.md"), "utf8"), /harbr/);
+  await writeFile(join(f.storyRoot, "characters/crash.md"), "Crash edit\n");
+  await writeFile(join(f.repoRoot, "README.md"), "Unrelated staged edit\n");
+  f.git("add", "README.md");
+  const response = { kind: "protected_canon_approval", decision: "approve", draftSha: paused.draftSha } as const;
+  await assert.rejects(engine.resumeTurn({ ...turn, response }), /outside the Story/i);
+  assert.equal(f.git("show", ":README.md"), "Unrelated staged edit");
+  assert.equal(await readFile(join(f.storyRoot, "characters/crash.md"), "utf8"), "Crash edit\n");
+  f.git("restore", "--staged", "--worktree", "README.md");
+  const done = await engine.resumeTurn(turn);
+  assert.equal(done.pendingAuthorPrompt, null);
+  assert.ok(done.rescueRef);
+  assert.equal(f.git("show", `${done.rescueRef}:story/characters/crash.md`), "Crash edit");
+  assert.equal(f.git("show", "HEAD:README.md"), "Outside Story");
+  assert.equal(f.git("diff", "--name-only", f.base, "HEAD", "--", "README.md"), "");
+  assert.equal(f.git("status", "--porcelain"), "");
+});
+
+// Upgrade contract: a historical checkpoint with three pending Send tasks
+// must re-run every lens against the fork, not the source Thread/worktree.
+test("fork checkpoint compatibility replays parallel Editorial lenses against the forked Story", async (t) => {
+  const f = await fixture(t);
+  const path = "characters/mara.md";
+  const source = new StoryEngine({ ...f, roles, runtime: scripted(
+    dispatch("Final review", undefined, "final"),
+    async (request) => { await tool(request, "edit", { path, oldText: "harbr", newText: "original draft" }); },
+    passReview, passReview, passReview, complete,
+  ) });
+  t.after(() => source.close());
+  const completed = await source.startTurn({ ...turn, storyRoot: f.storyRoot });
+  const inspection = await source.inspectThread(turn);
+  const checkpoint = inspection?.checkpoints.find((cp) =>
+    cp.next.length === 3 && cp.next.every((node) => node === "independent_review"));
+  assert.ok(checkpoint, "Expected the historical parallel Send checkpoint");
+  assert.ok(checkpoint.draftSha);
+  const forkBase = await mkdtemp(join(tmpdir(), "studio-parallel-fork-"));
+  t.after(() => rm(forkBase, { recursive: true, force: true }));
+  const targetStoryRoot = join(forkBase, "fork");
+  const lensNames = new Set<string>();
+  const reviewer = async (request: PiRunRequest) => {
+    const lens = /Lens: ([^.]+)\./.exec(request.prompt)?.[1];
+    assert.ok(lens);
+    lensNames.add(lens);
+    assert.equal(request.threadId, "parallel-fork");
+    const diff = await tool(request, "git_diff", { path });
+    assert.match(JSON.stringify(diff.content), /original draft/);
+    await passReview(request);
+  };
+  const forkEngine = new StoryEngine({ ...f, roles, runtime: scripted(reviewer, reviewer, reviewer, complete) });
+  t.after(() => forkEngine.close());
+  const fork = await forkEngine.forkThread({
+    ownerId: turn.ownerId, sourceThreadId: turn.threadId, targetThreadId: "parallel-fork",
+    targetStoryRoot, checkpointId: checkpoint.checkpointId,
+  });
+  assert.equal(fork.inspection.next.length, 3);
+  // A source-only modification makes incorrect Send rebinding observable.
+  await writeFile(join(f.storyRoot, path), mara.replace("harbr", "source-only edit"));
+  const result = await forkEngine.resumeTurn({ ownerId: turn.ownerId, threadId: "parallel-fork" });
+  assert.equal(lensNames.size, 3);
+  assert.equal(result.commitSha, checkpoint.draftSha);
+  assert.equal(f.git("rev-parse", "HEAD"), completed.commitSha);
+  assert.match(await readFile(join(f.storyRoot, path), "utf8"), /source-only edit/);
+  assert.match(await readFile(join(targetStoryRoot, path), "utf8"), /original draft/);
 });

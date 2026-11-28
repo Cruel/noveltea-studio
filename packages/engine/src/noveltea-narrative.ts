@@ -1,3 +1,4 @@
+import { repositorySubprocessEnv } from "./subprocess-env.js";
 import { execFile as execFileCallback } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -234,6 +235,7 @@ export async function runNovelteaNarrative(
   try {
     const res = await execFile(binary, commandArgs, {
       cwd: options.cwd ?? pinnedStoryRoot,
+      env: repositorySubprocessEnv(),
       maxBuffer: EXEC_MAX_BUFFER_BYTES,
       timeout: timeoutMs,
       signal: options.signal,

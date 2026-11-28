@@ -234,3 +234,19 @@ test("runNovelteaNarrative enforces a single output byte budget across stdout an
     assert.match(res.output, /output truncated/i);
   });
 });
+
+test("native validation ignores inherited Git repository overrides", async () => {
+  await withTempStoryRepo(async ({ storyRoot, headSha }) => {
+    const names = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"];
+    const previous = names.map((name) => [name, process.env[name]] as const);
+    for (const name of names) process.env[name] = "/nonexistent/bogus-git-context";
+    try {
+      const result = await runNovelteaNarrative({ subcommand: "validate", args: ["--summary", "--base", headSha] }, { storyRoot });
+      assert.equal(result.exitCode, 0, result.output);
+      assert.equal(JSON.parse(result.stdout).success, true);
+    } finally {
+      // Restore before the fixture cleanup and before another test starts.
+      for (const [name, value] of previous) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+    }
+  });
+});

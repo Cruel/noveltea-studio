@@ -1,6 +1,6 @@
 # StoryEngine
 
-`StoryEngine` runs a Turn in a dedicated, clean Git Thread worktree. Start on a checked-out branch with an existing commit and configure Git author identity. The host gives the Turn exclusive access to its worktree, keeps the SQLite checkpoint database outside it, and binds each owner and Thread to its worktree. The host is responsible for authenticating the opaque `ownerId`.
+`StoryEngine` runs a Turn in a dedicated, clean Git Thread worktree. Start on a checked-out branch with an existing commit and configure Git author identity. The Story catalog can be the Git worktree root or a nested directory (such as `story/`). A nested Story still requires exclusive ownership of the entire worktree and index: the engine refuses dirty non-Story paths and refuses reconciliation across checkpoints that change non-Story files. Git commits retain the entire repository tree; only Story paths are staged by the engine. The host gives the Turn exclusive access to its worktree, keeps the SQLite checkpoint database outside it, and binds each owner and Thread to its worktree. The host is responsible for authenticating the opaque `ownerId`.
 
 ```ts
 import { StoryEngine, createPiRuntimeProvider } from "@noveltea/engine";
@@ -81,7 +81,7 @@ The runtime receives an abort signal and the remaining budget for each run. On a
 
 - `inspectThread({ ownerId, threadId })` returns the Thread's status (`active`, `paused`, `interrupted`, `completed`, `cancelled`), `commitSha`, `draftSha`, plan, pending author prompt, cumulative usage, pending steering items, and recorded checkpoints across restarts.
 - `resumeTurn({ ownerId, threadId, checkpointId?, response? })` continues a paused prompt, replays an interrupted Turn, or rewinds from an earlier checkpoint (`checkpointId`) after reconciling the Git branch and worktree back to that checkpoint's `commitSha`/`draftSha`. Unexpected Git-visible edits are preserved on a `refs/noveltea/rescue/<threadId>/...` ref before restoring the saved tree.
-- `forkThread({ ownerId, sourceThreadId, targetThreadId, targetStoryRoot, targetBranch?, checkpointId?, commitSha?, draftSha? })` creates a new Git branch and worktree aligned to the selected checkpoint and copies the checkpoint into the target Thread without mutating the source Thread or worktree.
+- `forkThread({ ownerId, sourceThreadId, targetThreadId, targetStoryRoot, targetBranch?, checkpointId?, commitSha?, draftSha? })` creates a new Git branch and worktree aligned to the selected checkpoint and copies the checkpoint into the target Thread without mutating the source Thread or worktree. For a nested Story, `targetStoryRoot` must end in the same repository-relative catalog path (e.g. `/new-worktree/story`); the new Git worktree is created at `/new-worktree`, which must not already exist.
 - Do not start a new Turn to replay an interrupted one. A retried writer reuses its Work unit's draft ref and moves any superseded snapshot to a rescue ref without touching other drafts. If Git already promoted the expected draft, replay adopts that commit rather than creating another. A new Turn still requires a clean worktree.
 
 ## LangSmith tracing

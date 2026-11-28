@@ -1,18 +1,44 @@
+import { repositorySubprocessEnv } from "./subprocess-env.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { dirname, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
 
 export async function openThreadWorktree(storyRoot: string) {
-  const cwd = await realpath(storyRoot);
+  const realStoryRoot = await realpath(storyRoot);
+  const cwd = await realpath((await exec("git", ["rev-parse", "--show-toplevel"], {
+    cwd: realStoryRoot,
+    env: repositorySubprocessEnv(),
+  })).stdout.trim());
+  const storyRelative = relative(cwd, realStoryRoot);
+  const storyPath = storyRelative.split(sep).join("/") || ".";
   async function git(...args: string[]) {
-    return (await exec("git", args, { cwd })).stdout.trim();
+    return (await exec("git", args, { cwd, env: repositorySubprocessEnv() })).stdout.trim();
   }
-  if (await realpath(await git("rev-parse", "--show-toplevel")) !== cwd) {
-    throw new Error("storyRoot must be the root of a dedicated Thread worktree.");
+  const outsidePathspec = [".", `:(exclude,literal)${storyPath}`];
+
+  // The Thread owns the repository index and branch, not just the catalog.
+  // Refuse unrelated edits rather than including them in a draft or resetting them.
+  async function assertOutsideClean() {
+    if (storyRelative && await git("status", "--porcelain=v1", "--untracked-files=all",
+      "--ignore-submodules=none", "--no-renames", "--", ...outsidePathspec)) {
+      throw new Error("Thread worktree has changes outside the Story.");
+    }
+  }
+
+  async function assertOutsideUnchanged(from: string, to: string) {
+    if (storyRelative && await git("diff", "--name-only", "--no-renames", "--ignore-submodules=none",
+      from, to, "--", ...outsidePathspec)) {
+      throw new Error("Thread checkpoint changes files outside the Story.");
+    }
+  }
+
+  async function stageStory() {
+    await assertOutsideClean();
+    await git("--literal-pathspecs", "add", "-A", "--", storyPath);
   }
 
   async function head() {
@@ -42,7 +68,8 @@ export async function openThreadWorktree(storyRoot: string) {
   }
 
   async function snapshotTree(parentSha: string, message: string) {
-    await git("add", "-A", "--", ".");
+    await assertOutsideUnchanged((await head()).commitSha, parentSha);
+    await stageStory();
     return git("commit-tree", await git("write-tree"), "-p", parentSha, "-m", message);
   }
 
@@ -51,7 +78,7 @@ export async function openThreadWorktree(storyRoot: string) {
   }
 
   async function updateRefs(...commands: string[]) {
-    const transaction = exec("git", ["update-ref", "--stdin"], { cwd });
+    const transaction = exec("git", ["update-ref", "--stdin"], { cwd, env: repositorySubprocessEnv() });
     transaction.child.stdin?.end(`${commands.join("\n")}\n`);
     await transaction;
   }
@@ -92,7 +119,14 @@ export async function openThreadWorktree(storyRoot: string) {
   }
 
   async function prepareTargetWorktreePath(targetStoryRoot: string) {
-    const resolvedTarget = resolve(targetStoryRoot);
+    const resolvedStory = resolve(targetStoryRoot);
+    let resolvedTarget = resolvedStory;
+    if (storyRelative) {
+      for (const _part of storyRelative.split(sep)) resolvedTarget = dirname(resolvedTarget);
+      if (resolve(resolvedTarget, storyRelative) !== resolvedStory) {
+        throw new Error("Target Story root must preserve the repository-relative Story path.");
+      }
+    }
     try {
       await lstat(resolvedTarget);
       throw new Error(`Target worktree path already exists: ${resolvedTarget}`);
@@ -107,7 +141,8 @@ export async function openThreadWorktree(storyRoot: string) {
     if (!(await git("status", "--porcelain=v1", "--untracked-files=all"))) {
       return null;
     }
-    await git("add", "-A", "--", ".");
+    await assertOutsideUnchanged((await head()).commitSha, parentSha);
+    await stageStory();
     const tree = await git("write-tree");
     const parentTree = await git("rev-parse", "--verify", `${parentSha}^{tree}`);
     if (tree === parentTree) {
@@ -135,6 +170,9 @@ export async function openThreadWorktree(storyRoot: string) {
     }
     const verifiedExpected = await verifyCommit(expectedSha);
     const verifiedCommit = commitSha ? await verifyCommit(commitSha) : undefined;
+    await assertOutsideClean();
+    await assertOutsideUnchanged(actual.commitSha, verifiedExpected);
+    if (verifiedCommit) await assertOutsideUnchanged(actual.commitSha, verifiedCommit);
     if ((!verifiedCommit || actual.commitSha === verifiedCommit) && await matchesTree(verifiedExpected)) {
       return null;
     }
@@ -241,6 +279,7 @@ export async function openThreadWorktree(storyRoot: string) {
       const verifiedDraft = draftSha ? await verifyCommit(draftSha) : null;
       if (verifiedDraft) {
         await assertDirectParent(verifiedDraft, verifiedCommit);
+        await assertOutsideUnchanged(verifiedCommit, verifiedDraft);
       }
       const { branchName, branchRef } = await resolveForkBranch(targetBranch);
       const resolvedTarget = await prepareTargetWorktreePath(targetStoryRoot);
@@ -253,9 +292,14 @@ export async function openThreadWorktree(storyRoot: string) {
         if (commands.length > 0) await updateRefs(...commands).catch(() => undefined);
         await git("branch", "-D", branchName).catch(() => undefined);
       };
+      let targetStory: string;
       try {
+        targetStory = resolve(realTargetRoot, storyRelative);
+        if (await realpath(targetStory) !== targetStory) {
+          throw new Error("Target Story root must not resolve outside its checked-out catalog path.");
+        }
         if (verifiedDraft) {
-          const targetWorktree = await openThreadWorktree(realTargetRoot);
+          const targetWorktree = await openThreadWorktree(targetStory);
           await targetWorktree.reconcile(verifiedDraft, targetThreadId, {
             branchRef,
             commitSha: verifiedCommit,
@@ -270,7 +314,7 @@ export async function openThreadWorktree(storyRoot: string) {
         throw error;
       }
       return {
-        storyRoot: realTargetRoot,
+        storyRoot: targetStory,
         branchRef,
         commitSha: verifiedCommit,
         draftSha: verifiedDraft,
