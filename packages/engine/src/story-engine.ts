@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Annotation, Command, END, interrupt, START, StateGraph } from "@langchain/langgraph";
+import { Annotation, Command, END, interrupt, START, StateGraph, type LangGraphRunnableConfig } from "@langchain/langgraph";
 import { SqliteSaver } from "@langchain/langgraph-checkpoint-sqlite";
 import { z } from "zod";
 import {
@@ -21,10 +21,17 @@ import {
   stageApprovedFoundation,
 } from "./foundation.js";
 import { createLocalWorkspaceBackend } from "./local-workspace-backend.js";
+import { runNovelteaNarrative, type NovelteaNarrativeRequest } from "./noveltea-narrative.js";
 import { createPiWorkspaceTools } from "./pi-tools.js";
-import type { PiRoleConfigs, PiRunRequest, PiRuntimeProvider } from "./pi-runtime.js";
+import type { PiRoleConfigs, PiRunRequest, PiRunResult, PiRuntimeProvider } from "./pi-runtime.js";
 import { ACTIVE_NOVELTEA_SKILLS, resolveInstalledSkills, type NovelTeaSkillName } from "./skills.js";
 import { openThreadWorktree } from "./thread-worktree.js";
+import {
+  exhaustedLimit, remainingBudget, turnBudgetSchema, type BudgetLimit, type TurnBudget, type TurnUsage,
+} from "./turn-budget.js";
+import {
+  SteeringQueue, TurnActivity, type Steering, type SteeringInput, type ThreadKey, type TurnPausePrompt,
+} from "./turn-controls.js";
 
 const threadKeySchema = z.object({
   ownerId: z.string().min(1),
@@ -36,6 +43,7 @@ const startTurnSchema = threadKeySchema.extend({
   objective: z.string().trim().min(1),
   mode: z.enum(["collaborative", "autonomous"]).default("collaborative"),
   requireFoundationApproval: z.boolean().default(true),
+  budget: turnBudgetSchema.default({}),
 });
 
 const unitSchema = z.object({
@@ -64,10 +72,26 @@ export interface ReviewFeedback {
   suggestions: string[];
 }
 
-export interface ResumeTurnInput {
-  readonly ownerId: string;
-  readonly threadId: string;
-  readonly response: AuthorResponseInput;
+const continueTurnSchema = z.strictObject({ kind: z.literal("continue"), budget: turnBudgetSchema.optional() });
+
+export interface ResumeTurnInput extends ThreadKey {
+  readonly response?: AuthorResponseInput | z.input<typeof continueTurnSchema>;
+}
+
+type WorkNode = "intake_and_plan" | "author_unit" | "merge_and_validate" | "commit_checkpoint";
+type Destination = WorkNode | "await_author" | typeof END;
+
+interface NodeContext {
+  readonly activity?: TurnActivity;
+  readonly started: number;
+  readonly signal: AbortSignal;
+  readonly wallDeadline: AbortSignal;
+  usage: TurnUsage;
+  stoppedForBudget?: BudgetLimit;
+}
+
+function usageAtBoundary(context: NodeContext): TurnUsage {
+  return { ...context.usage, elapsedMs: context.usage.elapsedMs + performance.now() - context.started };
 }
 
 const Turn = Annotation.Root({
@@ -84,7 +108,7 @@ const Turn = Annotation.Root({
   storyHasFoundation: Annotation<boolean>(),
   plan: Annotation<PlanUnit[]>(),
   activeUnits: Annotation<(UnitDispatch & { draftStep: string })[]>(),
-  pendingAuthorPrompt: Annotation<AuthorPrompt | null>(),
+  pendingAuthorPrompt: Annotation<AuthorPrompt | TurnPausePrompt | null>(),
   authorResponses: Annotation<AuthorExchange[]>(),
   reviewerFeedback: Annotation<ReviewFeedback[]>(),
   writerSessionId: Annotation<string | null>(),
@@ -93,14 +117,19 @@ const Turn = Annotation.Root({
   approvedProtectedDraftSha: Annotation<string | null>(),
   approvedFoundationDraftSha: Annotation<string | null>(),
   reviewRound: Annotation<number>(),
-  usage: Annotation<{ calls: number; tokens: number; elapsedMs: number }>(),
+  budget: Annotation<TurnBudget>(),
+  usage: Annotation<TurnUsage>(),
+  cancelled: Annotation<boolean>(),
+  rescueRef: Annotation<string | null>(),
 });
 
 export type TurnState = typeof Turn.State;
 export type StartTurnInput = z.input<typeof startTurnSchema>;
 
 const TurnInput = Annotation.Root({ turn: Annotation<StartTurnInput | null>() });
-const GraphState = Annotation.Root({ ...Turn.spec, ...TurnInput.spec });
+const GraphState = Annotation.Root({
+  ...Turn.spec, ...TurnInput.spec, continueAt: Annotation<WorkNode | null>(),
+});
 
 export interface StoryEngineOptions {
   readonly runtime: PiRuntimeProvider;
@@ -120,7 +149,8 @@ async function initialTurnState(input: StartTurnInput): Promise<TurnState> {
     draftSha: null, draftRefs: [], storyHasFoundation: false, plan: [], activeUnits: [],
     pendingAuthorPrompt: null, authorResponses: [],
     ...workUnitReset, reviewerFeedback: [], validationFeedback: null, reviewRound: 0,
-    usage: { calls: 0, tokens: 0, elapsedMs: 0 },
+    usage: { calls: 0, tokens: 0, costUsd: 0, elapsedMs: 0 },
+    cancelled: false, rescueRef: null,
   };
 }
 
@@ -167,7 +197,105 @@ async function openReconciledWorktree(state: TurnState, expectedSha: string) {
   return worktree;
 }
 
-function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver) {
+function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver,
+  activities: ReadonlyMap<string, TurnActivity>) {
+  function activityFor(config: LangGraphRunnableConfig): TurnActivity | undefined {
+    return activities.get(config.configurable?.thread_id);
+  }
+
+  function pauseAt(continueAt: WorkNode, update: Partial<typeof GraphState.State>, limit?: BudgetLimit) {
+    const pendingAuthorPrompt: TurnPausePrompt = limit
+      ? { kind: "turn_pause", reason: "budget", limit }
+      : { kind: "turn_pause", reason: "requested" };
+    return new Command({
+      goto: "await_author",
+      update: { ...update, continueAt, pendingAuthorPrompt },
+    });
+  }
+
+  async function cancelAt(state: TurnState, update: Partial<typeof GraphState.State> = {}) {
+    const worktree = await openThreadWorktree(state.storyRoot);
+    await worktree.assertHead(state.branchRef, state.commitSha);
+    if (state.draftSha && await worktree.matchesTree(state.commitSha)) {
+      await worktree.reconcile(state.draftSha, state.threadId);
+    }
+    const rescueRef = await worktree.reconcile(state.commitSha, state.threadId);
+    await worktree.discardDrafts(state.draftRefs);
+    return new Command({
+      goto: END,
+      update: {
+        budget: state.budget ?? {}, usage: { ...state.usage, costUsd: state.usage.costUsd ?? 0 },
+        ...update, rescueRef, cancelled: true, continueAt: null, pendingAuthorPrompt: null,
+        activeUnits: [], draftSha: null, draftRefs: [], writerSessionId: null,
+      },
+    });
+  }
+
+  function atBoundary(
+    name: WorkNode,
+    run: (state: TurnState, context: NodeContext) => Promise<Partial<TurnState> | undefined>,
+    route: (state: TurnState, activity: TurnActivity | undefined, previous: TurnState) => Destination,
+  ) {
+    return async (input: typeof GraphState.State, config: LangGraphRunnableConfig) => {
+      const started = performance.now();
+      const initial = input.turn ? { ...await initialTurnState(input.turn), turn: null, continueAt: null } : {};
+      const state = { ...input, ...initial };
+      const activity = activityFor(config);
+      const cancel = activity?.controller.signal;
+      const deadline = new AbortController();
+      const context: NodeContext = {
+        activity, started, usage: { ...state.usage, costUsd: state.usage.costUsd ?? 0 },
+        wallDeadline: deadline.signal,
+        signal: cancel ? AbortSignal.any([cancel, deadline.signal]) : deadline.signal,
+      };
+      const remaining = remainingBudget(state.budget, usageAtBoundary(context));
+      const limit = exhaustedLimit(remaining);
+      if (cancel?.aborted || activity?.pauseRequested || limit) {
+        // A replay can find the promotion already done. Adopt it before pausing or cancelling.
+        const head = name === "commit_checkpoint" ? await (await openThreadWorktree(state.storyRoot)).head() : null;
+        if (!head || head.branchRef !== state.branchRef || head.commitSha !== state.draftSha) {
+          if (cancel?.aborted) return cancelAt(state, initial);
+          await openReconciledWorktree(state, state.draftSha ?? state.commitSha);
+          if (cancel?.aborted) return cancelAt(state, initial);
+          return pauseAt(name, { ...initial, usage: usageAtBoundary(context) }, limit);
+        }
+      }
+
+      const wallTime = remaining.maxWallTimeMs;
+      // Longer ceilings still apply at boundaries due to Node's signed 32-bit timer delay.
+      const timer = wallTime !== undefined && wallTime <= 2_147_483_647
+        ? setTimeout(() => deadline.abort(), Math.ceil(wallTime))
+        : undefined;
+      let result: Partial<TurnState> | undefined;
+      try {
+        result = await run(state, context);
+      } catch (error) {
+        if (cancel?.aborted) {
+          return cancelAt(state, { ...initial, usage: usageAtBoundary(context) });
+        }
+        if (error === deadline.signal.reason && deadline.signal.aborted) {
+          return pauseAt(name, { ...initial, usage: usageAtBoundary(context) }, "wall_time");
+        }
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+      const update = {
+        budget: state.budget ?? {},
+        cancelled: state.cancelled ?? false,
+        rescueRef: state.rescueRef ?? null,
+        ...initial, ...result, usage: usageAtBoundary(context),
+      };
+      const updated = { ...state, ...update };
+      if (cancel?.aborted) return cancelAt(updated, update);
+      if (context.stoppedForBudget) return pauseAt(name, update, context.stoppedForBudget);
+      const next = route(updated, activity, state);
+      if (activity?.pauseRequested && next !== "await_author" && next !== END) return pauseAt(next, update);
+      if (activity && next === END) activity.accepting = false;
+      return new Command({ goto: next, update });
+    };
+  }
+
   async function piWorkspace(state: TurnState) {
     const inventory = await resolveInstalledSkills({ skillsDir: options.skillsDir });
     const workspace = await createLocalWorkspaceBackend({
@@ -178,17 +306,36 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     return { workspace, inventory };
   }
 
-  async function runPi(state: TurnState, request: Omit<PiRunRequest, "ownerId" | "threadId" | "roleConfig">) {
-    const started = Date.now();
-    const { tokens } = await options.runtime.run({
-      ...request, ownerId: state.ownerId, threadId: state.threadId,
-      roleConfig: options.roles?.[request.role] ?? {},
-    });
-    return {
-      calls: state.usage.calls + 1,
-      tokens: state.usage.tokens + tokens,
-      elapsedMs: state.usage.elapsedMs + Date.now() - started,
+  async function runPi(state: TurnState, context: NodeContext,
+    request: Omit<PiRunRequest, "ownerId" | "threadId" | "roleConfig" | "signal" | "remainingBudget">) {
+    const cancel = context.activity?.controller.signal;
+    cancel?.throwIfAborted();
+    const remaining = remainingBudget(state.budget, usageAtBoundary(context));
+    context.stoppedForBudget = exhaustedLimit(remaining);
+    if (context.stoppedForBudget) return false;
+
+    const { signal } = context;
+    let result: PiRunResult | undefined;
+    try {
+      result = await options.runtime.run({
+        ...request, ownerId: state.ownerId, threadId: state.threadId,
+        roleConfig: options.roles?.[request.role] ?? {}, signal, remainingBudget: remaining,
+      });
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    }
+    context.usage = {
+      ...context.usage,
+      calls: context.usage.calls + (result?.calls ?? 1),
+      tokens: context.usage.tokens + (result?.tokens ?? 0),
+      costUsd: context.usage.costUsd + (result?.costUsd ?? 0),
     };
+    cancel?.throwIfAborted();
+    if (!signal.aborted && result && remaining.maxCostUsd !== undefined && result.costUsd === undefined) {
+      throw new Error("PiRuntimeProvider must report costUsd when the Turn has a cost ceiling.");
+    }
+    context.stoppedForBudget = context.wallDeadline.aborted ? "wall_time" : result?.stoppedForBudget;
+    return !context.stoppedForBudget;
   }
 
   function draftRef(state: TurnState, step: string) {
@@ -200,18 +347,28 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       state.approvedFoundationDraftSha !== state.draftSha;
   }
 
-  async function intakeAndPlan(input: typeof GraphState.State): Promise<Partial<typeof GraphState.State>> {
-    const start = input.turn;
-    const state = start ? await initialTurnState(start) : input;
+  async function narrative(state: TurnState, context: NodeContext,
+    request: NovelteaNarrativeRequest, maxOutputBytes?: number) {
+    try {
+      return await runNovelteaNarrative(request, {
+        storyRoot: state.storyRoot, binary: options.novelteaBinary, signal: context.signal, maxOutputBytes,
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ABORT_ERR") context.signal.throwIfAborted();
+      throw error;
+    }
+  }
+
+  async function planAtBoundary(state: TurnState, context: NodeContext,
+    steering: readonly string[]): Promise<Partial<TurnState> | undefined> {
     const worktree = await openReconciledWorktree(state, state.draftSha ?? state.commitSha);
     const { workspace, inventory } = await piWorkspace(state);
     const [readiness, metrics] = await Promise.all([
-      workspace.novelteaNarrative({ subcommand: "validate", args: ["--summary", "--readiness"] }),
-      workspace.novelteaNarrative({ subcommand: "metrics" }),
+      narrative(state, context, { subcommand: "validate", args: ["--summary", "--readiness"] }),
+      narrative(state, context, { subcommand: "metrics" }),
     ]);
-    const storyHasFoundation = start
-      ? inspectValidationSummary(readiness.stdout).hasCreativeDirection
-      : state.storyHasFoundation;
+    const storyHasFoundation = state.storyHasFoundation ||
+      (!state.draftSha && inspectValidationSummary(readiness.stdout).hasCreativeDirection);
     const skills = (["nt-story-orchestrate", "nt-story-discovery", "nt-catalog"] as const)
       .map((name) => inventory.get(name));
     const decisions: LeadDecision[] = [];
@@ -219,7 +376,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     const lastValidation = state.validationFeedback
       ? `\nLast Work unit validation: ${JSON.stringify(state.validationFeedback)}`
       : "";
-    const usage = await runPi(state, {
+    const completed = await runPi(state, context, {
       role: "planner", sessionId: randomUUID(), skills,
       tools: [
         ...createPiWorkspaceTools(workspace, { profile: "read-only" }),
@@ -227,16 +384,22 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       ],
       prompt: `Reassess any pending Work units against the current Story. Dispatch the next bounded Work unit with an updated plan, ask the author a Question set, or finish the Turn. Use exactly one control tool.\n` +
         `Objective: ${state.objective}\nMode: ${state.mode}\nFoundation approval required: ${state.requireFoundationApproval}\n` +
-        `Plan: ${JSON.stringify(state.plan)}${stagedContext}${lastValidation}${formatAuthorContext(state.authorResponses)}\nReadiness: ${readiness.output}\nMetrics: ${metrics.output}`,
+        `Plan: ${JSON.stringify(state.plan)}${stagedContext}${lastValidation}${formatAuthorContext(state.authorResponses)}` +
+        (steering.length ? `\nSteering for the remaining Work units: ${JSON.stringify(steering)}` : "") +
+        `\nReadiness: ${readiness.output}\nMetrics: ${metrics.output}`,
     });
+    if (!completed) return;
     const decision = decisions[0];
     if (!decision || decisions.length !== 1) throw new Error("Planner must emit exactly one control decision.");
-    const update = { ...(start ? { ...state, storyHasFoundation, turn: null } : {}), usage };
+    const update = { storyHasFoundation };
     if (decision.kind === "ask_author") {
       return { ...update, activeUnits: [], pendingAuthorPrompt: decision.prompt };
     }
     const committed = state.plan.filter((unit) => unit.status === "committed");
     if (decision.kind === "complete_turn") {
+      const { activity } = context;
+      if (activity?.steering.hasPending) return { ...update, activeUnits: [] };
+      if (activity) activity.accepting = false;
       if (state.draftSha) {
         await worktree.reconcile(state.commitSha, state.threadId);
         await worktree.discardDrafts(state.draftRefs);
@@ -261,12 +424,36 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     };
   }
 
-  async function awaitAuthor(state: TurnState) {
+  async function intakeAndPlan(state: TurnState, context: NodeContext) {
+    const { activity } = context;
+    return activity
+      ? activity.steering.deliver((messages) => planAtBoundary(state, context, messages))
+      : planAtBoundary(state, context, []);
+  }
+
+  async function awaitAuthor(state: typeof GraphState.State, config: LangGraphRunnableConfig) {
+    const cancel = activityFor(config)?.controller.signal;
+    if (cancel?.aborted) return cancelAt(state);
     const prompt = state.pendingAuthorPrompt;
     if (!prompt) throw new Error("await_author invoked without a pendingAuthorPrompt.");
+    if (prompt.kind === "turn_pause") {
+      const next = state.continueAt;
+      if (!next) throw new Error("No Turn continuation was checkpointed.");
+      const { budget } = interrupt(prompt, { responseSchema: continueTurnSchema }) as z.output<typeof continueTurnSchema>;
+      const unit = state.activeUnits[0];
+      // Keep each checkpoint's draft reachable until this Work unit is committed.
+      const activeUnits = next === "author_unit" && unit && state.draftRefs.includes(draftRef(state, unit.draftStep))
+        ? [{ ...unit, draftStep: randomUUID() }]
+        : state.activeUnits;
+      return new Command({
+        goto: next,
+        update: { continueAt: null, pendingAuthorPrompt: null, budget: { ...state.budget, ...budget }, activeUnits },
+      });
+    }
     const response = parseAuthorResponse(prompt, interrupt(prompt, {
       responseSchema: responseSchemaForPrompt(prompt),
     }));
+    const started = performance.now();
     const authorResponses = [...state.authorResponses, { prompt, response }];
 
     if (prompt.kind === "protected_canon_approval" || prompt.kind === "validation_escalation") {
@@ -310,17 +497,24 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
         const worktree = await openReconciledWorktree(state, state.draftSha);
         const approvedStep = `${unit.draftStep}-approved`;
         const approvedRef = draftRef(state, approvedStep);
-        const approvedDraftSha = await stageApprovedFoundation({
-          worktree,
-          storyRoot: state.storyRoot,
-          commitSha: state.commitSha,
-          threadId: state.threadId,
-          prompt,
-          acceptedDecisionIds: response.acceptedDecisionIds,
-          approvedRef,
-          objective: unit.objective,
-          novelteaBinary: options.novelteaBinary,
-        });
+        let approvedDraftSha: string;
+        try {
+          cancel?.throwIfAborted();
+          approvedDraftSha = await stageApprovedFoundation({
+            worktree,
+            storyRoot: state.storyRoot,
+            commitSha: state.commitSha,
+            threadId: state.threadId,
+            prompt,
+            acceptedDecisionIds: response.acceptedDecisionIds,
+            approvedRef,
+            objective: unit.objective,
+            novelteaBinary: options.novelteaBinary,
+          });
+        } catch (error) {
+          if (cancel?.aborted) return cancelAt(state);
+          throw error;
+        }
         return new Command({
           goto: "merge_and_validate",
           update: {
@@ -330,6 +524,10 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
             activeUnits: [{ ...unit, draftStep: approvedStep }],
             pendingAuthorPrompt: null,
             authorResponses,
+            usage: {
+              ...state.usage, costUsd: state.usage.costUsd ?? 0,
+              elapsedMs: state.usage.elapsedMs + performance.now() - started,
+            },
           },
         });
       }
@@ -354,7 +552,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     });
   }
 
-  async function authorUnit(state: TurnState) {
+  async function authorUnit(state: TurnState, context: NodeContext) {
     const unit = state.activeUnits[0];
     if (!unit) throw new Error("No Work unit was dispatched.");
     const baselineSha = state.draftSha ?? state.commitSha;
@@ -369,7 +567,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       ? `\nRepair the staged draft using these native validation findings: ${JSON.stringify(state.validationFeedback)}\n`
       : "";
     const authorPrompts: QuestionSetPrompt[] = [];
-    const usage = await runPi(state, {
+    const completed = await runPi(state, context, {
       role: "author", sessionId: writerSessionId,
       skills: [...skillNames].map((name) => inventory.get(name)),
       tools: [
@@ -377,10 +575,12 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
         createAskAuthorTool((prompt) => { authorPrompts.push(prompt); }),
       ],
       prompt: `Turn objective: ${state.objective}\nWork unit: ${unit.objective}${milestoneContext}${formatAuthorContext(state.authorResponses)}\n${validationContext}` +
+        (state.writerSessionId && !validationContext ? "Continue the Work unit from its staged files.\n" : "") +
         "Use the supplied tools and skills to edit canonical draft records in /story. Stay within the Work unit objective, or call ask_author without making writes if blocked on author direction.",
     });
     await worktree.assertHead(state.branchRef, state.commitSha);
-    if (authorPrompts.length > 0) {
+    if (!completed && await worktree.matchesTree(baselineSha)) return { writerSessionId };
+    if (completed && authorPrompts.length > 0) {
       if (authorPrompts.length !== 1) {
         throw new Error("Author may emit at most one ask_author Question set per Work unit.");
       }
@@ -391,7 +591,6 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
         pendingAuthorPrompt: authorPrompts[0]!,
         activeUnits: [],
         writerSessionId: null,
-        usage,
       };
     }
     const ref = draftRef(state, unit.draftStep);
@@ -402,29 +601,24 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       draftSha,
       draftRefs: [...new Set([...state.draftRefs, ref])],
       writerSessionId,
-      usage,
     };
   }
 
-  async function mergeAndValidate(state: TurnState) {
+  async function mergeAndValidate(state: TurnState, context: NodeContext) {
     const unit = state.activeUnits[0];
     if (!state.draftSha || !unit) throw new Error("No staged draft to validate.");
     await openReconciledWorktree(state, state.draftSha);
-    const workspace = await createLocalWorkspaceBackend({
-      storyRoot: state.storyRoot, novelteaBinary: options.novelteaBinary,
-      maxNarrativeOutputBytes: 16 * 1024 * 1024,
-    });
     const milestoneArgs = unit.milestone
       ? ["--stage", unit.milestone.stage, "--milestone", unit.milestone.id]
       : [];
-    const validation = await workspace.novelteaNarrative({
+    const validation = await narrative(state, context, {
       subcommand: "validate", args: ["--base", state.commitSha, "--summary", "--readiness", ...milestoneArgs],
-    });
+    }, 16 * 1024 * 1024);
     const { feedback, needsRepair, protectedFindings } = readDraftValidation(validation, state.commitSha, unit.milestone?.id);
     const needsFoundation = needsFoundationApproval(state);
     const validationFeedback = needsRepair || feedback.milestoneReadiness ? feedback : null;
     const pause = (pendingAuthorPrompt: AuthorPrompt) =>
-      new Command({ goto: "await_author", update: { validationFeedback, pendingAuthorPrompt } });
+      ({ validationFeedback, pendingAuthorPrompt });
 
     if (protectedFindings.length && state.approvedProtectedDraftSha !== state.draftSha) {
       return pause({
@@ -437,14 +631,11 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     }
     if (needsRepair) {
       if (state.validationRetryCount < MAX_VALIDATION_RETRIES) {
-        return new Command({
-          goto: "author_unit",
-          update: {
-            validationFeedback,
-            validationRetryCount: state.validationRetryCount + 1,
-            activeUnits: [{ ...unit, draftStep: randomUUID() }],
-          },
-        });
+        return {
+          validationFeedback,
+          validationRetryCount: state.validationRetryCount + 1,
+          activeUnits: [{ ...unit, draftStep: randomUUID() }],
+        };
       }
       return pause({
         ...feedback,
@@ -455,6 +646,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       });
     }
     if (needsFoundation) {
+      const workspace = await createLocalWorkspaceBackend({ storyRoot: state.storyRoot });
       const foundation = await inspectFoundationRecord(workspace);
       return pause({
         kind: "foundation_approval",
@@ -466,10 +658,10 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
         decisions: [...foundation.decisions],
       });
     }
-    return new Command({ goto: "commit_checkpoint", update: { validationFeedback } });
+    return { validationFeedback };
   }
 
-  async function commitCheckpoint(state: TurnState) {
+  async function commitCheckpoint(state: TurnState, context: NodeContext) {
     const { draftSha, plan, activeUnits: [unit] } = state;
     if (!draftSha || !unit) throw new Error("No verified Work unit to commit.");
     const completed = plan.findIndex((unit) => unit.status === "pending");
@@ -478,6 +670,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     await worktree.checkpoint({
       branchRef: state.branchRef, commitSha: state.commitSha, threadId: state.threadId,
       draftRef: draftRef(state, unit.draftStep), draftSha, pruneDraftRefs: state.draftRefs,
+      signal: context.activity?.controller.signal,
     });
     return {
       commitSha: draftSha, draftSha: null, draftRefs: [], storyHasFoundation: true,
@@ -487,23 +680,25 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
   }
 
   return new StateGraph({ stateSchema: GraphState, input: TurnInput, output: Turn })
-    .addNode("intake_and_plan", intakeAndPlan)
-    .addNode("await_author", awaitAuthor, { ends: ["intake_and_plan", "merge_and_validate", "commit_checkpoint"] })
-    .addNode("author_unit", authorUnit)
-    .addNode("merge_and_validate", mergeAndValidate, { ends: ["await_author", "author_unit", "commit_checkpoint"] })
-    .addNode("commit_checkpoint", commitCheckpoint)
+    .addNode("intake_and_plan", atBoundary("intake_and_plan", intakeAndPlan, (state, activity) => {
+      if (state.pendingAuthorPrompt) return "await_author";
+      if (state.activeUnits.length) return "author_unit";
+      return activity?.steering.hasPending ? "intake_and_plan" : END;
+    }), { ends: ["await_author", "author_unit", "intake_and_plan", END] })
+    .addNode("await_author", awaitAuthor, {
+      ends: ["intake_and_plan", "author_unit", "merge_and_validate", "commit_checkpoint", END],
+    })
+    .addNode("author_unit", atBoundary("author_unit", authorUnit,
+      (state) => state.pendingAuthorPrompt ? "await_author" : "merge_and_validate"),
+    { ends: ["await_author", "merge_and_validate", END] })
+    .addNode("merge_and_validate", atBoundary("merge_and_validate", mergeAndValidate,
+      (state, _activity, previous) => {
+        if (state.pendingAuthorPrompt) return "await_author";
+        return state.validationRetryCount > previous.validationRetryCount ? "author_unit" : "commit_checkpoint";
+      }), { ends: ["await_author", "author_unit", "commit_checkpoint", END] })
+    .addNode("commit_checkpoint", atBoundary("commit_checkpoint", commitCheckpoint, () => "intake_and_plan"),
+      { ends: ["await_author", "intake_and_plan", END] })
     .addEdge(START, "intake_and_plan")
-    .addConditionalEdges(
-      "intake_and_plan",
-      (state) => state.pendingAuthorPrompt ? "await_author" : state.activeUnits.length ? "author_unit" : END,
-      ["await_author", "author_unit", END],
-    )
-    .addConditionalEdges(
-      "author_unit",
-      (state) => state.pendingAuthorPrompt ? "await_author" : "merge_and_validate",
-      ["await_author", "merge_and_validate"],
-    )
-    .addEdge("commit_checkpoint", "intake_and_plan")
     .compile({ checkpointer })
     .withConfig({ recursionLimit: TURN_RECURSION_LIMIT });
 }
@@ -512,10 +707,36 @@ export class StoryEngine {
   readonly #checkpointer: SqliteSaver;
   readonly graph: ReturnType<typeof compileTurnGraph>;
   readonly #running = new Set<string>();
+  readonly #queues = new Map<string, SteeringQueue>();
+  readonly #activities = new Map<string, TurnActivity>();
 
   constructor(options: StoryEngineOptions) {
     this.#checkpointer = SqliteSaver.fromConnString(options.checkpointPath);
-    this.graph = compileTurnGraph(options, this.#checkpointer);
+    this.graph = compileTurnGraph(options, this.#checkpointer, this.#activities);
+  }
+
+  async #invoke(thread_id: string,
+    input: typeof TurnInput.State | Command<unknown, Partial<typeof GraphState.State>, Destination>,
+    cancel = false): Promise<TurnState> {
+    let queue = this.#queues.get(thread_id);
+    if (!queue) {
+      queue = new SteeringQueue();
+      this.#queues.set(thread_id, queue);
+    }
+    const activity = new TurnActivity(queue);
+    if (cancel) activity.controller.abort();
+    this.#activities.set(thread_id, activity);
+    try {
+      const config = { configurable: { thread_id }, durability: "sync" as const };
+      let state = await this.graph.invoke(input, config);
+      if (activity.controller.signal.aborted && state.pendingAuthorPrompt) {
+        state = await this.graph.invoke(new Command({ resume: true }), config);
+      }
+      if (!state.pendingAuthorPrompt) this.#queues.delete(thread_id);
+      return state;
+    } finally {
+      this.#activities.delete(thread_id);
+    }
   }
 
   async #withLocks<T>(thread_id: string, storyRoot: string, fn: () => Promise<T>): Promise<T> {
@@ -541,15 +762,45 @@ export class StoryEngine {
       if (existing.next.includes("await_author")) {
         throw new Error("Thread is paused waiting for author input; call resumeTurn.");
       }
-      return await this.graph.invoke({ turn: { ...parsed, storyRoot } }, {
-        configurable: { thread_id }, durability: "sync",
-      });
+      this.#queues.delete(thread_id);
+      return await this.#invoke(thread_id, { turn: { ...parsed, storyRoot } });
     });
   }
 
-  async resumeTurn(input: ResumeTurnInput): Promise<TurnState> {
+  queueSteering(input: SteeringInput): Steering {
+    const { ownerId, threadId, message } = threadKeySchema.extend({ message: z.string().trim().min(1) }).parse(input);
+    const key = threadCheckpointKey(ownerId, threadId);
+    const activity = this.#activities.get(key);
+    if (!activity?.accepting || activity.controller.signal.aborted) throw new Error("Thread has no active Turn.");
+    return activity.steering.enqueue(message);
+  }
+
+  requestPause(input: ThreadKey): boolean {
     const { ownerId, threadId } = threadKeySchema.parse(input);
-    const thread_id = threadCheckpointKey(ownerId, threadId);
+    const activity = this.#activities.get(threadCheckpointKey(ownerId, threadId));
+    if (!activity?.accepting || activity.controller.signal.aborted) return false;
+    activity.pauseRequested = true;
+    return true;
+  }
+
+  async cancelTurn(input: ThreadKey): Promise<boolean> {
+    const { ownerId, threadId } = threadKeySchema.parse(input);
+    const key = threadCheckpointKey(ownerId, threadId);
+    const activity = this.#activities.get(key);
+    if (activity) {
+      if (!activity.accepting) return false;
+      activity.controller.abort();
+      return true;
+    }
+    if (this.#running.has(key)) return false;
+    return this.#withPausedTurn(key, false, async () => {
+      await this.#invoke(key, new Command({ resume: true }), true);
+      return true;
+    });
+  }
+
+  async #withPausedTurn<T>(thread_id: string, whenNotPaused: T,
+    run: (prompt: AuthorPrompt | TurnPausePrompt) => Promise<T>): Promise<T> {
     if (this.#running.has(thread_id)) {
       throw new Error("A Turn is already running for this Thread or worktree.");
     }
@@ -559,22 +810,32 @@ export class StoryEngine {
       const snapshot = await this.graph.getState({ configurable: { thread_id } });
       const prompt = snapshot.values?.pendingAuthorPrompt ?? null;
       if (!snapshot.next.includes("await_author") || !prompt || !snapshot.values?.storyRoot) {
-        throw new Error("Thread is not paused waiting for author input.");
+        return whenNotPaused;
       }
-      const response = parseAuthorResponse(prompt, input.response);
       storyRoot = await realpath(snapshot.values.storyRoot);
       if (this.#running.has(storyRoot)) {
         storyRoot = null;
         throw new Error("A Turn is already running for this Thread or worktree.");
       }
       this.#running.add(storyRoot);
-      return await this.graph.invoke(new Command({ resume: response }), {
-        configurable: { thread_id }, durability: "sync",
-      });
+      return await run(prompt);
     } finally {
       this.#running.delete(thread_id);
       if (storyRoot) this.#running.delete(storyRoot);
     }
+  }
+
+  async resumeTurn(input: ResumeTurnInput): Promise<TurnState> {
+    const { ownerId, threadId } = threadKeySchema.parse(input);
+    const key = threadCheckpointKey(ownerId, threadId);
+    const result = await this.#withPausedTurn<TurnState | null>(key, null, (prompt) => {
+      const response = prompt.kind === "turn_pause"
+        ? continueTurnSchema.parse(input.response ?? { kind: "continue" })
+        : parseAuthorResponse(prompt, input.response);
+      return this.#invoke(key, new Command({ resume: response }));
+    });
+    if (!result) throw new Error("Thread is not paused waiting for author input.");
+    return result;
   }
 
   close(): void {

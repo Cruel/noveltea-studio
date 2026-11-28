@@ -65,16 +65,19 @@ export async function openThreadWorktree(storyRoot: string) {
   }
 
   async function reconcile(expectedSha: string, threadId: string, discardSha?: string) {
-    if (await matchesTree(expectedSha)) return;
+    if (await matchesTree(expectedSha)) return null;
+    let ref: string | null = null;
     const discardingStagedDraft = discardSha && await matchesTree(discardSha);
     if (!discardingStagedDraft && await git("status", "--porcelain=v1", "--untracked-files=all")) {
       const sha = await snapshotTree(expectedSha, "Rescue interrupted Story edits");
-      await git("update-ref", rescueRef(threadId), sha, "");
+      ref = rescueRef(threadId);
+      await git("update-ref", ref, sha, "");
     }
     // The rescue stages new files too, so read-tree can remove them when
     // restoring the checkpoint. It updates the index and worktree, not HEAD.
     await git("read-tree", "--reset", "-u", expectedSha);
     if (!(await matchesTree(expectedSha))) throw new Error("Could not restore the Thread checkpoint tree.");
+    return ref;
   }
 
   async function deleteRefCommands(refs: readonly string[], excludeRef?: string): Promise<string[]> {
@@ -107,13 +110,14 @@ export async function openThreadWorktree(storyRoot: string) {
       const commands = await deleteRefCommands(refs);
       if (commands.length > 0) await updateRefs(...commands);
     },
-    async checkpoint({ branchRef, commitSha, draftRef, draftSha, threadId, pruneDraftRefs = [] }: {
+    async checkpoint({ branchRef, commitSha, draftRef, draftSha, threadId, pruneDraftRefs = [], signal }: {
       branchRef: string;
       commitSha: string;
       draftRef: string;
       draftSha: string;
       threadId: string;
       pruneDraftRefs?: readonly string[];
+      signal?: AbortSignal;
     }) {
       if (await git("rev-list", "--parents", "-n", "1", draftSha) !== `${draftSha} ${commitSha}`) {
         throw new Error("Draft is not a direct child of the expected Thread checkpoint.");
@@ -134,6 +138,7 @@ export async function openThreadWorktree(storyRoot: string) {
         ...await deleteRefCommands(pruneDraftRefs, draftRef),
       ];
       // Promote the verified commit object: the index already contains its tree.
+      signal?.throwIfAborted();
       await updateRefs(...commands);
     },
   };

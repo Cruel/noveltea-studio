@@ -1,6 +1,6 @@
 # StoryEngine
 
-`StoryEngine` runs a non-interactive Turn in a dedicated, clean Git Thread worktree. The Story root is the worktree root; start on a checked-out branch with an existing commit and configure Git author identity. The host must give a running Turn exclusive access to its worktree and keep the SQLite checkpoint database outside it. `ownerId` is an opaque host identity, not an authentication check. The host binds each owner and Thread to its worktree.
+`StoryEngine` runs a Turn in a dedicated, clean Git Thread worktree. Start on a checked-out branch with an existing commit and configure Git author identity. The host gives the Turn exclusive access to its worktree, keeps the SQLite checkpoint database outside it, and binds each owner and Thread to its worktree. The host is responsible for authenticating the opaque `ownerId`.
 
 ```ts
 const engine = new StoryEngine({
@@ -24,6 +24,18 @@ try {
 The runtime receives the selected role settings, an engine-assigned Pi session ID, host-resolved skills, and the tools it should expose. Each Work unit gets a fresh writer session and reuses it for validation repairs. The planner dispatches the first unit in its plan and reassesses the rest after each checkpoint. For a scoped unit, `dispatch_units` accepts `milestone: { id, stage }`, where `stage` is a native readiness stage.
 
 The engine validates staged drafts against the committed baseline using the native `noveltea` CLI on `PATH` or the configured `novelteaBinary`. A Turn with a pending prompt can continue through `resumeTurn`. A `protected_canon_approval` prompt includes the staged SHA and exact native findings and requires its own explicit approval. After three failed repairs, a `validation_escalation` prompt offers revision, discard, or acceptance where author approval gates permit it. Responses to either prompt must include its `draftSha`. Accepting a structural diagnostic can leave a commit that the CLI rejects as the baseline for a later Turn.
+
+## Turn controls
+
+The controls use the same `ownerId` and `threadId` as `startTurn` or `resumeTurn`.
+
+- `queueSteering({ ownerId, threadId, message })` returns a record whose `status` changes from `pending` to `delivered` when the next planner takes the batch. An interrupted planner returns its batch to the queue. The queue lives in the engine instance and survives pauses within that instance.
+- `requestPause({ ownerId, threadId })` lets the current graph node finish. The Turn promise resolves with a `turn_pause` prompt, the last Thread commit, and any staged draft. Call `resumeTurn({ ownerId, threadId })` to continue from the saved boundary.
+- `cancelTurn({ ownerId, threadId })` signals the active Pi run immediately. The running Turn promise resolves after the engine has rescued uncommitted edits, restored the last Thread commit's tree, and recorded `cancelled` and any `rescueRef`. Cancelling a paused Turn waits for the rescue and cleanup inside `cancelTurn`.
+
+Set `budget` on `startTurn` with any of `maxWallTimeMs`, `maxModelCalls`, `maxTokens`, or `maxCostUsd`. Usage is cumulative for the Turn and excludes time waiting for the author. A budget pause preserves committed Work units and stages any partial draft. To raise limits, call `resumeTurn({ ownerId, threadId, response: { kind: "continue", budget: { maxModelCalls: 20 } } })`. Omitted limits keep their current values.
+
+The runtime receives an abort signal and the remaining budget for each run. On abort, stop scheduling tools and let in-flight tools settle before returning or throwing. Report model calls, tokens, and measured USD cost as available, including usage incurred before an abort. Providers that run multiple model calls must check the remaining budget before each additional call and report `stoppedForBudget` when a limit prevents completion. Token and cost checks use reported usage, so a model response may spend past the remaining allowance. A cost ceiling requires the provider to report `costUsd`.
 
 ## Crash recovery
 

@@ -57,7 +57,9 @@ export type {
   ValidationEscalationResponse,
 } from "./author-prompt.js";
 export type { DraftDiagnostic, MilestoneReadiness, ProtectedDecisionFinding, ValidationFeedback } from "./draft-validation.js";
-export type { PiRole, PiRoleConfig, PiRoleConfigs, PiRunRequest, PiRuntimeProvider } from "./pi-runtime.js";
+export type { PiRole, PiRoleConfig, PiRoleConfigs, PiRunRequest, PiRunResult, PiRuntimeProvider } from "./pi-runtime.js";
+export type { BudgetLimit, TurnBudget, TurnUsage } from "./turn-budget.js";
+export type { Steering, SteeringInput, ThreadKey, TurnPausePrompt } from "./turn-controls.js";
 export type {
   DeleteFileParams,
   DeleteFileResult,

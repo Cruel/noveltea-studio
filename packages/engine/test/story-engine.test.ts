@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
   ACTIVE_NOVELTEA_SKILLS, StoryEngine, runNovelteaNarrative,
-  type PiRunRequest, type PiRuntimeProvider, type QuestionSetResponseInput, type UnitDispatch,
+  type PiRunRequest, type PiRunResult, type PiRuntimeProvider, type QuestionSetResponseInput, type UnitDispatch,
 } from "../src/index.js";
 
 function record(type: string, name: string, fields: string, body: string) {
@@ -74,15 +74,14 @@ const roles = {
 const turn = { ownerId: "owner / opaque", threadId: "thread-1", objective: "Fix the harbor typo" };
 const invalidCharacter = "---\ntype: character\n---\nMissing required metadata.\n";
 
-function scripted(...steps: ((request: PiRunRequest) => Promise<void>)[]): PiRuntimeProvider {
+function scripted(...steps: ((request: PiRunRequest) => Promise<PiRunResult | void>)[]): PiRuntimeProvider {
   return {
     async run(request) {
       assert.equal(request.ownerId, turn.ownerId);
       assert.deepEqual(request.roleConfig, roles[request.role]);
       const step = steps.shift();
       assert.ok(step, "Unexpected Pi session");
-      await step(request);
-      return { tokens: 7 };
+      return await step(request) ?? { tokens: 7, costUsd: 1 };
     },
   };
 }
@@ -161,6 +160,29 @@ test("Protected canon approval cannot carry over to a draft changed by structura
   await assert.rejects(approve(first.draftSha), /draftSha/);
   assert.equal(f.git("rev-parse", "HEAD"), f.base);
   assert.equal((await approve(repaired.draftSha)).commitSha, repaired.draftSha);
+});
+
+test("raising a Turn budget still requires explicit approval of a staged Protected canon change", async (t) => {
+  const f = await fixture(t, true);
+  const runtime = scripted(dispatch("Change the setting"), changeProtectedSetting, complete);
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, budget: { maxModelCalls: 2 } });
+  assert.deepEqual(paused.pendingAuthorPrompt, { kind: "turn_pause", reason: "budget", limit: "model_calls" });
+  assert.ok(paused.draftSha);
+
+  const approval = await engine.resumeTurn({
+    ...turn, response: { kind: "continue", budget: { maxModelCalls: 3 } },
+  });
+  assert.equal(approval.pendingAuthorPrompt?.kind, "protected_canon_approval");
+  assert.equal(approval.pendingAuthorPrompt.draftSha, paused.draftSha);
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+
+  const committed = await engine.resumeTurn({
+    ...turn, response: { kind: "protected_canon_approval", decision: "approve", draftSha: paused.draftSha },
+  });
+  assert.equal(committed.commitSha, paused.draftSha);
+  assert.equal(committed.pendingAuthorPrompt, null);
 });
 
 test("Question set answers and Studio delegation cannot approve a Protected canon change", async (t) => {
@@ -1340,4 +1362,263 @@ test("Foundation approval handles CRLF YAML, flow decisions with braces/text, an
       authority: "delegated",
     },
   ]);
+});
+
+test("Steering queued during a Work unit changes the next plan and is delivered once", async (t) => {
+  const f = await fixture(t);
+  const message = "Call the harbor Galewatch Quay.";
+  let steering!: ReturnType<StoryEngine["queueSteering"]>;
+  const runtime = scripted(dispatch(turn.objective), async (request) => {
+    steering = engine.queueSteering({ ...turn, message });
+    assert.equal(steering.status, "pending");
+    assert.doesNotMatch(request.prompt, /Galewatch Quay/);
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+  }, async (request) => {
+    assert.equal(steering.status, "delivered");
+    assert.match(request.prompt, /Galewatch Quay/);
+    await dispatch("Name the harbor")(request);
+  }, async (request) => {
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "the harbor", newText: "Galewatch Quay" });
+  }, async (request) => {
+    assert.doesNotMatch(request.prompt, /Galewatch Quay/);
+    await complete(request);
+  });
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.match(f.git("show", `${state.commitSha}:characters/mara.md`), /watches Galewatch Quay/);
+  assert.deepEqual(state.plan.map(({ status }) => status), ["committed", "committed"]);
+});
+
+test("requestPause during writing stages the draft and resumes at the next node after reopening", async (t) => {
+  const f = await fixture(t);
+  const runtime = scripted(dispatch(turn.objective), async (request) => {
+    assert.equal(engine.requestPause(turn), true);
+    assert.equal(request.signal.aborted, false);
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+  }, complete);
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  let paused;
+  try {
+    paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+    assert.deepEqual(paused.pendingAuthorPrompt, { kind: "turn_pause", reason: "requested" });
+    assert.deepEqual((await engine.graph.getState({
+      configurable: { thread_id: JSON.stringify([turn.ownerId, turn.threadId]) },
+    })).next, ["await_author"]);
+    assert.equal(paused.commitSha, f.base);
+    assert.ok(paused.draftSha);
+    assert.match(f.git("show", `${paused.draftSha}:characters/mara.md`), /watches the harbor/);
+    assert.equal(f.git("rev-parse", "HEAD"), f.base);
+  } finally {
+    engine.close();
+  }
+  const reopened = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => reopened.close());
+  const resumed = await reopened.resumeTurn(turn);
+  assert.equal(resumed.pendingAuthorPrompt, null);
+  assert.equal(resumed.commitSha, paused.draftSha);
+  assert.equal(resumed.draftSha, null);
+  assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("cancelTurn aborts an active Pi write and rescues partial edits without moving the Thread", { timeout: 5_000 }, async (t) => {
+  const f = await fixture(t);
+  let didStartWriting!: (signal: AbortSignal) => void;
+  const writing = new Promise<AbortSignal>((resolve) => { didStartWriting = resolve; });
+  const runtime = scripted(dispatch(turn.objective), async (request) => {
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "unfinished draft" });
+    const write = tool(request, "write", { path: "characters/partial.md", content: "Unfinished Character" });
+    didStartWriting(request.signal);
+    // A provider waits for any tool already in flight before settling.
+    await write;
+    if (!request.signal.aborted) {
+      await new Promise<void>((resolve) => request.signal.addEventListener("abort", () => resolve(), { once: true }));
+    }
+    request.signal.throwIfAborted();
+  });
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const running = engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  const signal = await Promise.race([writing, running.then(() => assert.fail("No active writer"))]);
+  const cancelling = engine.cancelTurn(turn);
+  assert.equal(signal.aborted, true);
+  assert.equal(await cancelling, true);
+  const cancelled = await running;
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(cancelled.pendingAuthorPrompt, null);
+  assert.equal(cancelled.draftSha, null);
+  assert.equal(cancelled.commitSha, f.base);
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+  assert.match(cancelled.rescueRef ?? "", /^refs\/noveltea\/rescue\//);
+  assert.match(f.git("show", `${cancelled.rescueRef}:characters/mara.md`), /watches the unfinished draft/);
+  assert.equal(f.git("show", `${cancelled.rescueRef}:characters/partial.md`), "Unfinished Character");
+  assert.equal(f.git("status", "--porcelain"), "");
+  assert.equal(await engine.cancelTurn(turn), false);
+});
+
+for (const { limit, budget, raised } of [
+  { limit: "model_calls", budget: { maxModelCalls: 4 }, raised: { maxModelCalls: 6 } },
+  { limit: "tokens", budget: { maxTokens: 28 }, raised: { maxTokens: 42 } },
+  { limit: "cost", budget: { maxCostUsd: 4 }, raised: { maxCostUsd: 6 } },
+] as const) {
+  test(`${limit} budget preserves a committed Work unit and the next draft until the author raises the ceiling`, async (t) => {
+    const f = await fixture(t);
+    const runtime = scripted(dispatch(turn.objective), async (request) => {
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+    }, dispatch("Polish the sentence"), async (request) => {
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "watches", newText: "scans" });
+    }, complete);
+    const engine = new StoryEngine({ ...f, runtime, roles });
+    t.after(() => engine.close());
+    const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, budget });
+    assert.deepEqual(paused.pendingAuthorPrompt, { kind: "turn_pause", reason: "budget", limit });
+    assert.deepEqual(paused.plan.map(({ status }) => status), ["committed", "pending"]);
+    assert.equal(paused.commitSha, f.git("rev-parse", "HEAD"));
+    assert.match(f.git("show", `${paused.commitSha}:characters/mara.md`), /watches the harbor/);
+    assert.ok(paused.draftSha);
+    assert.match(f.git("show", `${paused.draftSha}:characters/mara.md`), /scans the harbor/);
+    assert.deepEqual((await engine.graph.getState({
+      configurable: { thread_id: JSON.stringify([turn.ownerId, turn.threadId]) },
+    })).next, ["await_author"]);
+    const unchanged = await engine.resumeTurn(turn);
+    assert.deepEqual(unchanged.pendingAuthorPrompt, paused.pendingAuthorPrompt);
+    const resumed = await engine.resumeTurn({ ...turn, response: { kind: "continue", budget: raised } });
+    assert.equal(resumed.pendingAuthorPrompt, null);
+    assert.equal(resumed.commitSha, paused.draftSha);
+    assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "2");
+    assert.equal(f.git("status", "--porcelain"), "");
+  });
+}
+
+test("wall-time budget interrupts Pi, stages its partial draft, and resumes the same Work unit", { timeout: 10_000 }, async (t) => {
+  const f = await fixture(t);
+  let interruptedSession: string;
+  const runtime = scripted(dispatch(turn.objective), async (request) => {
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+  }, dispatch("Polish the sentence"), async (request) => {
+    interruptedSession = request.sessionId;
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "watches", newText: "scans" });
+    if (!request.signal.aborted) {
+      await new Promise<void>((resolve) => request.signal.addEventListener("abort", () => resolve(), { once: true }));
+    }
+    request.signal.throwIfAborted();
+  }, async (request) => {
+    assert.equal(request.sessionId, interruptedSession);
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "the harbor", newText: "the fogbound harbor" });
+  }, complete);
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, budget: { maxWallTimeMs: 1_500 } });
+  assert.deepEqual(paused.pendingAuthorPrompt, { kind: "turn_pause", reason: "budget", limit: "wall_time" });
+  assert.deepEqual(paused.plan.map(({ status }) => status), ["committed", "pending"]);
+  assert.equal(paused.commitSha, f.git("rev-parse", "HEAD"));
+  assert.match(f.git("show", `${paused.commitSha}:characters/mara.md`), /watches the harbor/);
+  assert.ok(paused.draftSha);
+  assert.match(f.git("show", `${paused.draftSha}:characters/mara.md`), /scans the harbor/);
+  const resumed = await engine.resumeTurn({
+    ...turn, response: { kind: "continue", budget: { maxWallTimeMs: 9_000 } },
+  });
+  assert.equal(resumed.pendingAuthorPrompt, null);
+  assert.match(f.git("show", `${resumed.commitSha}:characters/mara.md`), /scans the fogbound harbor/);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "2");
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts", "refs/noveltea/rescue"), "");
+});
+
+test("a provider can pause an incomplete Work unit at its remaining model-call allowance", async (t) => {
+  const f = await fixture(t);
+  const runtime = scripted(dispatch(turn.objective), async (request) => {
+    assert.equal(request.remainingBudget.maxModelCalls, 2);
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+    return { calls: 2, tokens: 9, stoppedForBudget: "model_calls" };
+  }, async (request) => {
+    assert.equal(request.role, "author");
+    assert.equal(request.remainingBudget.maxModelCalls, 3);
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "watches", newText: "scans" });
+  }, complete);
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, budget: { maxModelCalls: 3 } });
+  assert.deepEqual(paused.pendingAuthorPrompt, { kind: "turn_pause", reason: "budget", limit: "model_calls" });
+  assert.equal(paused.usage.calls, 3);
+  assert.equal(paused.usage.tokens, 16);
+  const resumed = await engine.resumeTurn({
+    ...turn, response: { kind: "continue", budget: { maxModelCalls: 6 } },
+  });
+  assert.match(f.git("show", `${resumed.commitSha}:characters/mara.md`), /scans the harbor/);
+  assert.equal(resumed.usage.calls, 5);
+});
+
+test("cancelTurn can stop a budget-paused Turn after reopening and rescues its staged draft", async (t) => {
+  const f = await fixture(t);
+  const runtime = scripted(dispatch(turn.objective), async (request) => {
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+  });
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  try {
+    await engine.startTurn({ ...turn, storyRoot: f.storyRoot, budget: { maxModelCalls: 2 } });
+  } finally {
+    engine.close();
+  }
+  const reopened = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => reopened.close());
+  assert.equal(await reopened.cancelTurn(turn), true);
+  await assert.rejects(reopened.resumeTurn(turn), /Thread is not paused/);
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
+  const rescue = f.git("for-each-ref", "--format=%(refname)", "refs/noveltea/rescue");
+  assert.match(f.git("show", `${rescue}:characters/mara.md`), /watches the harbor/);
+  assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("a budget pause on replay reconciles unexpected worktree edits before awaiting the author", async (t) => {
+  const f = await fixture(t);
+  const engine = new StoryEngine({ ...f, runtime: scripted(dispatch(turn.objective)), roles });
+  t.after(() => engine.close());
+  const config = { configurable: { thread_id: "replay-budget" }, durability: "sync" as const };
+  await engine.graph.invoke({ turn: { ...turn, storyRoot: f.storyRoot, budget: { maxModelCalls: 1 } } }, {
+    ...config, interruptBefore: ["author_unit"],
+  });
+  const unexpected = mara.replace("harbr", "unexpected partial draft");
+  await writeFile(join(f.storyRoot, "characters/mara.md"), unexpected);
+  const paused = await engine.graph.invoke(null, config);
+  assert.deepEqual(paused.pendingAuthorPrompt, { kind: "turn_pause", reason: "budget", limit: "model_calls" });
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+  assert.equal(await readFile(join(f.storyRoot, "characters/mara.md"), "utf8"), mara);
+  const rescue = f.git("for-each-ref", "--format=%(refname)", "refs/noveltea/rescue");
+  assert.equal(f.git("show", `${rescue}:characters/mara.md`), unexpected.trim());
+});
+
+test("the wall-time budget bounds native draft validation and preserves its draft", { timeout: 10_000 }, async (t) => {
+  const f = await fixture(t);
+  const novelteaBinary = join(f.storyRoot, "..", "delayed-noveltea");
+  await writeFile(novelteaBinary, [
+    "#!/bin/sh",
+    'case " $* " in',
+    '  *" --base "*)',
+    '    if [ ! -f "$0.started" ]; then',
+    '      touch "$0.started"',
+    "      exec sleep 30",
+    "    fi",
+    "    ;;",
+    "esac",
+    'exec noveltea "$@"',
+    "",
+  ].join("\n"), { mode: 0o700 });
+  const runtime = scripted(dispatch(turn.objective), async (request) => {
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+  }, complete);
+  const engine = new StoryEngine({ ...f, runtime, roles, novelteaBinary });
+  t.after(() => engine.close());
+  const paused = await engine.startTurn({
+    ...turn, storyRoot: f.storyRoot, budget: { maxWallTimeMs: 1_500 },
+  });
+  assert.deepEqual(paused.pendingAuthorPrompt, { kind: "turn_pause", reason: "budget", limit: "wall_time" });
+  assert.equal(await readFile(`${novelteaBinary}.started`, "utf8"), "");
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+  assert.match(f.git("show", `${paused.draftSha}:characters/mara.md`), /watches the harbor/);
+  const resumed = await engine.resumeTurn({
+    ...turn, response: { kind: "continue", budget: { maxWallTimeMs: 9_000 } },
+  });
+  assert.equal(resumed.commitSha, paused.draftSha);
+  assert.equal(f.git("status", "--porcelain"), "");
 });

@@ -1,6 +1,7 @@
 import type { ThinkingLevel } from "@earendil-works/pi-ai";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { InstalledSkill } from "./skills.js";
+import type { BudgetLimit, TurnBudget } from "./turn-budget.js";
 
 export type PiRole = "planner" | "author" | "reviewer";
 
@@ -20,9 +21,27 @@ export interface PiRunRequest {
   readonly prompt: string;
   readonly skills: readonly InstalledSkill[];
   readonly tools: readonly ToolDefinition[];
+  /** Stop scheduling tools when aborted and wait for any in-flight tool before settling. */
+  readonly signal: AbortSignal;
+  /** Remaining allowances for providers that run multiple model calls for one request. */
+  readonly remainingBudget: Readonly<TurnBudget>;
 }
 
-/** The host owns Pi session storage and credentials. Only expose the supplied tools. */
+export interface PiRunResult {
+  readonly tokens: number;
+  /** The number of model calls started. Defaults to one. */
+  readonly calls?: number;
+  /** Measured cost in USD. Required when a cost ceiling is configured. */
+  readonly costUsd?: number;
+  /** Report when a budget prevents the run from finishing, along with usage to date. */
+  readonly stoppedForBudget?: BudgetLimit;
+}
+
+/**
+ * The host owns Pi session storage and credentials. Only expose the supplied tools.
+ * Check remainingBudget before starting additional model calls within a run.
+ * On abort, return any known usage when available.
+ */
 export interface PiRuntimeProvider {
-  run(request: PiRunRequest): Promise<{ readonly tokens: number }>;
+  run(request: PiRunRequest): Promise<PiRunResult>;
 }
