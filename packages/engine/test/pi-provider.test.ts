@@ -390,7 +390,9 @@ import {
   ACTIVE_NOVELTEA_SKILLS,
   StoryEngine,
   createPiRuntimeProvider,
+  createMixedRoleConfigs,
   type PiRole,
+  type PiRoleConfigs,
 } from "../src/index.js";
 
 interface RecordedModelCall {
@@ -727,6 +729,23 @@ test("createPiRuntimeProvider executes a StoryEngine Turn with per-role models, 
           costUsd: 0.005,
         };
       }
+      if (authorStep === 2) {
+        return {
+          toolCalls: [{ name: "ask_author", arguments: {
+            questions: [{ id: "approval", prompt: "Should I keep the corrected draft?", options: [], allowFreeText: true, allowDelegation: true }],
+            allowDelegateRemaining: true,
+          } }],
+          inputTokens: 100,
+          outputTokens: 20,
+          costUsd: 0.001,
+        };
+      }
+      const result = call.context.messages.at(-1);
+      assert.equal(result?.role, "toolResult");
+      if (result?.role === "toolResult") {
+        assert.equal(result.isError, true);
+        assert.match(JSON.stringify(result.content), /finish.*turn.*approval gates/i);
+      }
       return { text: "Fixed typo.", inputTokens: 120, outputTokens: 20, costUsd: 0.002 };
     }
 
@@ -793,7 +812,7 @@ test("createPiRuntimeProvider executes a StoryEngine Turn with per-role models, 
   const reviewerCalls = fake.calls.filter((c) => roleFromTools(c.toolNames) === "reviewer");
 
   assert.ok(plannerCalls.length >= 2);
-  assert.ok(authorCalls.length >= 2);
+  assert.equal(authorCalls.length, 3);
   assert.ok(reviewerCalls.length >= 2);
 
   // Per-role model + Luna thinking: "high" floor enforcement.
@@ -811,10 +830,10 @@ test("createPiRuntimeProvider executes a StoryEngine Turn with per-role models, 
   assert.match(authorCalls[0]!.systemPrompt, /nt-narrative-composition\/references\/guide\.md/);
   assert.match(reviewerCalls[0]!.systemPrompt, /nt-narrative-review\/SKILL\.md/);
 
-  // Usage accounting: 8 total model calls, exact tokens and cost.
-  assert.equal(state.usage.calls, 8);
-  assert.equal(state.usage.tokens, 250 + 50 + 360 + 140 + 260 + 95 + 180 + 50);
-  assert.ok(Math.abs(state.usage.costUsd - 0.02) < 1e-9, `Expected 0.02 USD, got ${state.usage.costUsd}`);
+  // Usage accounting: 9 total model calls, including recoverable tool error.
+  assert.equal(state.usage.calls, 9);
+  assert.equal(state.usage.tokens, 250 + 50 + 360 + 120 + 140 + 260 + 95 + 180 + 50);
+  assert.ok(Math.abs(state.usage.costUsd - 0.021) < 1e-9, `Expected 0.02 USD, got ${state.usage.costUsd}`);
   assert.ok(state.usage.elapsedMs > 0);
 });
 
@@ -929,4 +948,13 @@ test("createPiRuntimeProvider registers tracing extensions and reports unknown m
       }),
     /no usable pi credential/i,
   );
+});
+
+test("mixed role preset assigns Sol to planning and Editorial review and Luna high to authoring", () => {
+  const roles: PiRoleConfigs = createMixedRoleConfigs();
+  assert.deepEqual(roles, {
+    planner: { model: "gpt-6.2-sol", thinking: "medium" },
+    author: { model: "gpt-6-luna", thinking: "high" },
+    reviewer: { model: "gpt-6.2-sol", thinking: "medium" },
+  });
 });

@@ -208,7 +208,7 @@ export async function stageApprovedFoundation({
   prompt,
   acceptedDecisionIds,
   approvedRef,
-  objective,
+  commitMessage,
   novelteaBinary,
 }: {
   worktree: Awaited<ReturnType<typeof openThreadWorktree>>;
@@ -218,7 +218,7 @@ export async function stageApprovedFoundation({
   prompt: FoundationApprovalPrompt;
   acceptedDecisionIds: readonly string[];
   approvedRef: string;
-  objective: string;
+  commitMessage: string;
   novelteaBinary?: string;
 }): Promise<string> {
   const workspace = await createLocalWorkspaceBackend({ storyRoot, novelteaBinary });
@@ -232,6 +232,6 @@ export async function stageApprovedFoundation({
     baseSha: commitSha,
     ref: approvedRef,
     threadId,
-    objective,
+    message: commitMessage,
   });
 }

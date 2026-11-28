@@ -167,13 +167,13 @@ export async function openThreadWorktree(storyRoot: string) {
 
   return {
     head, assertHead, assertClean, matchesTree, reconcile,
-    async snapshotDraft({ baseSha, ref, threadId, objective }: {
-      baseSha: string; ref: string; threadId: string; objective: string;
+    async snapshotDraft({ baseSha, ref, threadId, message }: {
+      baseSha: string; ref: string; threadId: string; message: string;
     }) {
       // The dispatch owns this slot. A previous writer attempt may have published
       // a snapshot here without persisting its result to LangGraph.
       const previous = await readRef(ref);
-      const sha = await snapshotTree(baseSha, objective);
+      const sha = await snapshotTree(baseSha, message);
       if (previous && previous !== sha) {
         await updateRefs(`create ${rescueRef(threadId)} ${previous}`, `update ${ref} ${sha} ${previous}`);
       } else if (!previous) {

@@ -27,9 +27,22 @@ try {
 
 The runtime receives the selected role settings, an engine-assigned Pi session ID, host-resolved skills, and the tools and extensions it should register. Each authoring Work unit gets a fresh writer session and reuses it for validation and Editorial revisions. A read-only final review starts without a writer session. The planner dispatches the first unit in its plan and reassesses the rest after each checkpoint. For a scoped unit, `dispatch_units` accepts `milestone: { id, stage }`, where `stage` is a native readiness stage.
 
+Work units can include an optional single-line `title` (1–72 characters) for their Git commit subject. The full `objective` is retained in the commit body; without a title, the subject is derived from the objective's first line and shortened as needed. An author calling `ask_author` after changing the Story receives a recoverable tool error and should finish the draft for the normal validation and approval gates.
+
 ## Real PiRuntimeProvider
 
 `createPiRuntimeProvider` backs `StoryEngine` with `@earendil-works/pi-coding-agent` and `@earendil-works/pi-ai`:
+
+For an opt-in quality/cost mix, use the exported `createMixedRoleConfigs()` preset as the engine's `roles` option:
+
+```ts
+import { createMixedRoleConfigs } from "@noveltea/engine";
+
+const roles = createMixedRoleConfigs();
+// Pass roles to StoryEngine (or StudioGraphOptions).
+```
+
+The preset selects `gpt-6.2-sol` with medium thinking for planning and Editorial review, and `gpt-6-luna` with high thinking for authoring. Unqualified model IDs use the runtime's configured default provider; authentication remains host-managed. Existing role defaults are unchanged.
 
 - **Credentials:** Uses local Pi credentials and environment auth (`ModelRuntime.create`) by default, or accepts a custom `modelRuntime` instance or `(ownerId) => ModelRuntime` factory for multi-user hosts.
 - **Role-aware execution:** Resolves per-role `model` (`<provider>/<model>` or `<model>` with `defaultProvider`) and `thinking` settings across `planner`, `author`, and `reviewer`. By default, enforces a `thinking: "high"` floor and bounded single-stage Work unit guidance whenever a role targets `gpt-6-luna`.

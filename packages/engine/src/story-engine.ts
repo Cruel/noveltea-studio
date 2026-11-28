@@ -57,7 +57,10 @@ const startTurnSchema = threadKeySchema.extend({
   budget: turnBudgetSchema.default({}),
 });
 
+const MAX_UNIT_TITLE_LENGTH = 72;
 const unitSchema = z.object({
+  title: z.string().trim().min(1).max(MAX_UNIT_TITLE_LENGTH).regex(/^[^\r\n]+$/).optional()
+    .describe("Optional concise Git commit subject (one line, at most 72 characters)."),
   objective: z.string().trim().min(1),
   skills: z.array(z.enum(ACTIVE_NOVELTEA_SKILLS)),
   review: z.enum(["trivial", "standard", "final"]).optional(),
@@ -81,6 +84,15 @@ const workUnitReset = {
 export type UnitDispatch = z.infer<typeof unitSchema>;
 export type PlanUnit = UnitDispatch & { status: "pending" | "committed" };
 export type { AuthorExchange, AuthorPrompt, AuthorResponse, AuthorResponseInput, ReviewFeedback };
+
+function unitCommitMessage({ title, objective }: UnitDispatch): string {
+  const firstLine = objective.split(/\r?\n|\r/, 1)[0]!.trim();
+  const characters = Array.from(firstLine);
+  const prefix = characters.slice(0, MAX_UNIT_TITLE_LENGTH - 3).join("");
+  const fallback = characters.length <= MAX_UNIT_TITLE_LENGTH ? firstLine
+    : `${(prefix.replace(/\s+\S*$/, "") || prefix).trimEnd()}...`;
+  return `${title ?? fallback}\n\n${objective}`;
+}
 
 function needsEditorialReview(unit: UnitDispatch | undefined) {
   return !!unit && (unit.review !== "trivial" || !!unit.milestone || unit.skills.includes("nt-story-architecture"));
@@ -391,6 +403,7 @@ function leadTools(choose: (decision: LeadDecision) => void, hasDraft: boolean):
   return [
     createAskAuthorTool((prompt) => { choose({ kind: "ask_author", prompt }); }),
     control("dispatch_units", "Propose an ordered plan and dispatch its first Work unit. " +
+      "Give each Work unit a concise title for its Git checkpoint and a detailed objective. " +
       "For a Milestone-scoped Work unit, specify its Milestone ID and native readiness stage. " +
       "Use review: trivial only for mechanical edits such as a minor typo fix. Substantive work defaults to Editorial review. " +
       "Use review: final for the final holistic Work unit when completing a full Story. Set reviewOnly: true when no edits are needed and no draft is staged; supply skills for any repairs requested by reviewers. " +
@@ -811,7 +824,7 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver
             prompt,
             acceptedDecisionIds: response.acceptedDecisionIds,
             approvedRef,
-            objective: unit.objective,
+            commitMessage: unitCommitMessage(unit),
             novelteaBinary: options.novelteaBinary,
           });
         } catch (error) {
@@ -880,7 +893,12 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver
       skills: [...skillNames].map((name) => inventory.get(name)),
       tools: [
         ...createPiWorkspaceTools(workspace, { profile: "writer" }),
-        createAskAuthorTool((prompt) => { authorPrompts.push(prompt); }),
+        createAskAuthorTool(async (prompt) => {
+          if (!(await worktree.matchesTree(baselineSha))) {
+            throw new Error("Cannot call ask_author after modifying Story files. Finish your turn cleanly so the approval gates can inspect your staged draft.");
+          }
+          authorPrompts.push(prompt);
+        }),
       ],
       prompt: `Turn objective: ${state.objective}\nWork unit: ${unit.objective}${milestoneContext}${formatAuthorContext(state.authorResponses)}\n${validationContext}${editorialContext}` +
         (state.writerSessionId && !validationContext ? "Continue the Work unit from its staged files.\n" : "") +
@@ -903,7 +921,7 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver
     }
     const ref = draftRef(state, unit.draftStep);
     const draftSha = await worktree.snapshotDraft({
-      baseSha: state.commitSha, ref, threadId: state.threadId, objective: unit.objective,
+      baseSha: state.commitSha, ref, threadId: state.threadId, message: unitCommitMessage(unit),
     });
     return {
       draftSha,

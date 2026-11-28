@@ -99,7 +99,7 @@ const passReview = async (request: PiRunRequest) => {
 
 test("Editorial blockers revise the staged draft in the same writer session before one clean commit", async (t) => {
   const f = await fixture(t);
-  const objective = "Show why Mara keeps watch";
+  const objective = "Show why Mara keeps watch for her sister's missing boat during the storm despite the danger on the quay.\nPreserve the rest of her characterization.";
   const path = "characters/mara.md";
   let writerSessionId = "";
   let firstDraft = "";
@@ -157,6 +157,8 @@ test("Editorial blockers revise the staged draft in the same writer session befo
   assert.notEqual(state.commitSha, firstDraft);
   assert.deepEqual(state.reviewerFeedback.flatMap(({ suggestions }) => suggestions), ["Consider naming the boat."]);
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  assert.equal(f.git("log", "-1", "--format=%s"), "Show why Mara keeps watch for her sister's missing boat during the...");
+  assert.equal(f.git("log", "-1", "--format=%b"), objective);
   assert.equal(f.git("status", "--porcelain"), "");
   assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
 });
@@ -188,7 +190,7 @@ test("three Editorial review rounds pause on the latest draft and support accept
   for (const decision of ["accept", "steer", "discard"] as const) {
     await t.test(decision, async (t) => {
       const f = await fixture(t);
-      const objective = "Show why Mara keeps watch";
+      const objective = "Show why Mara keeps watch for her sister's missing boat during the storm despite the danger on the quay.\nPreserve the rest of her characterization.";
       const path = "characters/mara.md";
       let writerSessionId = "";
       const reviewerSessions = new Set<string>();
@@ -1297,7 +1299,7 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
     assert.match(request.prompt, /coastal lighthouse/);
     assert.match(request.prompt, /delegateRemaining/);
     await tool(request, "dispatch_units", {
-      units: [{ objective: "Draft the Creative Direction", skills: ["nt-story-discovery"] }],
+      units: [{ title: "Establish lighthouse Foundation", objective: "Draft the Creative Direction", skills: ["nt-story-discovery"] }],
     });
   }, async (request) => {
     assert.equal(request.role, "author");
@@ -1337,6 +1339,8 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
     assert.equal(awaitingApproval.pendingAuthorPrompt.decisions.length, 4);
     assert.equal(awaitingApproval.usage.calls, 3);
     assert.equal(f.git("rev-parse", "HEAD"), f.base);
+    assert.equal(f.git("log", "-1", "--format=%B", awaitingApproval.draftSha),
+      "Establish lighthouse Foundation\n\nDraft the Creative Direction");
     stagedDraftSha = awaitingApproval.draftSha;
     stagedPrompt = awaitingApproval.pendingAuthorPrompt;
   } finally {
@@ -1372,6 +1376,8 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
   assert.equal(completed.draftSha, null);
   assert.equal(completed.usage.calls, 5);
   assert.equal(completed.commitSha, f.git("rev-parse", "HEAD"));
+  assert.equal(f.git("log", "-1", "--format=%B", "HEAD"),
+    "Establish lighthouse Foundation\n\nDraft the Creative Direction");
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
   assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
   assert.equal(f.git("status", "--porcelain"), "");
@@ -1698,7 +1704,7 @@ test("delegating Foundation approval via a Question set response skips the subse
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
 });
 
-test("guardrails reject invalid resumeTurn payloads and author_unit ask_author after file writes", async (t) => {
+test("guardrails reject invalid resumeTurn payloads and recover from author_unit ask_author after file writes", async (t) => {
   const f = await fixture(t);
   const runtime = scripted(
     async (request) => {
@@ -1718,10 +1724,11 @@ test("guardrails reject invalid resumeTurn payloads and author_unit ask_author a
     dispatch(turn.objective),
     async (request) => {
       await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
-      await tool(request, "ask_author", {
+      await assert.rejects(tool(request, "ask_author", {
         questions: [{ id: "q1", prompt: "Should I keep this?" }],
-      });
+      }), /finish.*turn.*approval gates/i);
     },
+    complete,
   );
   const engine = new StoryEngine({ ...f, runtime, roles });
   t.after(() => engine.close());
@@ -1767,17 +1774,17 @@ test("guardrails reject invalid resumeTurn payloads and author_unit ask_author a
     /call resumeTurn/,
   );
 
-  await assert.rejects(
-    engine.resumeTurn({
-      ownerId: turn.ownerId,
-      threadId: turn.threadId,
-      response: {
-        kind: "question_set",
-        answers: [{ kind: "option", questionId: "choice", optionId: "a" }],
-      },
-    }),
-    /cannot call ask_author after modifying/,
-  );
+  const completed = await engine.resumeTurn({
+    ownerId: turn.ownerId,
+    threadId: turn.threadId,
+    response: {
+      kind: "question_set",
+      answers: [{ kind: "option", questionId: "choice", optionId: "a" }],
+    },
+  });
+  assert.equal(completed.pendingAuthorPrompt, null);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  assert.match(f.git("show", "HEAD:characters/mara.md"), /Mara watches the harbor/);
 });
 
 test("Foundation approval handles CRLF YAML, flow decisions with braces/text, and concurrent resumeTurn locking", async (t) => {

@@ -12,6 +12,15 @@ export interface PiRoleConfig {
 
 export type PiRoleConfigs = Readonly<Partial<Record<PiRole, PiRoleConfig>>>;
 
+/** Opt-in mixed-model preset; model IDs resolve through the host's configured provider. */
+export function createMixedRoleConfigs(): PiRoleConfigs {
+  return {
+    planner: { model: "gpt-6.2-sol", thinking: "medium" },
+    author: { model: "gpt-6-luna", thinking: "high" },
+    reviewer: { model: "gpt-6.2-sol", thinking: "medium" },
+  };
+}
+
 export interface PiRunRequest {
   readonly ownerId: string;
   readonly threadId: string;

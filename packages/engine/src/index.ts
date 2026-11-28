@@ -67,7 +67,7 @@ export type {
   ValidationEscalationResponse,
 } from "./author-prompt.js";
 export type { DraftDiagnostic, MilestoneReadiness, ProtectedDecisionFinding, ValidationFeedback } from "./draft-validation.js";
-export type { PiRole, PiRoleConfig, PiRoleConfigs, PiRunRequest, PiRunResult, PiRuntimeProvider } from "./pi-runtime.js";
+export { createMixedRoleConfigs, type PiRole, type PiRoleConfig, type PiRoleConfigs, type PiRunRequest, type PiRunResult, type PiRuntimeProvider } from "./pi-runtime.js";
 export {
   createPiRuntimeProvider,
   isLunaModelId,
