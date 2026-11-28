@@ -2,14 +2,17 @@ import { openMigratedDatabase } from '../db/migrations'
 import { databaseOptions, studioDataDir } from '../db/options'
 import { StudioStore } from '../db/studio-store'
 import { requireUser } from './session.server'
+import { SettingsService } from './settings.server'
 import { StoryRepoManager } from './story-repo.server'
 
 async function initializeStudio() {
   const connection = await openMigratedDatabase(databaseOptions())
   try {
     const store = new StudioStore(connection.shared)
-    await requireUser(store)
-    return { store, repos: new StoryRepoManager(store, studioDataDir()) }
+    const user = await requireUser(store)
+    const settings = new SettingsService(store)
+    await settings.get(user.id)
+    return { store, settings, repos: new StoryRepoManager(store, studioDataDir()) }
   } catch (error) {
     await connection.shared.close()
     throw error
@@ -22,7 +25,7 @@ export async function studioContext() {
     studio = undefined
     throw error
   })
-  const { store, repos } = await studio
+  const { store, repos, settings } = await studio
   const user = await requireUser(store)
-  return { store, repos, user }
+  return { store, repos, user, settings }
 }

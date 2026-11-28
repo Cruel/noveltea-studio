@@ -11,6 +11,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./local-model-catalog": {
+      "types": "./dist/local-model-catalog.d.ts",
+      "default": "./dist/local-model-catalog.js"
     }
   },
   "scripts": {

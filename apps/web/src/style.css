@@ -51,3 +51,14 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .error { color: var(--color-destructive); padding: 12px; overflow-wrap: anywhere; }
 @media (max-width: 850px) { .panes { grid-template-columns: 1fr; } .inspector { border-left: 0; border-top: 1px solid var(--color-border); } }
 @media (max-width: 480px) { .conversation { grid-template-columns: 120px minmax(0, 1fr); } .sidebar { padding: 6px; } }
+.settings-editor { width: min(760px, calc(100% - 24px)); align-self: center; }
+.settings-editor .section-heading h2 { color: var(--color-foreground); font-size: 16px; }
+.settings-section, .role-profiles, .profile-fields, .specialized-scopes { display: grid; gap: 10px; min-width: 0; }
+.settings-section > legend, .profile-fields > legend { font-weight: 600; margin-bottom: 8px; }
+.profile-fields { background: var(--color-background); padding: 12px; border-radius: 6px; }
+.profile-fields > button, .role-profiles > button { justify-self: start; }
+.settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 10px; }
+.scope-options { display: flex; flex-wrap: wrap; gap: 10px; }
+.editor .scope-options label, .editor .inline-check { display: flex; align-items: center; gap: 6px; }
+.specialized-scopes .actions { align-items: end; }
+.specialized-scopes .actions label { flex: 1; }

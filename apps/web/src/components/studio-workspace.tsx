@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Archive, BookOpen, FileText, FolderGit2, GitBranch, GitCompare, MessageSquare, Pencil, Plus, Trash2 } from 'lucide-react'
+import { Archive, BookOpen, FileText, FolderGit2, GitBranch, GitCompare, MessageSquare, Pencil, Plus, Settings, Trash2 } from 'lucide-react'
 import { Button } from './ui/button'
+import { SettingsPanel } from './settings-panel'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
 import { archiveThread, createStory, createThread, deleteThread, getMessages, getWorkspace, renameThread } from '../lib/studio.functions'
 
@@ -17,6 +18,8 @@ const inspectorTabs = [
 export function StudioWorkspace() {
   const queryClient = useQueryClient()
   const { data, error, isPending } = useQuery({ queryKey: ['workspace'], queryFn: () => getWorkspace() })
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [threadSettingsId, setThreadSettingsId] = useState<string | null>(null)
   const [storyId, setStoryId] = useState('')
   const [threadId, setThreadId] = useState('')
   const [form, setForm] = useState<'story' | 'thread' | 'rename' | null>(null)
@@ -66,26 +69,28 @@ export function StudioWorkspace() {
   }
 
   return <main className="workspace">
-    <header className="topbar"><BookOpen size={19} /><strong>NovelTea Studio</strong><span className="muted">Local workspace</span></header>
-    <div className="panes">
+    <header className="topbar"><BookOpen size={19} /><strong>NovelTea Studio</strong><span className="muted">Local workspace</span><Button variant="ghost" aria-label="Settings" onClick={() => { setSettingsOpen(v => !v); setThreadSettingsId(null) }}><Settings />Settings</Button></header>
+    {settingsOpen ? <SettingsPanel onClose={() => setSettingsOpen(false)} /> : <div className="panes">
       <section className="conversation" aria-label="Story and Thread workspace">
         <aside className="sidebar">
           <div className="section-heading"><span>Stories</span><Button size="icon-sm" variant="ghost" aria-label="New Story" disabled={busy} onClick={() => openForm('story')}><Plus /></Button></div>
           {data?.stories.map(s => <button key={s.id} className="navigation" aria-current={story?.id === s.id ? 'true' : undefined}
-            disabled={busy} onClick={() => { setStoryId(s.id); setThreadId(''); setForm(null); setDeleteTarget(null) }}><FolderGit2 size={16} /><span>{s.title}</span></button>)}
+            disabled={busy} onClick={() => { setStoryId(s.id); setThreadSettingsId(null); setThreadId(''); setForm(null); setDeleteTarget(null) }}><FolderGit2 size={16} /><span>{s.title}</span></button>)}
           {!data?.stories.length && <p className="hint">Create or connect a Story to begin.</p>}
           <div className="section-heading thread-heading"><span>Threads</span><Button size="icon-sm" variant="ghost" aria-label="New Thread" disabled={busy || !story} onClick={() => openForm('thread')}><Plus /></Button></div>
           {threads.map(t => <button key={t.id} className="navigation" aria-current={thread?.id === t.id ? 'true' : undefined}
-            disabled={busy} onClick={() => { setThreadId(t.id); setForm(null); setDeleteTarget(null) }}><GitBranch size={15} /><span>{t.title}</span></button>)}
+            disabled={busy} onClick={() => { setThreadId(t.id); setThreadSettingsId(null); setForm(null); setDeleteTarget(null) }}><GitBranch size={15} /><span>{t.title}</span></button>)}
         </aside>
         <section className="chat" aria-label="Chat">
           <div className="chat-header"><div><strong>{thread?.title ?? 'No Thread selected'}</strong><div className="muted">{story?.title ?? 'Story workspace'}</div></div>
             {thread && <div className="actions">
+              <Button variant="ghost" size="sm" aria-label="Thread settings" onClick={() => setThreadSettingsId(v => v === thread.id ? null : thread.id)}><Settings />{thread.defaultMode === 'autonomous' ? 'Autonomous' : 'Collaborative'}</Button>
               <Button variant="ghost" size="icon-sm" aria-label="Rename Thread" disabled={busy} onClick={() => openForm('rename', thread.title)}><Pencil /></Button>
               <Button variant="ghost" size="icon-sm" aria-label="Archive Thread" disabled={busy} onClick={() => mutation.mutate(() => archiveThread({ data: thread.id }))}><Archive /></Button>
               <Button variant="ghost" size="icon-sm" aria-label="Delete Thread" disabled={busy} onClick={() => { setDeleteTarget(thread); setForm(null) }}><Trash2 /></Button>
             </div>}
           </div>
+          {thread && threadSettingsId === thread.id && <SettingsPanel key={thread.id} threadId={thread.id} onClose={() => setThreadSettingsId(null)} />}
           {isPending && <p className="hint">Loading workspace…</p>}
           {error && <p role="alert">{error.message}</p>}
           {actionError && <p className="error" role="alert">{actionError}</p>}
@@ -115,7 +120,7 @@ export function StudioWorkspace() {
         </section>
       </section>
       <section className="inspector" aria-label="Story inspector"><Inspector /></section>
-    </div>
+    </div>}
   </main>
 }
 

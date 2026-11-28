@@ -1,5 +1,6 @@
 import type { SharedDatabase, WriteGuard } from './kysely-connection'
 import type { StudioDb, Stories, Threads, Users, ThreadMessages, ThreadSteering } from './studio-db'
+import type { OwnerSettings as OwnerPreferences, ThreadSettings } from '../lib/settings'
 import { storedStudioJson, studioTimestamp } from './kysely-values'
 
 const now = () => studioTimestamp(new Date())
@@ -86,6 +87,26 @@ export class StudioStore {
     return this.db.withWriteTransaction([guard(ownerId, 'owner', ownerId)], async tx =>
       tx.updateTable('ownerSettings').set({ roleProfilesJson: storedStudioJson(roleProfiles), defaultBudgetJson: storedStudioJson(defaultBudget), updatedAt: now() })
         .where('ownerId', '=', ownerId).returningAll().executeTakeFirstOrThrow())
+  }
+
+  setDefaultBudget(ownerId: string, budget: OwnerPreferences['budget']) {
+    return this.db.withWriteTransaction([guard(ownerId, 'owner', ownerId)], async tx =>
+      tx.updateTable('ownerSettings').set({ defaultBudgetJson: storedStudioJson(budget), updatedAt: now() })
+        .where('ownerId', '=', ownerId).returningAll().executeTakeFirstOrThrow())
+  }
+
+  seedProfiles(ownerId: string, profiles: OwnerPreferences['profiles']) {
+    return this.db.withWriteTransaction([guard(ownerId, 'owner', ownerId)], async tx =>
+      tx.updateTable('ownerSettings').set({ roleProfilesJson: storedStudioJson(profiles), updatedAt: now() })
+        .where('ownerId', '=', ownerId).where('roleProfilesJson', '=', '{}').execute())
+  }
+
+  setThreadSettings(ownerId: string, id: string, settings: ThreadSettings) {
+    return this.db.withWriteTransaction([guard(ownerId, 'thread', id)], async tx =>
+      tx.updateTable('threads').set({
+        defaultMode: settings.mode, roleOverridesJson: storedStudioJson(settings.profiles),
+        budgetOverridesJson: storedStudioJson(settings.budget), updatedAt: now(),
+      }).where('ownerId', '=', ownerId).where('id', '=', id).returningAll().executeTakeFirstOrThrow())
   }
 
   appendMessage(ownerId: string, input: Omit<ThreadMessages, 'ownerId' | 'createdAt'>) {
