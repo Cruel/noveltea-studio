@@ -6,6 +6,7 @@ import type { KyselySteeringStore } from '../db/steering-store'
 import type { StoryRepoManager } from './story-repo.server'
 import type { SettingsService } from './settings.server'
 import { budgetSchema } from './settings'
+import { isBudgetIncrease } from './budget-increase'
 import { summarizeAuthorResponse } from './author-response-summary'
 import type { ForkRequest, ServiceEvent, StartRequest, TurnService } from './turn-service'
 
@@ -138,11 +139,8 @@ export class EmbeddedTurnService implements TurnService {
       if ((previous.pendingAuthorPrompt && !input.checkpointId) || (input.checkpointId && input.checkpointId !== previous.checkpointId)) throw new Error('The Thread checkpoint changed; reload before responding')
       const response = parseResumeResponse(previous.pendingAuthorPrompt, input.response)
       if (previous.pendingAuthorPrompt?.kind === 'turn_pause' && previous.pendingAuthorPrompt.reason === 'budget') {
-        const fields = { wall_time: ['maxWallTimeMs', 'elapsedMs'], model_calls: ['maxModelCalls', 'calls'],
-          tokens: ['maxTokens', 'tokens'], cost: ['maxCostUsd', 'costUsd'] } as const
-        const [field, usage] = fields[previous.pendingAuthorPrompt.limit]
-        const proposed = response?.kind === 'continue' ? response.budget?.[field] : undefined
-        if (proposed === undefined || proposed <= Math.max(previous.usage[usage], previous.budget[field] ?? 0)) {
+        if (response?.kind !== 'continue' || !response.budget ||
+            !isBudgetIncrease(previous, response.budget, previous.pendingAuthorPrompt.limit)) {
           throw new Error('Increase the exhausted Turn budget above the current limit and usage')
         }
       }

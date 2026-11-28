@@ -351,16 +351,24 @@ test('API/SSE Protected canon approval is bound to the exact draft across restar
 })
 
 test('API/SSE Validation escalation and Budget pause continue through author decisions', { timeout: 30_000 }, async t => {
-  await t.test('validation discard', async t => {
+  for (const decision of ['accept', 'revise', 'discard'] as const) await t.test('validation ' + decision, async t => {
+    const repair: Step[] = decision === 'revise' ? [
+      async request => { assert.match(request.prompt, /Correct Ivo/); await dispatch()(request) },
+      request => tool(request, 'write', { path: 'characters/ivo.md', content: record('character', 'ivo', 'motivation: Keep the signal lit.\n', 'Ivo tends the lamp.') }),
+    ] : []
     const f = await hitlFixture(t, [dispatch(), ...[0, 1, 2, 3].map(i => (request: PiRunRequest) =>
-      tool(request, 'write', { path: 'characters/ivo.md', content: '---\ntype: character\n---\nInvalid ' + i })), finish])
+      tool(request, 'write', { path: 'characters/ivo.md', content: '---\ntype: character\n---\nInvalid ' + i })), ...repair, finish])
     const staged = await f.start()
     const prompt = (await f.snapshot()).inspection?.pendingAuthorPrompt
     assert.equal(prompt?.kind, 'validation_escalation')
     assert.ok(prompt.diagnostics.length)
-    const done = await f.resume(staged, { kind: prompt.kind, draftSha: prompt.draftSha, decision: 'discard', feedback: 'Leave Ivo out' })
+    assert.equal(prompt.canAccept, true)
+    const done = await f.resume(staged, { kind: prompt.kind, draftSha: prompt.draftSha, decision,
+      ...(decision === 'accept' ? {} : { feedback: decision === 'revise' ? 'Correct Ivo' : 'Leave Ivo out' }) })
     assert.equal(done.inspection?.status, 'completed')
-    assert.equal(f.git('rev-parse', 'HEAD'), f.base)
+    assert.equal(f.git('rev-list', '--count', f.base + '..HEAD'), decision === 'discard' ? '0' : '1')
+    if (decision === 'accept') assert.equal(done.inspection.commitSha, prompt.draftSha)
+    if (decision === 'revise') assert.match(f.git('show', 'HEAD:characters/ivo.md'), /Ivo tends the lamp/)
   })
   await t.test('budget increase', async t => {
     const f = await hitlFixture(t, [dispatch(), request => tool(request, 'edit', { path: 'characters/mara.md', oldText: 'harbr', newText: 'harbor' }), finish])

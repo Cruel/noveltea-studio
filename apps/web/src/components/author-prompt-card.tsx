@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Star } from 'lucide-react'
-import type { AuthorPrompt, QuestionSetPrompt, QuestionAnswer, ResumeTurnInput, ThreadInspection, TurnBudget, BudgetLimit } from '@noveltea/engine'
+import type { AuthorPrompt, QuestionSetPrompt, QuestionAnswer, ResumeTurnInput, ThreadInspection, TurnBudget } from '@noveltea/engine'
+import { budgetLimits as limits, isBudgetIncrease } from '../lib/budget-increase'
 import { Button } from './ui/button'
 
 export type ResumeResponse = NonNullable<ResumeTurnInput['response']>
@@ -118,28 +119,17 @@ function DraftDecision({ prompt, submit, disabled }: { prompt: Exclude<AuthorPro
   </div>
 }
 
-const limits = {
-  wall_time: ['maxWallTimeMs', 'Wall time (milliseconds)', 'elapsedMs'],
-  model_calls: ['maxModelCalls', 'Model calls', 'calls'],
-  tokens: ['maxTokens', 'Tokens', 'tokens'],
-  cost: ['maxCostUsd', 'Cost (USD)', 'costUsd'],
-} as const satisfies Record<BudgetLimit, readonly [keyof TurnBudget, string, keyof ThreadInspection['usage']]>
-
 function PauseCard({ inspection, submit, disabled }: { inspection: ThreadInspection; submit: Submit; disabled: boolean }) {
   const prompt = inspection.pendingAuthorPrompt
   const limit = prompt?.kind === 'turn_pause' && prompt.reason === 'budget' ? prompt.limit : undefined
   const [values, setValues] = useState<Partial<Record<keyof TurnBudget, string>>>({})
   const budget: TurnBudget = {}
-  let valid = true
-  for (const [key, , usageKey] of Object.values(limits)) {
+  for (const [key] of Object.values(limits)) {
     const raw = values[key]
     if (raw === undefined || raw === '') continue
-    const value = Number(raw)
-    if (!Number.isFinite(value) || (key !== 'maxCostUsd' && !Number.isSafeInteger(value)) ||
-        value <= Math.max(inspection.usage[usageKey], inspection.budget[key] ?? 0)) valid = false
-    else budget[key] = value
+    budget[key] = Number(raw)
   }
-  if (limit && budget[limits[limit][0]] === undefined) valid = false
+  const valid = !limit || isBudgetIncrease(inspection, budget, limit)
   return <form onSubmit={e => { e.preventDefault(); if (valid && !disabled) submit({ kind: 'continue', ...(Object.keys(budget).length ? { budget } : {}) }) }}>
     <h3>{limit ? 'Budget pause' : 'Turn pause'}</h3>
     <p>Committed progress: <code>{inspection.commitSha}</code></p>
