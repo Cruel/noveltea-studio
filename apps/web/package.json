@@ -1,0 +1,53 @@
+{
+  "name": "@noveltea/studio",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "start": "HOST=127.0.0.1 node .output/server/index.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts test/*.test.tsx",
+    "migrate": "tsx src/db/migrate-cli.ts",
+    "typegen": "tsx src/db/kysely-typegen-cli.ts",
+    "typegen:check": "tsx src/db/kysely-typegen-cli.ts --check",
+    "schema:parity": "tsx src/db/kysely-parity-cli.ts",
+    "test:browser": "tsx --test test/browser.smoke.ts"
+  },
+  "dependencies": {
+    "@base-ui/react": "^1.9.0",
+    "@noveltea/engine": "workspace:*",
+    "@tanstack/react-query": "^5.105.3",
+    "@tanstack/react-router": "1.170.46",
+    "@tanstack/react-router-ssr-query": "1.167.3",
+    "@tanstack/react-start": "1.169.4",
+    "better-sqlite3": "12.11.1",
+    "class-variance-authority": "^0.7.1",
+    "cn": "^0.5.2",
+    "kysely": "0.29.7",
+    "lucide-react": "^1.66.0",
+    "pg": "^8.23.1",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.4",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "6.1.2",
+    "kysely-codegen": "0.20.0",
+    "nitro": "3.0.261029-rc",
+    "playwright": "1.61.1",
+    "tailwindcss": "^4.3.4",
+    "tsx": "4.23.15",
+    "typescript": "~5.9.3",
+    "vite": "8.3.5"
+  }
+}

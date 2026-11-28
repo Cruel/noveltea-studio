@@ -1,0 +1,130 @@
+import { useState, type FormEvent } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Archive, BookOpen, FileText, FolderGit2, GitBranch, GitCompare, MessageSquare, Pencil, Plus, Trash2 } from 'lucide-react'
+import { Button } from './ui/button'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
+import { archiveThread, createStory, createThread, deleteThread, getMessages, getWorkspace, renameThread } from '../lib/studio.functions'
+
+type Workspace = Awaited<ReturnType<typeof getWorkspace>>
+type Action = () => Promise<void>
+
+const inspectorTabs = [
+  { id: 'outline', name: 'Outline', Icon: BookOpen, description: 'Story records and narrative readiness will appear here.' },
+  { id: 'explorer', name: 'Explorer', Icon: FileText, description: 'Browse canonical Story files here.' },
+  { id: 'diff', name: 'Diff', Icon: GitCompare, description: 'Review proposed and committed Story changes here.' },
+]
+
+export function StudioWorkspace() {
+  const queryClient = useQueryClient()
+  const { data, error, isPending } = useQuery({ queryKey: ['workspace'], queryFn: () => getWorkspace() })
+  const [storyId, setStoryId] = useState('')
+  const [threadId, setThreadId] = useState('')
+  const [form, setForm] = useState<'story' | 'thread' | 'rename' | null>(null)
+  const [name, setName] = useState('')
+  const [sourceKind, setSourceKind] = useState<'managed' | 'local'>('managed')
+  const [repoPath, setRepoPath] = useState('')
+  const [storySubdir, setStorySubdir] = useState('')
+  const [actionError, setActionError] = useState('')
+  const [deleteTarget, setDeleteTarget] = useState<Workspace['threads'][number] | null>(null)
+
+  const story = data?.stories.find(s => s.id === storyId) ?? data?.stories[0]
+  const threads = data?.threads.filter(t => t.storyId === story?.id) ?? []
+  const thread = threads.find(t => t.id === threadId) ?? threads[0]
+
+  const mutation = useMutation({
+    mutationFn: (action: Action) => action(),
+    onMutate: () => setActionError(''),
+    onSuccess: async () => { await queryClient.invalidateQueries({ queryKey: ['workspace'] }); setForm(null); setDeleteTarget(null) },
+    onError: e => setActionError(e instanceof Error ? e.message : 'Request failed'),
+  })
+  const busy = mutation.isPending
+  const messages = useQuery({
+    queryKey: ['messages', thread?.id],
+    queryFn: () => getMessages({ data: thread!.id }),
+    enabled: Boolean(thread),
+  })
+
+  function openForm(next: typeof form, initial = '') {
+    setName(initial); setActionError(''); setDeleteTarget(null); setForm(next)
+  }
+
+  function submit(event: FormEvent) {
+    event.preventDefault()
+    mutation.mutate(async () => {
+      if (form === 'story') {
+        const result = await createStory({ data: sourceKind === 'managed'
+          ? { title: name, sourceKind }
+          : { title: name, sourceKind, repoPath, storySubdir } })
+        setStoryId(result.id); setThreadId('')
+      } else if (form === 'thread' && story) {
+        const result = await createThread({ data: { storyId: story.id, title: name } })
+        setThreadId(result.id)
+      } else if (form === 'rename' && thread) {
+        await renameThread({ data: { id: thread.id, title: name } })
+      }
+    })
+  }
+
+  return <main className="workspace">
+    <header className="topbar"><BookOpen size={19} /><strong>NovelTea Studio</strong><span className="muted">Local workspace</span></header>
+    <div className="panes">
+      <section className="conversation" aria-label="Story and Thread workspace">
+        <aside className="sidebar">
+          <div className="section-heading"><span>Stories</span><Button size="icon-sm" variant="ghost" aria-label="New Story" disabled={busy} onClick={() => openForm('story')}><Plus /></Button></div>
+          {data?.stories.map(s => <button key={s.id} className="navigation" aria-current={story?.id === s.id ? 'true' : undefined}
+            disabled={busy} onClick={() => { setStoryId(s.id); setThreadId(''); setForm(null); setDeleteTarget(null) }}><FolderGit2 size={16} /><span>{s.title}</span></button>)}
+          {!data?.stories.length && <p className="hint">Create or connect a Story to begin.</p>}
+          <div className="section-heading thread-heading"><span>Threads</span><Button size="icon-sm" variant="ghost" aria-label="New Thread" disabled={busy || !story} onClick={() => openForm('thread')}><Plus /></Button></div>
+          {threads.map(t => <button key={t.id} className="navigation" aria-current={thread?.id === t.id ? 'true' : undefined}
+            disabled={busy} onClick={() => { setThreadId(t.id); setForm(null); setDeleteTarget(null) }}><GitBranch size={15} /><span>{t.title}</span></button>)}
+        </aside>
+        <section className="chat" aria-label="Chat">
+          <div className="chat-header"><div><strong>{thread?.title ?? 'No Thread selected'}</strong><div className="muted">{story?.title ?? 'Story workspace'}</div></div>
+            {thread && <div className="actions">
+              <Button variant="ghost" size="icon-sm" aria-label="Rename Thread" disabled={busy} onClick={() => openForm('rename', thread.title)}><Pencil /></Button>
+              <Button variant="ghost" size="icon-sm" aria-label="Archive Thread" disabled={busy} onClick={() => mutation.mutate(() => archiveThread({ data: thread.id }))}><Archive /></Button>
+              <Button variant="ghost" size="icon-sm" aria-label="Delete Thread" disabled={busy} onClick={() => { setDeleteTarget(thread); setForm(null) }}><Trash2 /></Button>
+            </div>}
+          </div>
+          {isPending && <p className="hint">Loading workspace…</p>}
+          {error && <p role="alert">{error.message}</p>}
+          {actionError && <p className="error" role="alert">{actionError}</p>}
+          {form && <form className="editor" onSubmit={submit}>
+            <h2>{form === 'story' ? 'New Story' : form === 'thread' ? 'New Thread' : 'Rename Thread'}</h2>
+            {form === 'story' && <label>Source<select aria-label="Source" value={sourceKind} onChange={e => setSourceKind(e.target.value === 'local' ? 'local' : 'managed')}>
+              <option value="managed">Studio-managed repository</option><option value="local">Connect local Git repository</option></select></label>}
+            <label>Title<input autoFocus required maxLength={200} value={name} onChange={e => setName(e.target.value)} /></label>
+            {form === 'story' && sourceKind === 'local' && <>
+              <label>Absolute repository path<input required value={repoPath} onChange={e => setRepoPath(e.target.value)} placeholder="/home/author/my-story" /></label>
+              <label>Story subdirectory (optional)<input value={storySubdir} onChange={e => setStorySubdir(e.target.value)} placeholder="story" /></label>
+            </>}
+            <div className="actions"><Button type="submit" disabled={busy || !name.trim()}>{busy ? 'Saving…' : form === 'rename' ? 'Save' : 'Create'}</Button>
+              <Button type="button" variant="ghost" disabled={busy} onClick={() => setForm(null)}>Cancel</Button></div>
+          </form>}
+          {deleteTarget && <div className="editor" role="alertdialog" aria-label="Delete Thread">
+            <h2>Delete {deleteTarget.title}?</h2><p>Remove this Thread and its linked worktree. Committed Git history is preserved. Uncommitted changes must be resolved first.</p>
+            <div className="actions"><Button variant="destructive" disabled={busy} onClick={() => mutation.mutate(() => deleteThread({ data: deleteTarget.id }))}>Delete Thread</Button>
+            <Button variant="ghost" disabled={busy} onClick={() => setDeleteTarget(null)}>Cancel</Button></div>
+          </div>}
+          <div className="transcript">
+            {messages.error && <p role="alert">{messages.error.message}</p>}
+            {messages.data?.map(message => <article key={message.id}><small className="muted">{message.kind.replaceAll('_', ' ')}</small><p>{message.body}</p></article>)}
+            {!messages.data?.length && <div className="empty"><MessageSquare size={26} /><strong>{thread ? 'Your conversation starts here' : 'Select or create a Story'}</strong>
+              <p>{thread ? 'Authoring and live Turn controls will be connected in the next milestone work.' : 'Each Thread evolves its own Story revision.'}</p></div>}
+          </div>
+        </section>
+      </section>
+      <section className="inspector" aria-label="Story inspector"><Inspector /></section>
+    </div>
+  </main>
+}
+
+export function Inspector() {
+  return <Tabs defaultValue="outline" className="inspector-tabs">
+    <TabsList variant="line" className="inspector-bar">{inspectorTabs.map(({ id, name, Icon }) =>
+      <TabsTrigger key={id} value={id}><Icon />{name}</TabsTrigger>)}</TabsList>
+    {inspectorTabs.map(({ id, name, Icon, description }) => <TabsContent key={id} value={id} className="inspector-content">
+      <div className="empty"><Icon size={28} /><strong>{name}</strong><p>{description}</p></div>
+    </TabsContent>)}
+  </Tabs>
+}
