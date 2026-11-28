@@ -1,5 +1,6 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
+import type { ProtectedDecisionFinding, ValidationFeedback } from "./draft-validation.js";
 
 export const authorQuestionOptionSchema = z.object({
   id: z.string().trim().min(1),
@@ -88,7 +89,22 @@ export interface FoundationApprovalPrompt {
   decisions: CreativeDecisionSummary[];
 }
 
-export type AuthorPrompt = QuestionSetPrompt | FoundationApprovalPrompt;
+export interface ProtectedCanonApprovalPrompt {
+  kind: "protected_canon_approval";
+  summary: string;
+  draftSha: string;
+  findings: ProtectedDecisionFinding[];
+  requiresValidation: boolean;
+}
+
+export interface ValidationEscalationPrompt extends ValidationFeedback {
+  kind: "validation_escalation";
+  summary: string;
+  draftSha: string;
+  canAccept: boolean;
+}
+
+export type AuthorPrompt = QuestionSetPrompt | FoundationApprovalPrompt | ProtectedCanonApprovalPrompt | ValidationEscalationPrompt;
 
 export const questionAnswerSchema = z.discriminatedUnion("kind", [
   z.object({
@@ -135,13 +151,49 @@ export const foundationApprovalResponseSchema = z.discriminatedUnion("decision",
   }),
 ]);
 
+function protectedCanonApprovalResponseSchema(draftSha: string) {
+  const staged = z.object({
+    kind: z.literal("protected_canon_approval"),
+    draftSha: z.literal(draftSha),
+  });
+  return z.discriminatedUnion("decision", [
+    staged.extend({
+      decision: z.literal("approve"),
+      note: z.string().trim().min(1).optional(),
+    }),
+    staged.extend({
+      decision: z.enum(["revise", "reject"]),
+      feedback: z.string().trim().min(1),
+    }),
+  ]);
+}
+
+function validationEscalationResponseSchema(draftSha: string, canAccept: boolean) {
+  const staged = z.object({
+    kind: z.literal("validation_escalation"),
+    draftSha: z.literal(draftSha),
+  });
+  const replan = staged.extend({
+    decision: z.enum(["revise", "discard"]),
+    feedback: z.string().trim().min(1),
+  });
+  if (!canAccept) return replan;
+  const accept = staged.extend({
+    decision: z.literal("accept"),
+    note: z.string().trim().min(1).optional(),
+  });
+  return z.discriminatedUnion("decision", [accept, replan]);
+}
+
 export type QuestionAnswer = z.infer<typeof questionAnswerSchema>;
 export type QuestionSetResponse = z.infer<typeof questionSetResponseSchema>;
 export type QuestionSetResponseInput = z.input<typeof questionSetResponseSchema>;
 export type FoundationApprovalResponse = z.infer<typeof foundationApprovalResponseSchema>;
 export type FoundationApprovalResponseInput = z.input<typeof foundationApprovalResponseSchema>;
-export type AuthorResponse = QuestionSetResponse | FoundationApprovalResponse;
-export type AuthorResponseInput = QuestionSetResponseInput | FoundationApprovalResponseInput;
+export type ProtectedCanonApprovalResponse = z.infer<ReturnType<typeof protectedCanonApprovalResponseSchema>>;
+export type ValidationEscalationResponse = z.infer<ReturnType<typeof validationEscalationResponseSchema>>;
+export type AuthorResponse = QuestionSetResponse | FoundationApprovalResponse | ProtectedCanonApprovalResponse | ValidationEscalationResponse;
+export type AuthorResponseInput = QuestionSetResponseInput | FoundationApprovalResponseInput | ProtectedCanonApprovalResponse | ValidationEscalationResponse;
 
 export interface AuthorExchange {
   prompt: AuthorPrompt;
@@ -176,6 +228,12 @@ export function createAskAuthorTool(
 }
 
 export function responseSchemaForPrompt(prompt: AuthorPrompt) {
+  if (prompt.kind === "protected_canon_approval") {
+    return protectedCanonApprovalResponseSchema(prompt.draftSha);
+  }
+  if (prompt.kind === "validation_escalation") {
+    return validationEscalationResponseSchema(prompt.draftSha, prompt.canAccept);
+  }
   if (prompt.kind === "foundation_approval") {
     return foundationApprovalResponseSchema.superRefine((response, ctx) => {
       if (response.decision !== "approve") return;

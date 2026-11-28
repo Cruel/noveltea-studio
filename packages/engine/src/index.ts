@@ -51,7 +51,12 @@ export type {
   QuestionSetPrompt,
   QuestionSetResponse,
   QuestionSetResponseInput,
+  ProtectedCanonApprovalPrompt,
+  ProtectedCanonApprovalResponse,
+  ValidationEscalationPrompt,
+  ValidationEscalationResponse,
 } from "./author-prompt.js";
+export type { DraftDiagnostic, MilestoneReadiness, ProtectedDecisionFinding, ValidationFeedback } from "./draft-validation.js";
 export type { PiRole, PiRoleConfig, PiRoleConfigs, PiRunRequest, PiRuntimeProvider } from "./pi-runtime.js";
 export type {
   DeleteFileParams,

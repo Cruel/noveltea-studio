@@ -4,7 +4,10 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { StoryEngine, ACTIVE_NOVELTEA_SKILLS, runNovelteaNarrative, type PiRunRequest, type PiRuntimeProvider } from "../src/index.js";
+import {
+  ACTIVE_NOVELTEA_SKILLS, StoryEngine, runNovelteaNarrative,
+  type PiRunRequest, type PiRuntimeProvider, type QuestionSetResponseInput, type UnitDispatch,
+} from "../src/index.js";
 
 function record(type: string, name: string, fields: string, body: string) {
   return `---\nschema: '0.1'\ntype: ${type}\nid: ${type}.${name}\ntitle: ${name}\nstatus: draft\ndecisions: []\n${fields}---\n${body}\n`;
@@ -37,7 +40,7 @@ async function createStoryFixture(t: TestContext, files: Record<string, string>)
   return { git, base, storyRoot, skillsDir, checkpointPath: join(root, "turns.sqlite") };
 }
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, protectedCanon = false, files: Record<string, string> = {}) {
   return createStoryFixture(t, {
     "characters/mara.md": mara,
     "creative-direction/harbor.md": record(
@@ -45,7 +48,10 @@ function fixture(t: TestContext) {
       "premise: A watchkeeper races the tide.\ncentral_conflict: The fleet cannot see the fog bank.\n" +
         "genre: Adventure\ntone: Quiet tension\nplayer_experience: Warn the fleet.\nscope: One evening on the quay.\n",
       "Mara keeps watch until the fleet comes home.",
-    ),
+    ).replace("decisions: []", protectedCanon
+      ? "decisions:\n  - id: setting\n    statement: Set on the harbor.\n    origin: user\n    authority: user-protected"
+      : "decisions: []"),
+    ...files,
   });
 }
 
@@ -66,6 +72,7 @@ const roles = {
 } as const;
 
 const turn = { ownerId: "owner / opaque", threadId: "thread-1", objective: "Fix the harbor typo" };
+const invalidCharacter = "---\ntype: character\n---\nMissing required metadata.\n";
 
 function scripted(...steps: ((request: PiRunRequest) => Promise<void>)[]): PiRuntimeProvider {
   return {
@@ -80,12 +87,196 @@ function scripted(...steps: ((request: PiRunRequest) => Promise<void>)[]): PiRun
   };
 }
 
-const dispatch = (objective: string) => async (request: PiRunRequest) => {
+const dispatch = (objective: string, milestone?: UnitDispatch["milestone"]) => async (request: PiRunRequest) => {
   assert.equal(request.role, "planner");
   assert.ok(!request.tools.some(({ name }) => name === "write"));
-  await tool(request, "dispatch_units", { units: [{ objective, skills: ["nt-narrative-composition"] }] });
+  await tool(request, "dispatch_units", { units: [{ objective, skills: ["nt-narrative-composition"], milestone }] });
 };
 const complete = async (request: PiRunRequest) => { await tool(request, "complete_turn"); };
+
+const changeProtectedSetting = async (request: PiRunRequest) => {
+  await tool(request, "edit", {
+    path: "creative-direction/harbor.md",
+    oldText: "Set on the harbor.",
+    newText: "Set in the mountains.",
+  });
+};
+
+test("Protected canon changes require explicit approval of the staged draft after restart", async (t) => {
+  const f = await fixture(t, true);
+  const runtime = scripted(dispatch("Change the setting"), changeProtectedSetting);
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot }).finally(() => engine.close());
+  assert.equal(paused.pendingAuthorPrompt?.kind, "protected_canon_approval");
+  assert.ok(paused.draftSha);
+  assert.equal(paused.pendingAuthorPrompt.draftSha, paused.draftSha);
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+  assert.match(f.git("show", `${paused.draftSha}:creative-direction/harbor.md`), /Set in the mountains/);
+  const validation = await runNovelteaNarrative(
+    { subcommand: "validate", args: ["--base", f.base, "--summary", "--readiness"] },
+    { storyRoot: f.storyRoot },
+  );
+  assert.equal(validation.exitCode, 1);
+  assert.deepEqual(paused.pendingAuthorPrompt.findings, JSON.parse(validation.stdout).summary.protection.findings);
+  assert.equal(paused.pendingAuthorPrompt.findings[0]?.decisionId, "creative-direction.harbor#setting");
+
+  const reopened = new StoryEngine({ ...f, runtime: scripted(complete), roles });
+  t.after(() => reopened.close());
+  const checkpoint = await reopened.graph.getState({ configurable: { thread_id: JSON.stringify([turn.ownerId, turn.threadId]) } });
+  assert.deepEqual(checkpoint.next, ["await_author"]);
+  assert.deepEqual(checkpoint.values.pendingAuthorPrompt, paused.pendingAuthorPrompt);
+  const state = await reopened.resumeTurn({
+    ...turn, response: { kind: "protected_canon_approval", decision: "approve", draftSha: paused.draftSha },
+  });
+  assert.equal(state.commitSha, paused.draftSha);
+  assert.equal(f.git("rev-parse", "HEAD^"), f.base);
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
+});
+
+test("Protected canon approval cannot carry over to a draft changed by structural repairs", async (t) => {
+  const f = await fixture(t, true);
+  const runtime = scripted(dispatch("Change the setting and introduce Ivo"), async (request) => {
+    await changeProtectedSetting(request);
+    await tool(request, "write", { path: "characters/ivo.md", content: invalidCharacter });
+  }, async (request) => {
+    assert.equal(f.git("rev-parse", "HEAD"), f.base);
+    await tool(request, "write", {
+      path: "characters/ivo.md",
+      content: record("character", "ivo", "motivation: Keep the signal lit.\n", "Ivo tends the lamp."),
+    });
+  }, complete);
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const first = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(first.pendingAuthorPrompt?.kind, "protected_canon_approval");
+  assert.ok(first.draftSha);
+  const approve = (draftSha: string) => engine.resumeTurn({
+    ...turn, response: { kind: "protected_canon_approval", decision: "approve", draftSha },
+  });
+  const repaired = await approve(first.draftSha);
+  assert.equal(repaired.pendingAuthorPrompt?.kind, "protected_canon_approval");
+  assert.ok(repaired.draftSha);
+  assert.notEqual(repaired.draftSha, first.draftSha);
+  assert.equal(repaired.writerSessionId, first.writerSessionId);
+  await assert.rejects(approve(first.draftSha), /draftSha/);
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+  assert.equal((await approve(repaired.draftSha)).commitSha, repaired.draftSha);
+});
+
+test("Question set answers and Studio delegation cannot approve a Protected canon change", async (t) => {
+  const responses: QuestionSetResponseInput[] = [
+    { kind: "question_set", answers: [{ kind: "free_text", questionId: "setting", text: "Move it to the mountains." }] },
+    { kind: "question_set", delegateRemaining: true, delegateFoundationApproval: true },
+  ];
+  for (const response of responses) {
+    await t.test(response.delegateRemaining ? "Studio delegation" : "free-text answer", async (t) => {
+      const f = await fixture(t, true);
+      const runtime = scripted(async (request) => {
+        await tool(request, "ask_author", { questions: [{ id: "setting", prompt: "Where should the Story take place?" }] });
+      }, dispatch("Change the setting"), changeProtectedSetting, async (request) => {
+        assert.match(request.prompt, /Keep the harbor/);
+        assert.equal(f.git("diff", "HEAD"), "");
+        assert.match(await readFile(join(f.storyRoot, "creative-direction/harbor.md"), "utf8"), /Set on the harbor/);
+        await complete(request);
+      });
+      const engine = new StoryEngine({ ...f, runtime, roles });
+      t.after(() => engine.close());
+      const questions = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+      assert.equal(questions.pendingAuthorPrompt?.kind, "question_set");
+
+      const paused = await engine.resumeTurn({ ...turn, response });
+      assert.equal(paused.pendingAuthorPrompt?.kind, "protected_canon_approval");
+      assert.equal(f.git("rev-parse", "HEAD"), f.base);
+      await assert.rejects(engine.resumeTurn({ ...turn, response }));
+
+      const rejected = await engine.resumeTurn({
+        ...turn,
+        response: {
+          kind: "protected_canon_approval", decision: "reject",
+          draftSha: paused.pendingAuthorPrompt.draftSha, feedback: "Keep the harbor.",
+        },
+      });
+      assert.equal(rejected.commitSha, f.base);
+      assert.equal(rejected.draftSha, null);
+      assert.equal(f.git("for-each-ref", "refs/noveltea/drafts", "refs/noveltea/rescue"), "");
+    });
+  }
+});
+
+const bellProse = record("authored-content", "bell",
+  "completeness: complete\nevents: [event.bell]\nrevelations: []\n",
+  "The bell's clear toll rolls across the bay.");
+
+function milestoneFixture(t: TestContext) {
+  const partial = "completeness: partial\nchange: The harbor is warned.\narcs: [arc.warning]\nfulfillment: {any_of: []}\n";
+  return fixture(t, false, {
+    "arcs/warning.md": record("arc", "warning", "dramatic_question: Can the harbor be warned?\ncharacters: []\n",
+      "The tide brings a storm."),
+    "events/bell.md": record("event", "bell",
+      "completeness: complete\nparticipants: []\narcs: [arc.warning]\nafter: []\n" +
+      "prerequisites: {any_of: [{completed: [], not_completed: []}]}\n" +
+      "consequences: [The harbor hears the warning.]\nsteps: [{id: ring, branches: [{id: succeed, conditions: [], effects: []}]}]\n",
+      "Mara rings the bell."),
+    "milestones/opening.md": record("milestone", "opening", partial
+      .replace("partial", "complete").replace("any_of: []", "any_of: [[event.bell]]"), "Mara issues the warning."),
+    ...Object.fromEntries(["response", "rescue", "return"].map((id) =>
+      [`milestones/${id}.md`, record("milestone", id, partial, "The work continues.")])),
+  });
+}
+
+test("a complete Milestone Work unit passes its scoped minimum with three later Milestones still partial", async (t) => {
+  const f = await milestoneFixture(t);
+  const milestone = { id: "milestone.opening", stage: "composition" } as const;
+  const runtime = scripted(dispatch("Finish the first Milestone", milestone), async (request) => {
+    await tool(request, "write", { path: "authored-content/bell.md", content: bellProse });
+  }, complete);
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(state.pendingAuthorPrompt, null);
+  assert.deepEqual(state.plan[0]?.milestone, milestone);
+  assert.equal(state.plan[0]?.status, "committed");
+  assert.equal(state.validationFeedback?.milestoneReadiness?.minimum, "passed");
+  const validation = await runNovelteaNarrative(
+    { subcommand: "validate", args: ["--summary", "--readiness", "--stage", "composition", "--milestone", milestone.id] },
+    { storyRoot: f.storyRoot },
+  );
+  const readiness = JSON.parse(validation.stdout).summary.readiness;
+  assert.equal(readiness.wholeStoryFocus.minimum, "needs-work");
+  assert.equal(readiness.clusters[0]?.minimum, "passed");
+  for (const id of ["response", "rescue", "return"]) {
+    assert.match(f.git("show", `HEAD:milestones/${id}.md`), /completeness: partial/);
+  }
+});
+
+test("a Milestone readiness gap is repaired in the same session while unverified readiness stays visible", async (t) => {
+  const f = await milestoneFixture(t);
+  const sessionIds: string[] = [];
+  const runtime = scripted(
+    dispatch("Prepare the first Milestone for review", { id: "milestone.opening", stage: "review" }),
+    async (request) => {
+      sessionIds.push(request.sessionId);
+      await tool(request, "edit", { path: "events/bell.md", oldText: "Mara rings the bell.", newText: "Mara strikes the bell." });
+    },
+    async (request) => {
+      sessionIds.push(request.sessionId);
+      assert.match(request.prompt, /"minimum":"needs-work"/);
+      assert.match(request.prompt, /"subjectId":"event.bell"/);
+      assert.equal(f.git("rev-parse", "HEAD"), f.base);
+      await tool(request, "write", { path: "authored-content/bell.md", content: bellProse });
+    },
+    complete,
+  );
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(sessionIds.length, 2);
+  assert.equal(new Set(sessionIds).size, 1);
+  assert.equal(state.pendingAuthorPrompt, null);
+  assert.equal(state.validationFeedback?.milestoneReadiness?.minimum, "unverified");
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts", "refs/noveltea/rescue"), "");
+});
 
 test("a trivial Work unit checkpoints exactly one clean Thread commit and prunes its draft ref", async (t) => {
   const f = await fixture(t);
@@ -175,21 +366,105 @@ test("successive Work units replan against their checkpoints and receive fresh P
   assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
 });
 
-test("native validation failure leaves an immutable draft without advancing the Thread", async (t) => {
+test("structural validation retries three times in one writer session and pauses with the final staged draft", async (t) => {
   const f = await fixture(t);
-  const invalid = "---\ntype: character\n---\nMissing required metadata.\n";
-  const runtime = scripted(dispatch("Add a Character"), async (request) => {
-    await tool(request, "write", { path: "characters/ivo.md", content: invalid });
-  });
+  const writerSessions: string[] = [];
+  const runtime = scripted(
+    dispatch("Add a Character"),
+    async (request) => {
+      writerSessions.push(request.sessionId);
+      await tool(request, "write", { path: "characters/ivo.md", content: invalidCharacter });
+    },
+    ...[1, 2, 3].map((retry) => async (request: PiRunRequest) => {
+      assert.equal(request.role, "author");
+      writerSessions.push(request.sessionId);
+      assert.match(request.prompt, /characters\/ivo\.md/);
+      assert.equal(f.git("rev-parse", "HEAD"), f.base);
+      await tool(request, "write", { path: "characters/ivo.md", content: invalidCharacter + `Attempt ${retry}\n` });
+    }),
+    complete,
+  );
   const engine = new StoryEngine({ ...f, runtime, roles });
   t.after(() => engine.close());
-  await assert.rejects(engine.startTurn({ ...turn, storyRoot: f.storyRoot }), /Draft validation failed/);
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(paused.pendingAuthorPrompt?.kind, "validation_escalation");
+  assert.ok(paused.draftSha);
+  assert.equal(paused.pendingAuthorPrompt.draftSha, paused.draftSha);
+  assert.ok(paused.pendingAuthorPrompt.diagnostics.some(({ path }) => path === "characters/ivo.md"));
+  assert.equal(paused.validationRetryCount, 3);
+  assert.equal(paused.pendingAuthorPrompt.canAccept, true);
+  assert.equal(writerSessions.length, 4);
+  assert.deepEqual(new Set(writerSessions), new Set([paused.writerSessionId]));
   assert.equal(f.git("rev-parse", "HEAD"), f.base);
-  const draft = f.git("for-each-ref", "--format=%(objectname)", `refs/noveltea/drafts/${turn.threadId}`);
-  assert.equal(f.git("rev-parse", `${draft}^`), f.base);
-  assert.equal(f.git("show", `${draft}:characters/ivo.md`), invalid.trim());
+  assert.equal(f.git("rev-parse", `${paused.draftSha}^`), f.base);
+  assert.equal(f.git("show", `${paused.draftSha}:characters/ivo.md`), invalidCharacter + "Attempt 3");
   const checkpoint = await engine.graph.getState({ configurable: { thread_id: JSON.stringify([turn.ownerId, turn.threadId]) } });
-  assert.equal(checkpoint.values.draftSha, draft);
+  assert.deepEqual(checkpoint.next, ["await_author"]);
+  assert.equal(checkpoint.values.draftSha, paused.draftSha);
+
+  const discarded = await engine.resumeTurn({
+    ...turn,
+    response: { kind: "validation_escalation", decision: "discard", draftSha: paused.draftSha, feedback: "Leave Ivo out." },
+  });
+  assert.equal(discarded.draftSha, null);
+  assert.equal(discarded.commitSha, f.base);
+  assert.equal(f.git("status", "--porcelain"), "");
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts", "refs/noveltea/rescue"), "");
+});
+
+test("successive Work units can use all three repairs and still escalate or checkpoint", async (t) => {
+  const f = await fixture(t);
+  const attempts: string[][] = [[], [], []];
+  const steps = attempts.flatMap((sessions, index) => {
+    const id = `writer-${index + 1}`;
+    const path = `characters/${id}.md`;
+    const valid = record("character", id, "motivation: Restore the warning bell.\n", "The apprentice climbs the tower.");
+    return [
+      dispatch(`Add ${id}`),
+      ...[0, 1, 2, 3].map((attempt) => async (request: PiRunRequest) => {
+        sessions.push(request.sessionId);
+        const content = attempt === 3 && index < 2 ? valid : invalidCharacter;
+        await tool(request, "write", { path, content });
+      }),
+    ];
+  });
+  const engine = new StoryEngine({ ...f, roles, runtime: scripted(...steps, complete) });
+  t.after(() => engine.close());
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(paused.pendingAuthorPrompt?.kind, "validation_escalation");
+  assert.equal(paused.validationRetryCount, 3);
+  assert.deepEqual(attempts.map((sessions) => sessions.length), [4, 4, 4]);
+  assert.deepEqual(attempts.map((sessions) => new Set(sessions).size), [1, 1, 1]);
+  assert.equal(new Set(attempts.flat()).size, 3);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "2");
+  const { draftSha } = paused.pendingAuthorPrompt;
+  const accepted = await engine.resumeTurn({
+    ...turn, response: { kind: "validation_escalation", decision: "accept", draftSha },
+  });
+  assert.equal(accepted.commitSha, draftSha);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "3");
+});
+
+test("a structural validation escalation cannot accept a draft with an unverified protected record", async (t) => {
+  const f = await fixture(t, true);
+  const runtime = scripted(
+    dispatch("Change the setting"),
+    async (request) => {
+      await changeProtectedSetting(request);
+      await tool(request, "edit", { path: "creative-direction/harbor.md", oldText: "tone: Quiet tension", newText: "invalid: Quiet tension" });
+    },
+    ...Array.from({ length: 3 }, () => async () => {}),
+  );
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(paused.pendingAuthorPrompt?.kind, "validation_escalation");
+  assert.ok(paused.pendingAuthorPrompt.diagnostics.some(({ code }) => code === "protected-record-unverified"));
+  assert.equal(paused.pendingAuthorPrompt.canAccept, false);
+  await assert.rejects(engine.resumeTurn({
+    ...turn, response: { kind: "validation_escalation", decision: "accept", draftSha: paused.pendingAuthorPrompt.draftSha },
+  }), /Invalid option/);
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
 });
 
 test("ask_author pauses durably at await_author with a Question set and resumes without replaying Pi", async (t) => {

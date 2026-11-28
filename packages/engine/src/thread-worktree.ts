@@ -64,9 +64,10 @@ export async function openThreadWorktree(storyRoot: string) {
     }
   }
 
-  async function reconcile(expectedSha: string, threadId: string) {
+  async function reconcile(expectedSha: string, threadId: string, discardSha?: string) {
     if (await matchesTree(expectedSha)) return;
-    if (await git("status", "--porcelain=v1", "--untracked-files=all")) {
+    const discardingStagedDraft = discardSha && await matchesTree(discardSha);
+    if (!discardingStagedDraft && await git("status", "--porcelain=v1", "--untracked-files=all")) {
       const sha = await snapshotTree(expectedSha, "Rescue interrupted Story edits");
       await git("update-ref", rescueRef(threadId), sha, "");
     }

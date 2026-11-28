@@ -151,13 +151,11 @@ export async function approveFoundationRecord({
   foundationPath,
   expectedDecisions,
   acceptedDecisionIds,
-  baseSha,
 }: {
   workspace: WorkspaceToolBackend;
   foundationPath: string;
   expectedDecisions: readonly CreativeDecisionSummary[];
   acceptedDecisionIds: readonly string[];
-  baseSha: string;
 }): Promise<FoundationRecord> {
   const read = await workspace.read({ path: foundationPath });
   if (read.truncated) {
@@ -169,7 +167,7 @@ export async function approveFoundationRecord({
 
   const validation = await workspace.novelteaNarrative({
     subcommand: "validate",
-    args: ["--base", baseSha, "--summary", "--readiness"],
+    args: ["--summary", "--readiness"],
   });
   if (validation.exitCode !== 0) {
     throw new Error(`Approved Foundation failed native validation: ${validation.output}`);
@@ -229,7 +227,6 @@ export async function stageApprovedFoundation({
     foundationPath: prompt.foundationPath,
     expectedDecisions: prompt.decisions,
     acceptedDecisionIds,
-    baseSha: commitSha,
   });
   return worktree.snapshotDraft({
     baseSha: commitSha,

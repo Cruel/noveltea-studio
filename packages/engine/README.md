@@ -21,7 +21,9 @@ try {
 }
 ```
 
-The runtime receives the selected role settings, an engine-assigned Pi session ID, host-resolved skills, and the only tools it should expose. Each Work unit gets a fresh writer session. A batch proposes an ordered plan and dispatches its first Work unit; the planner reassesses the remaining plan after each checkpoint. The engine calls the native `noveltea` CLI on `PATH` (or `novelteaBinary`) and won't promote a draft if validation exits nonzero. Failed validation leaves its hidden ref and checkpoint intact. `ask_author` returns a pending question without writing to Git; interrupt/resume and Foundation approval are follow-up work, as are Editorial review and the built-in live Pi adapter.
+The runtime receives the selected role settings, an engine-assigned Pi session ID, host-resolved skills, and the tools it should expose. Each Work unit gets a fresh writer session and reuses it for validation repairs. The planner dispatches the first unit in its plan and reassesses the rest after each checkpoint. For a scoped unit, `dispatch_units` accepts `milestone: { id, stage }`, where `stage` is a native readiness stage.
+
+The engine validates staged drafts against the committed baseline using the native `noveltea` CLI on `PATH` or the configured `novelteaBinary`. A Turn with a pending prompt can continue through `resumeTurn`. A `protected_canon_approval` prompt includes the staged SHA and exact native findings and requires its own explicit approval. After three failed repairs, a `validation_escalation` prompt offers revision, discard, or acceptance where author approval gates permit it. Responses to either prompt must include its `draftSha`. Accepting a structural diagnostic can leave a commit that the CLI rejects as the baseline for a later Turn.
 
 ## Crash recovery
 

@@ -14,6 +14,7 @@ import {
   type AuthorResponseInput,
   type QuestionSetPrompt,
 } from "./author-prompt.js";
+import { readDraftValidation, type ValidationFeedback } from "./draft-validation.js";
 import {
   inspectFoundationRecord,
   inspectValidationSummary,
@@ -40,7 +41,20 @@ const startTurnSchema = threadKeySchema.extend({
 const unitSchema = z.object({
   objective: z.string().trim().min(1),
   skills: z.array(z.enum(ACTIVE_NOVELTEA_SKILLS)),
+  milestone: z.object({
+    id: z.string().trim().regex(/^milestone\.[a-z0-9-]+$/),
+    stage: z.enum(["foundation", "architecture", "interactive", "composition", "review"]),
+  }).optional(),
 });
+const MAX_VALIDATION_RETRIES = 3;
+// A Turn can run several Work units and their full repair loops in one invocation.
+const TURN_RECURSION_LIMIT = 100;
+const workUnitReset = {
+  writerSessionId: null,
+  validationRetryCount: 0,
+  approvedProtectedDraftSha: null,
+  approvedFoundationDraftSha: null,
+};
 export type UnitDispatch = z.infer<typeof unitSchema>;
 export type PlanUnit = UnitDispatch & { status: "pending" | "committed" };
 export type { AuthorExchange, AuthorPrompt, AuthorResponse, AuthorResponseInput };
@@ -75,6 +89,9 @@ const Turn = Annotation.Root({
   reviewerFeedback: Annotation<ReviewFeedback[]>(),
   writerSessionId: Annotation<string | null>(),
   validationRetryCount: Annotation<number>(),
+  validationFeedback: Annotation<ValidationFeedback | null>(),
+  approvedProtectedDraftSha: Annotation<string | null>(),
+  approvedFoundationDraftSha: Annotation<string | null>(),
   reviewRound: Annotation<number>(),
   usage: Annotation<{ calls: number; tokens: number; elapsedMs: number }>(),
 });
@@ -102,7 +119,7 @@ async function initialTurnState(input: StartTurnInput): Promise<TurnState> {
     ...parsed, storyRoot, ...await worktree.head(),
     draftSha: null, draftRefs: [], storyHasFoundation: false, plan: [], activeUnits: [],
     pendingAuthorPrompt: null, authorResponses: [],
-    reviewerFeedback: [], writerSessionId: null, validationRetryCount: 0, reviewRound: 0,
+    ...workUnitReset, reviewerFeedback: [], validationFeedback: null, reviewRound: 0,
     usage: { calls: 0, tokens: 0, elapsedMs: 0 },
   };
 }
@@ -126,7 +143,9 @@ function leadTools(choose: (decision: LeadDecision) => void): ToolDefinition[] {
   }
   return [
     createAskAuthorTool((prompt) => { choose({ kind: "ask_author", prompt }); }),
-    control("dispatch_units", "Propose an ordered plan and dispatch its first Work unit. The remaining units can be revised at the next checkpoint.",
+    control("dispatch_units", "Propose an ordered plan and dispatch its first Work unit. " +
+      "For a Milestone-scoped Work unit, specify its Milestone ID and native readiness stage. " +
+      "The remaining units can be revised at the next checkpoint.",
       z.object({ units: z.array(unitSchema).min(1) }), ({ units }) => ({ kind: "dispatch_units", units })),
     control("complete_turn", "Finish when the Turn objective is met.", z.object({}),
       () => ({ kind: "complete_turn" })),
@@ -176,6 +195,11 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     return `refs/noveltea/drafts/${state.threadId}/${step}`;
   }
 
+  function needsFoundationApproval(state: TurnState) {
+    return !state.storyHasFoundation && state.requireFoundationApproval &&
+      state.approvedFoundationDraftSha !== state.draftSha;
+  }
+
   async function intakeAndPlan(input: typeof GraphState.State): Promise<Partial<typeof GraphState.State>> {
     const start = input.turn;
     const state = start ? await initialTurnState(start) : input;
@@ -192,6 +216,9 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       .map((name) => inventory.get(name));
     const decisions: LeadDecision[] = [];
     const stagedContext = state.draftSha ? `\nStaged draftSha: ${state.draftSha}` : "";
+    const lastValidation = state.validationFeedback
+      ? `\nLast Work unit validation: ${JSON.stringify(state.validationFeedback)}`
+      : "";
     const usage = await runPi(state, {
       role: "planner", sessionId: randomUUID(), skills,
       tools: [
@@ -200,7 +227,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       ],
       prompt: `Reassess any pending Work units against the current Story. Dispatch the next bounded Work unit with an updated plan, ask the author a Question set, or finish the Turn. Use exactly one control tool.\n` +
         `Objective: ${state.objective}\nMode: ${state.mode}\nFoundation approval required: ${state.requireFoundationApproval}\n` +
-        `Plan: ${JSON.stringify(state.plan)}${stagedContext}${formatAuthorContext(state.authorResponses)}\nReadiness: ${readiness.output}\nMetrics: ${metrics.output}`,
+        `Plan: ${JSON.stringify(state.plan)}${stagedContext}${lastValidation}${formatAuthorContext(state.authorResponses)}\nReadiness: ${readiness.output}\nMetrics: ${metrics.output}`,
     });
     const decision = decisions[0];
     if (!decision || decisions.length !== 1) throw new Error("Planner must emit exactly one control decision.");
@@ -219,6 +246,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
         draftSha: null,
         draftRefs: [],
         activeUnits: [],
+        ...workUnitReset,
         pendingAuthorPrompt: null,
         plan: committed,
       };
@@ -226,6 +254,8 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     return {
       ...update,
       pendingAuthorPrompt: null,
+      ...workUnitReset,
+      validationFeedback: null,
       activeUnits: decision.units.slice(0, 1).map((unit) => ({ ...unit, draftStep: randomUUID() })),
       plan: [...committed, ...decision.units.map((unit): PlanUnit => ({ ...unit, status: "pending" }))],
     };
@@ -234,10 +264,39 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
   async function awaitAuthor(state: TurnState) {
     const prompt = state.pendingAuthorPrompt;
     if (!prompt) throw new Error("await_author invoked without a pendingAuthorPrompt.");
-    const response = interrupt(prompt, {
+    const response = parseAuthorResponse(prompt, interrupt(prompt, {
       responseSchema: responseSchemaForPrompt(prompt),
-    }) as AuthorResponse;
+    }));
     const authorResponses = [...state.authorResponses, { prompt, response }];
+
+    if (prompt.kind === "protected_canon_approval" || prompt.kind === "validation_escalation") {
+      if (response.kind !== prompt.kind || state.draftSha !== prompt.draftSha) {
+        throw new Error("Expected an author response for the staged draft.");
+      }
+      const update = { pendingAuthorPrompt: null, authorResponses };
+      if (response.decision === "accept") {
+        return new Command({ goto: "commit_checkpoint", update });
+      }
+      if (response.decision === "approve" && prompt.kind === "protected_canon_approval") {
+        return new Command({
+          goto: prompt.requiresValidation ? "merge_and_validate" : "commit_checkpoint",
+          update: { ...update, approvedProtectedDraftSha: prompt.draftSha },
+        });
+      }
+      if (response.decision === "reject" || response.decision === "discard") {
+        const worktree = await openThreadWorktree(state.storyRoot);
+        await worktree.assertHead(state.branchRef, state.commitSha);
+        await worktree.reconcile(state.commitSha, state.threadId, prompt.draftSha);
+        await worktree.discardDrafts(state.draftRefs);
+        return new Command({
+          goto: "intake_and_plan",
+          update: { ...update, draftSha: null, draftRefs: [] },
+        });
+      }
+      return new Command({
+        goto: "intake_and_plan", update,
+      });
+    }
 
     if (prompt.kind === "foundation_approval") {
       if (response.kind !== "foundation_approval") {
@@ -263,9 +322,10 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
           novelteaBinary: options.novelteaBinary,
         });
         return new Command({
-          goto: "commit_checkpoint",
+          goto: "merge_and_validate",
           update: {
             draftSha: approvedDraftSha,
+            approvedFoundationDraftSha: approvedDraftSha,
             draftRefs: [...new Set([...state.draftRefs, approvedRef])],
             activeUnits: [{ ...unit, draftStep: approvedStep }],
             pendingAuthorPrompt: null,
@@ -301,7 +361,13 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     const worktree = await openReconciledWorktree(state, baselineSha);
     const { workspace, inventory } = await piWorkspace(state);
     const skillNames = new Set<NovelTeaSkillName>(["nt-catalog", ...unit.skills]);
-    const writerSessionId = randomUUID();
+    const writerSessionId = state.writerSessionId ?? randomUUID();
+    const milestoneContext = unit.milestone
+      ? `\nMilestone: ${unit.milestone.id} (readiness stage: ${unit.milestone.stage})`
+      : "";
+    const validationContext = state.validationFeedback
+      ? `\nRepair the staged draft using these native validation findings: ${JSON.stringify(state.validationFeedback)}\n`
+      : "";
     const authorPrompts: QuestionSetPrompt[] = [];
     const usage = await runPi(state, {
       role: "author", sessionId: writerSessionId,
@@ -310,7 +376,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
         ...createPiWorkspaceTools(workspace, { profile: "writer" }),
         createAskAuthorTool((prompt) => { authorPrompts.push(prompt); }),
       ],
-      prompt: `Turn objective: ${state.objective}\nWork unit: ${unit.objective}${formatAuthorContext(state.authorResponses)}\n` +
+      prompt: `Turn objective: ${state.objective}\nWork unit: ${unit.objective}${milestoneContext}${formatAuthorContext(state.authorResponses)}\n${validationContext}` +
         "Use the supplied tools and skills to edit canonical draft records in /story. Stay within the Work unit objective, or call ask_author without making writes if blocked on author direction.",
     });
     await worktree.assertHead(state.branchRef, state.commitSha);
@@ -341,30 +407,66 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
   }
 
   async function mergeAndValidate(state: TurnState) {
-    if (!state.draftSha) throw new Error("No staged draft to validate.");
+    const unit = state.activeUnits[0];
+    if (!state.draftSha || !unit) throw new Error("No staged draft to validate.");
     await openReconciledWorktree(state, state.draftSha);
     const workspace = await createLocalWorkspaceBackend({
       storyRoot: state.storyRoot, novelteaBinary: options.novelteaBinary,
+      maxNarrativeOutputBytes: 16 * 1024 * 1024,
     });
+    const milestoneArgs = unit.milestone
+      ? ["--stage", unit.milestone.stage, "--milestone", unit.milestone.id]
+      : [];
     const validation = await workspace.novelteaNarrative({
-      subcommand: "validate", args: ["--base", state.commitSha, "--summary", "--readiness"],
+      subcommand: "validate", args: ["--base", state.commitSha, "--summary", "--readiness", ...milestoneArgs],
     });
-    if (validation.exitCode !== 0) throw new Error(`Draft validation failed: ${validation.output}`);
-    if (!state.storyHasFoundation && state.requireFoundationApproval) {
-      const foundation = await inspectFoundationRecord(workspace);
-      return {
-        pendingAuthorPrompt: {
-          kind: "foundation_approval" as const,
-          summary: `Approve Creative Direction "${foundation.title}" (${foundation.id}) before committing.`,
-          draftSha: state.draftSha,
-          foundationPath: foundation.path,
-          foundationId: foundation.id,
-          foundationTitle: foundation.title,
-          decisions: [...foundation.decisions],
-        },
-      };
+    const { feedback, needsRepair, protectedFindings } = readDraftValidation(validation, state.commitSha, unit.milestone?.id);
+    const needsFoundation = needsFoundationApproval(state);
+    const validationFeedback = needsRepair || feedback.milestoneReadiness ? feedback : null;
+    const pause = (pendingAuthorPrompt: AuthorPrompt) =>
+      new Command({ goto: "await_author", update: { validationFeedback, pendingAuthorPrompt } });
+
+    if (protectedFindings.length && state.approvedProtectedDraftSha !== state.draftSha) {
+      return pause({
+        kind: "protected_canon_approval",
+        summary: "Approve the changes to Protected canon in this staged draft.",
+        draftSha: state.draftSha,
+        findings: protectedFindings,
+        requiresValidation: needsRepair || needsFoundation,
+      });
     }
-    return {};
+    if (needsRepair) {
+      if (state.validationRetryCount < MAX_VALIDATION_RETRIES) {
+        return new Command({
+          goto: "author_unit",
+          update: {
+            validationFeedback,
+            validationRetryCount: state.validationRetryCount + 1,
+            activeUnits: [{ ...unit, draftStep: randomUUID() }],
+          },
+        });
+      }
+      return pause({
+        ...feedback,
+        kind: "validation_escalation",
+        summary: "Native validation still reports issues after three repair attempts.",
+        draftSha: state.draftSha,
+        canAccept: !feedback.protectionUnverified && !needsFoundation,
+      });
+    }
+    if (needsFoundation) {
+      const foundation = await inspectFoundationRecord(workspace);
+      return pause({
+        kind: "foundation_approval",
+        summary: `Approve Creative Direction "${foundation.title}" (${foundation.id}) before committing.`,
+        draftSha: state.draftSha,
+        foundationPath: foundation.path,
+        foundationId: foundation.id,
+        foundationTitle: foundation.title,
+        decisions: [...foundation.decisions],
+      });
+    }
+    return new Command({ goto: "commit_checkpoint", update: { validationFeedback } });
   }
 
   async function commitCheckpoint(state: TurnState) {
@@ -379,16 +481,16 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     });
     return {
       commitSha: draftSha, draftSha: null, draftRefs: [], storyHasFoundation: true,
-      writerSessionId: null, reviewRound: 0, validationRetryCount: 0, activeUnits: [],
+      ...workUnitReset, reviewRound: 0, activeUnits: [],
       plan: plan.map((unit, index): PlanUnit => index === completed ? { ...unit, status: "committed" } : unit),
     };
   }
 
   return new StateGraph({ stateSchema: GraphState, input: TurnInput, output: Turn })
     .addNode("intake_and_plan", intakeAndPlan)
-    .addNode("await_author", awaitAuthor, { ends: ["intake_and_plan", "commit_checkpoint"] })
+    .addNode("await_author", awaitAuthor, { ends: ["intake_and_plan", "merge_and_validate", "commit_checkpoint"] })
     .addNode("author_unit", authorUnit)
-    .addNode("merge_and_validate", mergeAndValidate)
+    .addNode("merge_and_validate", mergeAndValidate, { ends: ["await_author", "author_unit", "commit_checkpoint"] })
     .addNode("commit_checkpoint", commitCheckpoint)
     .addEdge(START, "intake_and_plan")
     .addConditionalEdges(
@@ -401,13 +503,9 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       (state) => state.pendingAuthorPrompt ? "await_author" : "merge_and_validate",
       ["await_author", "merge_and_validate"],
     )
-    .addConditionalEdges(
-      "merge_and_validate",
-      (state) => state.pendingAuthorPrompt ? "await_author" : "commit_checkpoint",
-      ["await_author", "commit_checkpoint"],
-    )
     .addEdge("commit_checkpoint", "intake_and_plan")
-    .compile({ checkpointer });
+    .compile({ checkpointer })
+    .withConfig({ recursionLimit: TURN_RECURSION_LIMIT });
 }
 
 export class StoryEngine {
