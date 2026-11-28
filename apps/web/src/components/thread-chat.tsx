@@ -46,7 +46,7 @@ function MessageSummary({ message }: { message: ThreadView['messages'][number] }
 export function ThreadChatView({ view, activity, mode, setMode, prompt, setPrompt, submit, pending, error, connection, control, respond, openDiff }:
   { view?: ThreadView; activity: Activity; mode: CreativeMode; setMode: (mode: CreativeMode) => void
     prompt: string; setPrompt: (prompt: string) => void; submit: () => void; pending: boolean; error?: string
-    connection: string; respond?: (checkpointId: string, response: ResumeResponse) => void; openDiff?: (diff: StagedDiff) => void; control: (action: 'pause' | 'cancel' | 'resume') => void }) {
+    connection: string; respond?: (checkpointId: string, response: ResumeResponse) => void; openDiff?: (diff: StagedDiff | string) => void; control: (action: 'pause' | 'cancel' | 'resume') => void }) {
   const inspection = view?.inspection
   const [confirmCancel, setConfirmCancel] = useState(false)
   const active = view?.busy || inspection?.status === 'active'
@@ -57,7 +57,7 @@ export function ThreadChatView({ view, activity, mode, setMode, prompt, setPromp
   function onSubmit(event: FormEvent) { event.preventDefault(); if (prompt.trim() && canCompose && !pending) submit() }
   return <>
     <div className="transcript" aria-live="polite">
-      {view?.messages.map(message => <article key={message.id}><small className="muted">{nodeLabel(message.kind)}</small><p>{message.body}</p><MessageSummary message={message} /></article>)}
+      {view?.messages.map(message => <article key={message.id}><small className="muted">{nodeLabel(message.kind)}</small><p>{message.body}</p><MessageSummary message={message} />{message.commitSha && openDiff && <Button variant="ghost" size="sm" onClick={() => openDiff(message.commitSha!)}>Review commit</Button>}</article>)}
       {view && !view.messages.length && <div className="empty"><MessageSquare size={26} /><strong>Your conversation starts here</strong>
         <p>Describe the Story you want to develop or a change to make.</p></div>}
       {inspection?.pendingAuthorPrompt && !active && resumable && respond && <AuthorPromptCard
@@ -74,6 +74,7 @@ export function ThreadChatView({ view, activity, mode, setMode, prompt, setPromp
       {inspection?.pendingAuthorPrompt && !active && <span>Waiting for author: {nodeLabel(inspection.pendingAuthorPrompt.kind)}</span>}
       {active && inspection?.pauseRequested && <span>Pause requested · waiting for the active node to finish</span>}
       <div className="actions">
+        {inspection?.draftSha && openDiff && <Button variant="ghost" size="sm" onClick={() => openDiff(inspection.draftSha!)}>Review staged draft</Button>}
         {active && <Button size="sm" variant="secondary" disabled={pending || inspection?.pauseRequested} onClick={() => control('pause')}>{inspection?.pauseRequested ? 'Pausing…' : 'Pause'}</Button>}
         {canContinue && !active && <Button size="sm" disabled={pending} onClick={() => control('resume')}>Resume</Button>}
         <Button size="sm" variant="ghost" disabled={pending || confirmCancel} onClick={() => setConfirmCancel(true)}>Cancel Turn</Button>
@@ -99,7 +100,7 @@ export function ThreadChatView({ view, activity, mode, setMode, prompt, setPromp
   </>
 }
 
-export function ThreadChat({ threadId, openDiff }: { threadId: string; openDiff?: (diff: StagedDiff) => void }) {
+export function ThreadChat({ threadId, openDiff }: { threadId: string; openDiff?: (diff: StagedDiff | string) => void }) {
   const client = useQueryClient()
   const queryKey = ['thread', threadId]
   const query = useQuery({ queryKey, queryFn: () => getThreadView(threadId),

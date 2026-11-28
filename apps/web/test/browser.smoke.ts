@@ -230,13 +230,25 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.getByRole('button', { name: 'Main', exact: true }).waitFor({ state: 'detached' })
 
     const local = join(dir, 'local')
-    await mkdir(join(local, 'story'), { recursive: true })
+    await mkdir(join(local, 'story', 'characters'), { recursive: true })
     const git = (...args: string[]) => execFileSync('git', args, { cwd: local, encoding: 'utf8' })
     git('init', '-b', 'main')
-    await writeFile(join(local, 'story', 'record.md'), 'original')
+    const record = (title: string) => `---
+schema: '0.1'
+type: character
+id: character.ada
+title: ${title}
+status: draft
+decisions: []
+motivation: Protect the harbor.
+initial_knowledge: []
+---
+# ${title}
+`
+    await writeFile(join(local, 'story', 'characters', 'ada.md'), record('Original Ada'))
     git('add', '.')
     git('-c', 'user.name=Test', '-c', 'user.email=test@local.invalid', 'commit', '-m', 'Initial')
-    await writeFile(join(local, 'story', 'record.md'), 'dirty')
+    await writeFile(join(local, 'story', 'characters', 'ada.md'), 'dirty')
     await page.getByRole('button', { name: 'New Story', exact: true }).click()
     await page.getByLabel('Source', { exact: true }).selectOption('local')
     await page.getByLabel('Title', { exact: true }).fill('Connected Story')
@@ -245,13 +257,17 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.getByRole('button', { name: 'Create', exact: true }).click()
     await page.getByRole('button', { name: 'Connected Story', exact: true }).waitFor()
     await page.getByRole('button', { name: 'Main', exact: true }).waitFor()
-    await page.getByRole('tab', { name: 'Explorer' }).click()
-    await page.getByText('Browse canonical Story files here.').waitFor()
-    await page.getByRole('tab', { name: 'Diff' }).click()
-    await page.getByText('Review proposed and committed Story changes here.').waitFor()
+    const inspector = page.getByRole('region', { name: 'Story inspector' })
+    await inspector.getByRole('button', { name: /Original Ada/ }).click()
+    await inspector.getByRole('heading', { name: 'Original Ada', exact: true }).waitFor()
+    await inspector.getByText('YAML frontmatter', { exact: true }).waitFor()
+    await inspector.getByRole('tab', { name: 'Diff' }).click()
+    await inspector.getByText('+title: Original Ada', { exact: true }).waitFor()
+    await inspector.getByLabel('Diff layout').selectOption('split')
+    await inspector.getByText('+title: Original Ada', { exact: true }).waitFor()
     await page.reload()
     await page.getByRole('button', { name: 'Connected Story', exact: true }).waitFor()
-    assert.equal(await readFile(join(local, 'story', 'record.md'), 'utf8'), 'dirty')
+    assert.equal(await readFile(join(local, 'story', 'characters', 'ada.md'), 'utf8'), 'dirty')
     assert.equal(git('branch', '--show-current').trim(), 'main')
     assert.deepEqual(errors, [])
   } catch (error) {

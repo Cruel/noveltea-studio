@@ -84,3 +84,27 @@ export const saveThreadSettings = createServerFn({ method: 'POST' }).validator(z
   const { user, settings } = await studioContext()
   return settings.saveThread(user.id, data.id, data.settings)
 })
+
+const inspectorRevision = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/).optional()
+export const getStoryCatalog = createServerFn({ method: 'GET' }).validator(id).handler(async ({ data }) => {
+  const { user, inspector } = await studioContext()
+  return inspector.catalog({ ownerId: user.id, threadId: data })
+})
+export const getStoryFile = createServerFn({ method: 'GET' }).validator(z.object({
+  threadId: id, path: z.string().min(1).max(1024), revision: inspectorRevision,
+})).handler(async ({ data }) => {
+  const { user, inspector } = await studioContext()
+  return inspector.file({ ownerId: user.id, threadId: data.threadId }, data.path, data.revision)
+})
+export const getStoryDiff = createServerFn({ method: 'GET' }).validator(z.object({
+  threadId: id, revision: inspectorRevision,
+})).handler(async ({ data }) => {
+  const { user, inspector } = await studioContext()
+  return inspector.diff({ ownerId: user.id, threadId: data.threadId }, data.revision)
+})
+export const getStoryContext = createServerFn({ method: 'GET' }).validator(z.object({
+  threadId: id, id: z.string().min(1).max(256), revision: inspectorRevision,
+})).handler(async ({ data }) => {
+  const { user, inspector } = await studioContext()
+  return inspector.context({ ownerId: user.id, threadId: data.threadId }, data.id, data.revision)
+})

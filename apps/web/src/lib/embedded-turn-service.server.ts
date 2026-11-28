@@ -177,6 +177,11 @@ export class EmbeddedTurnService implements TurnService {
     return true
   }
 
+  async inspectStoryRevision(key: ThreadKey, includeHistory = false) {
+    await this.store.getThread(key.ownerId, key.threadId)
+    return this.engine.inspectThread({ ...key, historyLimit: includeHistory ? undefined : 1 })
+  }
+
   async inspectThread(key: ThreadKey) {
     const thread = await this.store.getThread(key.ownerId, key.threadId)
     const busy = this.running.has(keyOf(key))

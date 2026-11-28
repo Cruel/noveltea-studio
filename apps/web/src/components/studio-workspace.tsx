@@ -1,30 +1,21 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Archive, BookOpen, FileText, FolderGit2, GitBranch, GitCompare, MessageSquare, Pencil, Plus, Settings, Trash2 } from 'lucide-react'
-import type { StagedDiff } from './author-prompt-card'
-import { getStagedDiff } from '../lib/turn-client'
+import { Archive, BookOpen, FolderGit2, GitBranch, MessageSquare, Pencil, Plus, Settings, Trash2 } from 'lucide-react'
 import { ThreadChat } from './thread-chat'
 import { Button } from './ui/button'
 import { SettingsPanel } from './settings-panel'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
+import { Inspector, type InspectorSelection } from './story-inspector'
 import { archiveThread, createStory, createThread, deleteThread, getWorkspace, renameThread } from '../lib/studio.functions'
 
 type Workspace = Awaited<ReturnType<typeof getWorkspace>>
 type Action = () => Promise<void>
 
-const inspectorTabs = [
-  { id: 'outline', name: 'Outline', Icon: BookOpen, description: 'Story records and narrative readiness will appear here.' },
-  { id: 'explorer', name: 'Explorer', Icon: FileText, description: 'Browse canonical Story files here.' },
-  { id: 'diff', name: 'Diff', Icon: GitCompare, description: 'Review proposed and committed Story changes here.' },
-]
-
 export function StudioWorkspace() {
   const queryClient = useQueryClient()
   const { data, error, isPending } = useQuery({ queryKey: ['workspace'], queryFn: () => getWorkspace() })
+  const [inspectorSelection, setInspectorSelection] = useState<InspectorSelection & { threadId: string }>()
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [threadSettingsId, setThreadSettingsId] = useState<string | null>(null)
-  const [stagedDiff, setStagedDiff] = useState<(StagedDiff & { threadId: string }) | null>(null)
-  const [inspectorTab, setInspectorTab] = useState('outline')
   const [storyId, setStoryId] = useState('')
   const [threadId, setThreadId] = useState('')
   const [restoredSelection, setRestoredSelection] = useState(false)
@@ -130,33 +121,12 @@ export function StudioWorkspace() {
             <div className="actions"><Button variant="destructive" disabled={busy} onClick={() => mutation.mutate(() => deleteThread({ data: deleteTarget.id }))}>Delete Thread</Button>
             <Button variant="ghost" disabled={busy} onClick={() => setDeleteTarget(null)}>Cancel</Button></div>
           </div>}
-          {thread && threadSettingsId === thread.id ? null : thread ? <ThreadChat key={thread.id} threadId={thread.id} openDiff={diff => { setStagedDiff({ ...diff, threadId: thread.id }); setInspectorTab('diff') }} /> :
+          {thread && threadSettingsId === thread.id ? null : thread ? <ThreadChat key={thread.id} threadId={thread.id} openDiff={revision => setInspectorSelection({ threadId: thread.id, tab: 'diff', revision: typeof revision === 'string' ? revision : revision.draftSha })} /> :
             <div className="transcript"><div className="empty"><MessageSquare size={26} /><strong>Select or create a Story</strong>
               <p>Each Thread evolves its own Story revision.</p></div></div>}
         </section>
       </section>
-      <section className="inspector" aria-label="Story inspector"><Inspector tab={inspectorTab} onTabChange={setInspectorTab} stagedDiff={stagedDiff?.threadId === thread?.id ? stagedDiff ?? undefined : undefined} /></section>
+      <section className="inspector" aria-label="Story inspector"><Inspector key={thread?.id} threadId={thread?.id} selection={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} /></section>
     </div>}
   </main>
-}
-
-function StagedDiffView({ selection }: { selection: StagedDiff & { threadId: string } }) {
-  const query = useQuery({ queryKey: ['staged-diff', selection.threadId, selection.checkpointId],
-    queryFn: () => getStagedDiff(selection.threadId, selection.checkpointId), retry: false, staleTime: Infinity })
-  return <div className="staged-diff">
-    <strong>Staged Story diff</strong><p>{selection.commitSha}…{selection.draftSha}</p>
-    {query.isPending && <p>Loading staged diff…</p>}
-    {query.error && <p role="alert">{query.error.message}</p>}
-    {query.data && (query.data.draftSha === selection.draftSha && query.data.commitSha === selection.commitSha ?
-      <pre>{query.data.patch || 'No file changes'}</pre> : <p role="alert">Staged revision changed</p>)}
-  </div>
-}
-export function Inspector({ tab, onTabChange, stagedDiff }: { tab?: string; onTabChange?: (tab: string) => void; stagedDiff?: StagedDiff & { threadId: string } } = {}) {
-  return <Tabs defaultValue="outline" value={tab} onValueChange={value => onTabChange?.(String(value))} className="inspector-tabs">
-    <TabsList variant="line" className="inspector-bar">{inspectorTabs.map(({ id, name, Icon }) =>
-      <TabsTrigger key={id} value={id}><Icon />{name}</TabsTrigger>)}</TabsList>
-    {inspectorTabs.map(({ id, name, Icon, description }) => <TabsContent key={id} value={id} className="inspector-content">
-      {id === 'diff' && stagedDiff ? <StagedDiffView selection={stagedDiff} /> : <div className="empty"><Icon size={28} /><strong>{name}</strong><p>{description}</p></div>}
-    </TabsContent>)}
-  </Tabs>
 }
