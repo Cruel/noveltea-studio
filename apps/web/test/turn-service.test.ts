@@ -5,6 +5,10 @@ import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { Pool } from 'pg'
+import { PostgresSaver } from '@langchain/langgraph-checkpoint-postgres'
+import { withDisposablePostgres } from '../src/db/disposable-postgres'
+import type { DatabaseOptions } from '../src/db/kysely-connection'
 import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite'
 import { ACTIVE_NOVELTEA_SKILLS, type PiRunRequest, type PiRuntimeProvider } from '@noveltea/engine'
 import { openMigratedDatabase } from '../src/db/migrations'
@@ -428,7 +432,7 @@ const dispatch = (review = 'trivial') => (request: PiRunRequest) => tool(request
 const finish: Step = request => tool(request, 'complete_turn')
 const pass: Step = request => tool(request, 'submit_review', { verdict: 'pass', summary: 'Works', blockers: [], suggestions: [] })
 
-async function hitlFixture(t: import('node:test').TestContext, steps: Step[], existing = true) {
+async function hitlFixture(t: import('node:test').TestContext, steps: Step[], existing = true, database?: DatabaseOptions) {
   const root = await mkdtemp(join(tmpdir(), 'studio-hitl-'))
   const source = join(root, 'repo')
   const skillsDir = join(root, 'skills')
@@ -449,7 +453,7 @@ async function hitlFixture(t: import('node:test').TestContext, steps: Step[], ex
     await mkdir(join(skillsDir, name), { recursive: true })
     await writeFile(join(skillsDir, name, 'SKILL.md'), '# ' + name)
   }
-  const db = await openMigratedDatabase({ backend: 'sqlite', path: join(root, 'app.sqlite') })
+  const db = await openMigratedDatabase(database ?? { backend: 'sqlite', path: join(root, 'app.sqlite') })
   const store = new StudioStore(db.shared)
   const ownerId = 'owner'
   await store.ensureUser({ id: ownerId, email: 'owner@test.invalid', name: 'Owner', role: 'admin' })
@@ -466,32 +470,36 @@ async function hitlFixture(t: import('node:test').TestContext, steps: Step[], ex
     await step(request)
     return { tokens: 7, costUsd: 0.01 }
   } }
-  let saver = SqliteSaver.fromConnString(join(root, 'checkpoints.sqlite'))
+  const pool = database?.backend === 'postgres' ? new Pool(database.connection) : undefined
+  const schema = pool ? (await pool.query('select current_schema() as name')).rows[0].name as string : undefined
+  let saver = pool ? new PostgresSaver(pool, undefined, { schema }) : SqliteSaver.fromConnString(join(root, 'checkpoints.sqlite'))
+  if (saver instanceof PostgresSaver) await saver.setup()
+  const closeSaver = async () => { if (saver instanceof SqliteSaver) saver.db.close(); else await pool!.end() }
   const createService = () => new EmbeddedTurnService(store, repos, settings, { runtime, checkpointer: saver, skillsDir, steeringStore: new KyselySteeringStore(db.shared) })
   let service = createService()
-  t.after(async () => { saver.db.close(); await db.shared.close(); await rm(root, { recursive: true, force: true }) })
-  const request = (method: string, body?: unknown, query = '') => threadTurnResponse(service, key,
+  t.after(async () => { await closeSaver(); await db.shared.close(); await rm(root, { recursive: true, force: true }) })
+  const request = (method: string, body?: unknown, query = '', target = key) => threadTurnResponse(service, target,
     new Request('http://localhost/turn' + query, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }))
-  const inspect = async () => await (await request('GET')).json() as ThreadView
-  const settle = async () => {
-    let view = await inspect()
-    while (view.busy) { await delay(10); view = await inspect() }
+  const inspect = async (target = key) => await (await request('GET', undefined, '', target)).json() as ThreadView
+  const settle = async (target = key) => {
+    let view = await inspect(target)
+    while (view.busy) { await delay(10); view = await inspect(target) }
     assert.notEqual(view.inspection?.status, 'interrupted', JSON.stringify(view.messages))
     return view
   }
-  const snapshot = async () => {
-    const reader = (await threadEventResponse(service, key, new AbortController().signal)).body!.getReader()
+  const snapshot = async (target = key) => {
+    const reader = (await threadEventResponse(service, target, new AbortController().signal)).body!.getReader()
     try { const frame = await readFrame(reader); assert.equal(frame.name, 'snapshot'); return frame.data as ThreadView }
     finally { await reader.cancel() }
   }
-  return { key, base, steps, inspect, settle, snapshot, request,
+  return { key, base, steps, inspect, settle, snapshot, request, store, source, gitAt: git,
     start: async () => { assert.equal((await request('POST', { objective: 'Develop the harbor Story', mode: 'collaborative' })).status, 202); return settle() },
     resume: async (view: ThreadView, response: unknown) => {
       const result = await request('PATCH', { checkpointId: view.inspection!.checkpointId, response })
       assert.equal(result.status, 202, await result.text())
       return settle()
     },
-    restart: () => { saver.db.close(); saver = SqliteSaver.fromConnString(join(root, 'checkpoints.sqlite')); service = createService() },
+    restart: () => { if (!(saver instanceof SqliteSaver)) throw new Error('SQLite restart only'); saver.db.close(); saver = SqliteSaver.fromConnString(join(root, 'checkpoints.sqlite')); service = createService() },
     setBudget: (budget: import('@noveltea/engine').TurnBudget) => store.setSettings(ownerId, [{ id: 'all', name: 'All roles', provider: 'test', modelId: 'model', thinking: 'medium', scopes: ['planner', 'author', 'reviewer'] }], budget),
     git: (...args: string[]) => git(thread.worktreePath, ...args),
   }
@@ -613,3 +621,138 @@ test('API/SSE Editorial escalation supports accepting, steering, and discarding'
     assert.match(f.git('show', 'HEAD:characters/mara.md'), decision === 'discard' ? /harbr/ : decision === 'steer' ? /harbor for her sister/ : /draft 3/)
   })
 })
+
+async function checkpointWorkflow(t: import('node:test').TestContext, database?: DatabaseOptions) {
+  const f = await hitlFixture(t, [
+    request => tool(request, 'ask_author', { questions: [{ id: 'setting', prompt: 'Where?' }] }),
+    request => tool(request, 'dispatch_units', { units: [{ objective: 'Draft Creative Direction', skills: ['nt-story-discovery'] }] }),
+    request => tool(request, 'write', { path: 'creative-direction/harbor.md', content: foundation }),
+    pass, finish,
+  ], false, database)
+  const question = await f.start()
+  const staged = await f.resume(question, { kind: 'question_set', answers: [{ kind: 'free_text', questionId: 'setting', text: 'Harbor' }] })
+  assert.equal(staged.inspection?.pendingAuthorPrompt?.kind, 'foundation_approval')
+  await assertStagedReview(f, staged, 'creative-direction/harbor.md', /Balanced pacing/)
+  const done = await f.resume(staged, { kind: 'foundation_approval', decision: 'approve', acceptedDecisionIds: ['pace'] })
+  const approvedSha = done.inspection!.commitSha
+  const sourceBefore = f.git('show', 'HEAD:creative-direction/harbor.md')
+  // Advance source beyond the completed Foundation checkpoint.
+  f.steps.push(dispatch('standard'), request => tool(request, 'write', { path: 'characters/mara.md',
+    content: record('character', 'mara', 'motivation: Bring the boats home.\n', 'Mara watches the harbor.') }), pass, finish)
+  const advanced = await f.start()
+  assert.equal(advanced.inspection?.status, 'completed')
+  assert.notEqual(advanced.inspection?.commitSha, approvedSha)
+  const advancedSha = f.git('rev-parse', 'HEAD')
+  const history = await (await f.request('GET', undefined, '?history=1')).json() as ThreadView
+  assert.ok(history.inspection!.checkpoints.some(c => c.checkpointId === staged.inspection!.checkpointId && c.draftSha === staged.inspection!.draftSha))
+  assert.ok(history.inspection!.checkpoints.some(c => c.checkpointId === done.inspection!.checkpointId && c.commitSha === approvedSha))
+  assert.ok(history.inspection!.checkpoints.some(c => c.parentCheckpointId))
+  async function fork(view: ThreadView, title: string) {
+    const result = await f.request('POST', { action: 'fork', title, checkpointId: view.inspection!.checkpointId })
+    assert.equal(result.status, 201, await result.clone().text())
+    const { threadId } = await result.json()
+    const key = { ...f.key, threadId }
+    const row = await f.store.getThread(key.ownerId, threadId)
+    const snapshot = await f.snapshot(key)
+    assert.equal(row.parentThreadId, f.key.threadId)
+    assert.equal(row.forkedFromCheckpointId, view.inspection!.checkpointId)
+    assert.equal(row.forkedFromCommitSha, view.inspection!.commitSha)
+    assert.equal(f.gitAt(row.worktreePath, 'branch', '--show-current'), 'studio/' + threadId)
+    assert.deepEqual(snapshot.ancestry, { parentThreadId: f.key.threadId, checkpointId: row.forkedFromCheckpointId, commitSha: row.forkedFromCommitSha })
+    assert.equal(f.gitAt(row.worktreePath, 'rev-parse', 'HEAD'), view.inspection!.commitSha)
+    assert.equal(snapshot.inspection?.draftSha, view.inspection!.draftSha)
+    const bytes = await readFile(join(row.worktreePath, 'creative-direction/harbor.md'), 'utf8')
+    assert.equal(bytes.trim(), f.git('show', (view.inspection!.draftSha ?? view.inspection!.commitSha) + ':creative-direction/harbor.md'))
+    return { key, row, snapshot }
+  }
+  const committed = await fork(done, 'Committed fork')
+  const draft = await fork(staged, 'Draft fork')
+  assert.equal(draft.snapshot.inspection?.status, 'paused')
+  // Both forked Threads continue independently, with the source untouched.
+  f.steps.push(dispatch(), request => tool(request, 'write', { path: 'characters/mara.md',
+    content: record('character', 'mara', 'motivation: Bring the boats home.\n', 'Mara watches the island.') }), finish)
+  assert.equal((await f.request('POST', { objective: 'Develop the island', mode: 'collaborative' }, '', committed.key)).status, 202)
+  assert.equal((await f.settle(committed.key)).inspection?.status, 'completed')
+  assert.match(f.gitAt(committed.row.worktreePath, 'show', 'HEAD:characters/mara.md'), /island/)
+  f.steps.push(pass, finish)
+  const approval = { kind: 'foundation_approval', decision: 'approve', acceptedDecisionIds: ['tone'] }
+  const resumed = await f.request('PATCH', { checkpointId: draft.snapshot.inspection!.checkpointId, response: approval }, '', draft.key)
+  assert.equal(resumed.status, 202, await resumed.text())
+  const approvedDraft = await f.settle(draft.key)
+  assert.equal(approvedDraft.inspection?.status, 'completed')
+  assert.equal(approvedDraft.inspection?.draftSha, null)
+  assert.equal(f.gitAt(draft.row.worktreePath, 'rev-parse', 'HEAD'), approvedDraft.inspection?.commitSha)
+  assert.notEqual(approvedDraft.inspection?.commitSha, staged.inspection?.commitSha)
+  assert.equal(f.gitAt(draft.row.worktreePath, 'status', '--porcelain'), '')
+  assert.match(f.gitAt(draft.row.worktreePath, 'show', 'HEAD:creative-direction/harbor.md'), /id: tone\s+statement: Quiet tension\.\s+origin: agent\s+authority: user-protected/)
+  assert.equal(f.git('rev-parse', 'HEAD'), advancedSha)
+  assert.equal(f.git('show', 'HEAD:creative-direction/harbor.md'), sourceBefore)
+  assert.equal(f.git('status', '--porcelain'), '')
+  // The ordinary stale-response path must not silently perform a rewind.
+  const rewind = { checkpointId: staged.inspection!.checkpointId, response: approval }
+  assert.equal((await f.request('PATCH', rewind)).status, 409)
+  f.steps.push(pass, finish)
+  const rewound = await f.request('PATCH', { ...rewind, rewind: true })
+  assert.equal(rewound.status, 202, await rewound.text())
+  const alternate = await f.settle()
+  assert.equal(alternate.inspection?.status, 'completed')
+  assert.notEqual(alternate.inspection?.commitSha, advancedSha)
+  assert.match(f.git('show', 'HEAD:creative-direction/harbor.md'), /id: tone\s+statement: Quiet tension\.\s+origin: agent\s+authority: user-protected/)
+  assert.equal(f.git('status', '--porcelain'), '')
+  assert.equal(f.git('rev-parse', 'refs/noveltea/history/' + advancedSha), advancedSha)
+  assert.equal(f.gitAt(f.source, 'rev-parse', 'HEAD'), f.base)
+  assert.deepEqual((await f.snapshot()).inspection, alternate.inspection)
+  assert.ok(alternate.messages.some(m => m.kind === 'system_notice' && m.body.includes('Rewind')))
+  // Steering queued during a Work unit is delivered after a safe Pause/Resume.
+  let writerReady!: () => void
+  let releaseWriter!: () => void
+  const writing = new Promise<void>(resolve => { writerReady = resolve })
+  const release = new Promise<void>(resolve => { releaseWriter = resolve })
+  t.after(releaseWriter)
+  f.steps.push(dispatch(), async request => {
+    await tool(request, 'edit', { path: 'characters/mara.md', oldText: 'watches', newText: 'scans' })
+    writerReady()
+    await release
+  }, async request => {
+    assert.match(request.prompt, /Keep the lamp dark/)
+    await finish(request)
+  })
+  const forkRequest = (method: string, body?: unknown) => f.request(method, body, '', committed.key)
+  assert.equal((await forkRequest('POST', { objective: 'Polish the character', mode: 'collaborative' })).status, 202)
+  await writing
+  assert.equal((await forkRequest('POST', { action: 'steer', message: 'Keep the lamp dark' })).status, 202)
+  assert.equal((await forkRequest('POST', { action: 'pause' })).status, 202)
+  releaseWriter()
+  const paused = await f.settle(committed.key)
+  assert.equal(paused.inspection?.pendingAuthorPrompt?.kind, 'turn_pause')
+  assert.ok(paused.inspection?.draftSha)
+  assert.equal((await f.snapshot(committed.key)).inspection?.status, 'paused')
+  assert.equal((await forkRequest('PATCH', { checkpointId: paused.inspection!.checkpointId, response: { kind: 'continue' } })).status, 202)
+  const continued = await f.settle(committed.key)
+  assert.equal(continued.inspection?.status, 'completed')
+  assert.equal(JSON.parse(continued.messages.find(m => m.kind === 'steering')!.payloadJson!).status, 'delivered')
+  const continuedSha = continued.inspection!.commitSha
+  let cancelReady!: () => void
+  const cancelling = new Promise<void>(resolve => { cancelReady = resolve })
+  f.steps.push(dispatch(), async request => {
+    await tool(request, 'edit', { path: 'characters/mara.md', oldText: 'scans', newText: 'unfinished' })
+    const aborted = new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+    cancelReady()
+    await aborted
+  })
+  assert.equal((await forkRequest('POST', { objective: 'Cancelled edit', mode: 'collaborative' })).status, 202)
+  await cancelling
+  assert.equal((await forkRequest('POST', { action: 'cancel' })).status, 202)
+  const cancelled = await f.settle(committed.key)
+  assert.equal(cancelled.inspection?.status, 'cancelled')
+  assert.equal(cancelled.inspection?.commitSha, continuedSha)
+  assert.equal(f.gitAt(committed.row.worktreePath, 'status', '--porcelain'), '')
+  assert.match(f.gitAt(committed.row.worktreePath, 'show', cancelled.inspection!.rescueRef! + ':characters/mara.md'), /unfinished/)
+  assert.equal(f.git('rev-parse', 'HEAD'), alternate.inspection?.commitSha)
+  assert.equal(f.steps.length, 0)
+}
+
+test('Milestone 1 API/SSE historical committed and draft forks and alternate Foundation rewind (SQLite)', { timeout: 60_000 }, t => checkpointWorkflow(t))
+const pgUrl = process.env.DATABASE_URL ?? process.env.NT_TEST_PG_URL
+test('Milestone 1 API/SSE historical committed and draft forks and alternate Foundation rewind (Postgres)', { timeout: 60_000, skip: !pgUrl },
+  t => withDisposablePostgres(pgUrl!, options => checkpointWorkflow(t, options)))

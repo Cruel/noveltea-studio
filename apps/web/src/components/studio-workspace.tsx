@@ -127,7 +127,7 @@ export function StudioWorkspace() {
               <p>Each Thread evolves its own Story revision.</p></div></div>}
         </section>
       </section>
-      <section className="inspector" aria-label="Story inspector"><Inspector key={thread?.id} threadId={thread?.id} selection={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} /></section>
+      <section className="inspector" aria-label="Story inspector"><Inspector key={thread?.id} threadId={thread?.id} selection={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} onForked={async id => { await queryClient.invalidateQueries({ queryKey: ['workspace'] }); setThreadId(id) }} /></section>
     </div>}
   </main>
 }

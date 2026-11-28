@@ -67,6 +67,7 @@ export interface ThreadCheckpointSummary {
   readonly reviewRound: number;
   readonly validationRetryCount: number;
   readonly plan: readonly PlanUnit[];
+  readonly budget: TurnBudget;
   readonly usage: TurnUsage;
   readonly cancelled: boolean;
   readonly rescueRef: string | null;
@@ -188,6 +189,7 @@ function summarizeCheckpoint(snapshot: StateSnapshot, checkpointId: string): Thr
     reviewRound: values?.reviewRound ?? 0,
     validationRetryCount: values?.validationRetryCount ?? 0,
     plan: cloneUnits(values?.plan ?? []),
+    budget: { ...(values?.budget ?? {}) },
     usage: cloneUsage(values?.usage),
     cancelled: Boolean(values?.cancelled),
     rescueRef: values?.rescueRef ?? null,

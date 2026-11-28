@@ -51,10 +51,10 @@ export const deleteThread = createServerFn({ method: 'POST' }).validator(id).han
 })
 
 export const resumeTurn = createServerFn({ method: 'POST' }).validator(z.object({
-  threadId: id, response: z.unknown().optional(), checkpointId: z.string().min(1).optional(),
+  threadId: id, response: z.unknown().optional(), checkpointId: z.string().min(1).optional(), rewind: z.boolean().optional(),
 })).handler(async ({ data }) => {
   const { user, turns } = await studioContext()
-  await turns.resumeTurn({ ownerId: user.id, threadId: data.threadId, checkpointId: data.checkpointId,
+  await turns.resumeTurn({ ownerId: user.id, threadId: data.threadId, checkpointId: data.checkpointId, rewind: data.rewind,
     response: data.response as import('@noveltea/engine').ResumeTurnInput['response'] })
 })
 

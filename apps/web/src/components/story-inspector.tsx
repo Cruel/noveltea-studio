@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
 import Markdown from 'react-markdown'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { BookOpen, FileText, GitCompare } from 'lucide-react'
+import { BookOpen, FileText, GitCompare, History } from 'lucide-react'
+import { CheckpointTimeline } from './checkpoint-timeline'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
-import { getStagedDiff } from '../lib/turn-client'
+import { getStagedDiff, getThreadView, postFork, postResume } from '../lib/turn-client'
 import { getStoryCatalog, getStoryDiff, getStoryFile, getStoryCheckpoints } from '../lib/studio.functions'
 import { applyInspectorEvent, inspectorEventRefreshesCatalog, recordHighlights, snapshotActivity, type Activity, type Catalog, type InspectorRevision, type Highlight, type StoryDiff, type StoryFile } from '../lib/story-inspector'
 import type { ServiceEvent, ThreadView } from '../lib/turn-service'
@@ -103,11 +104,11 @@ export function Diff({ diff }: { diff: StoryDiff }) {
   </div>
 }
 
-const tabs = [{ id: 'outline', name: 'Outline', Icon: BookOpen }, { id: 'explorer', name: 'Explorer', Icon: FileText }, { id: 'diff', name: 'Diff', Icon: GitCompare }] as const
+const tabs = [{ id: 'outline', name: 'Outline', Icon: BookOpen }, { id: 'explorer', name: 'Explorer', Icon: FileText }, { id: 'diff', name: 'Diff', Icon: GitCompare }, { id: 'timeline', name: 'Timeline', Icon: History }] as const
 type InspectorTab = typeof tabs[number]['id']
 export type InspectorSelection = { tab: InspectorTab; revision?: InspectorRevision }
-export function Inspector({ threadId, selection }: { threadId?: string; selection?: InspectorSelection } = {}) {
-  return threadId ? <ConnectedInspector threadId={threadId} selection={selection} /> :
+export function Inspector({ threadId, selection, onForked }: { threadId?: string; selection?: InspectorSelection; onForked?: (id: string) => Promise<void> } = {}) {
+  return threadId ? <ConnectedInspector threadId={threadId} selection={selection} onForked={onForked} /> :
     <InspectorTabs tab="outline" setTab={() => {}}><div className="empty">Select a Thread to inspect its Story.</div></InspectorTabs>
 }
 function InspectorTabs({ tab, setTab, children }: { tab: InspectorTab; setTab: (tab: InspectorTab) => void; children: React.ReactNode }) {
@@ -119,7 +120,7 @@ function InspectorTabs({ tab, setTab, children }: { tab: InspectorTab; setTab: (
 }
 
 /** One catalog query and transient activity overlay, independent of tab presentation. */
-function ConnectedInspector({ threadId, selection }: { threadId: string; selection?: InspectorSelection }) {
+function ConnectedInspector({ threadId, selection, onForked }: { threadId: string; selection?: InspectorSelection; onForked?: (id: string) => Promise<void> }) {
   const client = useQueryClient()
   const [tab, setTab] = useState<InspectorTab>('outline')
   const [selected, select] = useState<string>()
@@ -135,6 +136,7 @@ function ConnectedInspector({ threadId, selection }: { threadId: string; selecti
     queryFn: () => getStoryFile({ data: { threadId, path: selected!, revision: catalog!.revision } }),
     enabled: tab === 'explorer' && Boolean(catalog && selected && catalog.files.some(f => f.path === selected)) })
   const history = useQuery({ queryKey: ['story-checkpoints', threadId], queryFn: () => getStoryCheckpoints({ data: threadId }), enabled: tab === 'diff' })
+  const timeline = useQuery({ queryKey: ['checkpoint-timeline', threadId], queryFn: () => getThreadView(threadId, true), enabled: tab === 'timeline', refetchInterval: busy ? 2500 : false })
   const historical = new Map<string, string>()
   for (const checkpoint of history.data ?? []) {
     if (checkpoint.draftSha) historical.set(checkpoint.draftSha, 'Checkpoint draft')
@@ -157,6 +159,7 @@ function ConnectedInspector({ threadId, selection }: { threadId: string; selecti
     const refresh = () => {
       void client.invalidateQueries({ queryKey: ['story-catalog', threadId] })
       void client.invalidateQueries({ queryKey: ['story-checkpoints', threadId] })
+      void client.invalidateQueries({ queryKey: ['checkpoint-timeline', threadId] })
     }
     const snapshot = (event: MessageEvent<string>) => {
       const view = JSON.parse(event.data) as ThreadView
@@ -175,10 +178,20 @@ function ConnectedInspector({ threadId, selection }: { threadId: string; selecti
     source.onerror = refresh
     return () => source.close()
   }, [client, threadId])
-  const error = query.error ?? (tab === 'explorer' ? file.error : tab === 'diff' ? diff.error : null)
+  const error = tab === 'timeline' ? timeline.error : query.error ?? (tab === 'explorer' ? file.error : tab === 'diff' ? diff.error : null)
   return <InspectorTabs tab={tab} setTab={setTab}>
     {error && <p className="error" role="alert">{error.message}</p>}
-    {!catalog ? <p className="hint">Loading Story…</p> : <>
+    {tab === 'timeline' ? timeline.data ? <CheckpointTimeline view={timeline.data}
+      openDiff={sha => { setRevision(sha); setTab('diff') }}
+      fork={async (checkpointId, title) => {
+        const result = await postFork(threadId, checkpointId, title)
+        if (onForked) await onForked(result.threadId)
+      }}
+      rewind={async (checkpointId, response) => {
+        await postResume(threadId, { checkpointId, response, rewind: true })
+        await Promise.all([client.invalidateQueries({ queryKey: ['thread', threadId] }),
+          client.invalidateQueries({ queryKey: ['checkpoint-timeline', threadId] })])
+      }} /> : <p className="hint">Loading checkpoints…</p> : !catalog ? <p className="hint">Loading Story…</p> : <>
       <div className="story-revision muted">{catalog.draftSha ? 'Staged draft' : 'Committed revision'} · {catalog.revision.slice(0, 8)}</div>
       {tab === 'outline' && <Outline catalog={catalog} highlights={recordHighlights(catalog, activity)} open={path => { select(path); setTab('explorer') }} />}
       {tab === 'explorer' && <Explorer files={catalog.files} selected={catalog.files.some(f => f.path === selected) ? selected : undefined} select={select} markdown={file.data?.markdown} />}

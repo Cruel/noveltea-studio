@@ -15,7 +15,8 @@
     "typegen": "tsx src/db/kysely-typegen-cli.ts",
     "typegen:check": "tsx src/db/kysely-typegen-cli.ts --check",
     "schema:parity": "tsx src/db/kysely-parity-cli.ts",
-    "test:browser": "tsx --test test/browser.smoke.ts"
+    "test:browser": "tsx --test test/browser.smoke.ts",
+    "test:browser:live": "tsx --test test/browser.live.smoke.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

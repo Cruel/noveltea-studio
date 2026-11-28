@@ -6,6 +6,7 @@ import { Button } from './ui/button'
 
 export type ResumeResponse = NonNullable<ResumeTurnInput['response']>
 export type StagedDiff = { checkpointId: string; commitSha: string; draftSha: string }
+type PromptInspection = Pick<ThreadInspection, 'checkpointId' | 'commitSha' | 'draftSha' | 'usage' | 'budget' | 'pendingAuthorPrompt'>
 type Submit = (response: ResumeResponse) => void
 
 function QuestionSet({ prompt, submit, disabled }: { prompt: QuestionSetPrompt; submit: Submit; disabled: boolean }) {
@@ -119,7 +120,7 @@ function DraftDecision({ prompt, submit, disabled }: { prompt: Exclude<AuthorPro
   </div>
 }
 
-function PauseCard({ inspection, submit, disabled }: { inspection: ThreadInspection; submit: Submit; disabled: boolean }) {
+function PauseCard({ inspection, submit, disabled }: { inspection: PromptInspection; submit: Submit; disabled: boolean }) {
   const prompt = inspection.pendingAuthorPrompt
   const limit = prompt?.kind === 'turn_pause' && prompt.reason === 'budget' ? prompt.limit : undefined
   const [values, setValues] = useState<Partial<Record<keyof TurnBudget, string>>>({})
@@ -145,7 +146,7 @@ function PauseCard({ inspection, submit, disabled }: { inspection: ThreadInspect
   </form>
 }
 
-export function AuthorPromptCard({ inspection, disabled, submit, openDiff }: { inspection: ThreadInspection; disabled: boolean; submit: Submit; openDiff?: (diff: StagedDiff) => void }) {
+export function AuthorPromptCard({ inspection, disabled, submit, openDiff }: { inspection: PromptInspection; disabled: boolean; submit: Submit; openDiff?: (diff: StagedDiff) => void }) {
   const prompt = inspection.pendingAuthorPrompt
   if (!prompt || !inspection.checkpointId) return null
   return <section className="author-card" aria-label="Author interaction">

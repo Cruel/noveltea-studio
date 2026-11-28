@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { StoryEngine, parseResumeResponse, type StoryEngineOptions, type ThreadInspection, type ThreadKey, type ResumeTurnInput } from '@noveltea/engine'
+import { StoryEngine, parseResumeResponse, type StoryEngineOptions, type ThreadInspection, type ThreadKey } from '@noveltea/engine'
 import type { StudioStore } from '../db/studio-store'
 import type { KyselySteeringStore } from '../db/steering-store'
 import type { StoryRepoManager } from './story-repo.server'
@@ -9,7 +9,7 @@ import { StoryInspectorService } from './story-inspector.server'
 import { budgetSchema } from './settings'
 import { isBudgetIncrease } from './budget-increase'
 import { summarizeAuthorResponse } from './author-response-summary'
-import type { ForkRequest, ServiceEvent, StartRequest, TurnService } from './turn-service'
+import type { ForkRequest, ResumeRequest, ServiceEvent, StartRequest, TurnService } from './turn-service'
 
 const keyOf = (key: ThreadKey) => JSON.stringify([key.ownerId, key.threadId])
 const messageId = (key: ThreadKey, checkpointId: string, status: string) =>
@@ -126,24 +126,36 @@ export class EmbeddedTurnService implements TurnService {
     return this.inspector.stagedDiff(key, checkpointId)
   }
 
-  async resumeTurn(input: ResumeTurnInput) {
+  async resumeTurn(input: ResumeRequest) {
     const key = { ownerId: input.ownerId, threadId: input.threadId }
     await this.launch(key, async () => {
       const { thread } = await this.repos.resolveThread(key.ownerId, key.threadId)
       if (thread.archivedAt) throw new Error('Thread is archived')
-      const previous = await this.engine.inspectThread({ ...key, historyLimit: 1 })
-      if (!previous || !['paused', 'interrupted'].includes(previous.status)) throw new Error('No resumable Turn')
-      if (previous?.checkpointId !== thread.forkedFromCheckpointId) await this.summarize(key, previous)
-      if ((previous.pendingAuthorPrompt && !input.checkpointId) || (input.checkpointId && input.checkpointId !== previous.checkpointId)) throw new Error('The Thread checkpoint changed; reload before responding')
-      const response = parseResumeResponse(previous.pendingAuthorPrompt, input.response)
-      if (previous.pendingAuthorPrompt?.kind === 'turn_pause' && previous.pendingAuthorPrompt.reason === 'budget') {
+      const previous = await this.engine.inspectThread({ ...key, historyLimit: input.rewind ? undefined : 1 })
+      if (!previous) throw new Error('No resumable Turn')
+      let selected: Pick<ThreadInspection, 'pendingAuthorPrompt' | 'usage' | 'budget'> = previous
+      if (input.rewind) {
+        const historical = previous.checkpoints.find(c => c.checkpointId === input.checkpointId)
+        if (!historical || historical.checkpointId === previous.checkpointId || !historical.commitSha ||
+            !historical.next.includes('await_author') || !historical.pendingAuthorPrompt)
+          throw new Error('Select an earlier author checkpoint to rewind')
+        if (previous.status === 'active') throw new Error('Pause or settle the active Turn before rewinding')
+        selected = historical
+      } else {
+        if (!['paused', 'interrupted'].includes(previous.status)) throw new Error('No resumable Turn')
+        if ((previous.pendingAuthorPrompt && !input.checkpointId) || (input.checkpointId && input.checkpointId !== previous.checkpointId)) throw new Error('The Thread checkpoint changed; reload before responding')
+      }
+      const response = parseResumeResponse(selected.pendingAuthorPrompt, input.response)
+      if (selected.pendingAuthorPrompt?.kind === 'turn_pause' && selected.pendingAuthorPrompt.reason === 'budget') {
         if (response?.kind !== 'continue' || !response.budget ||
-            !isBudgetIncrease(previous, response.budget, previous.pendingAuthorPrompt.limit)) {
+            !isBudgetIncrease(selected, response.budget, selected.pendingAuthorPrompt.limit)) {
           throw new Error('Increase the exhausted Turn budget above the current limit and usage')
         }
       }
       await this.settings(key)
-      if (response) await this.append(key, 'author_response', summarizeAuthorResponse(previous.pendingAuthorPrompt, response), response)
+      if (previous.checkpointId !== thread.forkedFromCheckpointId) await this.summarize(key, previous)
+      if (input.rewind) await this.append(key, 'system_notice', 'Rewind to checkpoint ' + input.checkpointId, { checkpointId: input.checkpointId })
+      if (response) await this.append(key, 'author_response', summarizeAuthorResponse(selected.pendingAuthorPrompt, response), response)
       return () => this.engine.resumeTurn({ ...input, response })
     })
   }
@@ -179,10 +191,10 @@ export class EmbeddedTurnService implements TurnService {
     return this.engine.inspectThread({ ...key, historyLimit: includeHistory ? undefined : 1 })
   }
 
-  async inspectThread(key: ThreadKey) {
+  async inspectThread(key: ThreadKey, includeHistory = false) {
     const thread = await this.store.getThread(key.ownerId, key.threadId)
     const busy = this.running.has(keyOf(key))
-    const inspection = await this.engine.inspectThread({ ...key, historyLimit: 1 })
+    const inspection = await this.engine.inspectThread({ ...key, historyLimit: includeHistory ? undefined : 1 })
     if (!busy && inspection?.checkpointId && inspection.checkpointId !== thread.forkedFromCheckpointId) {
       const id = messageId(key, inspection.checkpointId, inspection.status)
       if (!(await this.store.listMessages(key.ownerId, key.threadId)).some(message => message.id === id)) {
@@ -201,7 +213,7 @@ export class EmbeddedTurnService implements TurnService {
         kind: 'steering', body: row.message, commitSha: null,
         payloadJson: JSON.stringify({ status: row.status, awaitingSettlement: row.deliveryId !== null }),
       }))].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
-    return { inspection, messages: transcript,
+    return { inspection, messages: transcript, ...(thread.parentThreadId ? { ancestry: { parentThreadId: thread.parentThreadId, checkpointId: thread.forkedFromCheckpointId, commitSha: thread.forkedFromCommitSha } } : {}),
       defaultMode: z.enum(['collaborative', 'autonomous']).parse(thread.defaultMode), busy }
   }
 

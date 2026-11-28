@@ -63,6 +63,7 @@ const controlInput = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('steer'), message: z.string().trim().min(1).max(100_000) }),
   z.strictObject({ action: z.literal('pause') }),
   z.strictObject({ action: z.literal('cancel') }),
+  z.strictObject({ action: z.literal('fork'), title: z.string().trim().min(1).max(200), checkpointId: z.string().min(1) }),
 ])
 const turnInput = z.union([startInput, controlInput])
 
@@ -73,13 +74,13 @@ export async function threadTurnResponse(service: TurnService, key: ThreadKey, r
       try { return Response.json(await service.inspectStagedDiff(key, checkpointId), { headers: { 'Cache-Control': 'no-store' } }) }
       catch (error) { return new Response(error instanceof Error ? error.message : 'Could not inspect staged draft', { status: 409 }) }
     }
-    return Response.json(await service.inspectThread(key), { headers: { 'Cache-Control': 'no-store' } })
+    return Response.json(await service.inspectThread(key, new URL(request.url).searchParams.get('history') === '1'), { headers: { 'Cache-Control': 'no-store' } })
   }
   if (request.method === 'PATCH') {
-    const parsed = z.strictObject({ checkpointId: z.string().min(1), response: z.unknown().optional() }).safeParse(await request.json().catch(() => null))
+    const parsed = z.strictObject({ checkpointId: z.string().min(1), response: z.unknown().optional(), rewind: z.boolean().optional() }).safeParse(await request.json().catch(() => null))
     if (!parsed.success) return new Response('Invalid author response', { status: 400 })
     try {
-      await service.resumeTurn({ ...key, checkpointId: parsed.data.checkpointId, response: parsed.data.response as ResumeTurnInput['response'] })
+      await service.resumeTurn({ ...key, checkpointId: parsed.data.checkpointId, rewind: parsed.data.rewind, response: parsed.data.response as ResumeTurnInput['response'] })
       return new Response(null, { status: 202 })
     } catch (error) { return new Response(error instanceof Error ? error.message : 'Could not resume Turn', { status: 409 }) }
   }
@@ -89,6 +90,7 @@ export async function threadTurnResponse(service: TurnService, key: ThreadKey, r
     const input = parsed.data
     if (!('action' in input)) await service.startTurn({ ...key, ...input })
     else switch (input.action) {
+      case 'fork': return Response.json(await service.forkThread({ ...key, title: input.title, checkpointId: input.checkpointId }), { status: 201 })
       case 'steer': await service.queueSteering({ ...key, message: input.message }); break
       case 'pause': if (!await service.requestPause(key)) throw new Error('No active Turn to pause'); break
       case 'cancel': if (!await service.cancelTurn(key)) throw new Error('No Turn to cancel'); break

@@ -41,7 +41,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .empty strong { color: var(--color-foreground); }
 .inspector { min-width: 0; border-left: 1px solid var(--color-border); display: flex; flex-direction: column; }
 .inspector-tabs { flex: 1; flex-direction: column; min-width: 0; }
-.inspector-bar { width: 100%; justify-content: flex-start; padding: 8px 12px; border-bottom: 1px solid var(--color-border); height: 52px; }
+.inspector-bar { width: 100%; justify-content: flex-start; padding: 8px 12px; border-bottom: 1px solid var(--color-border); height: 52px; overflow-x: auto; }
 .inspector-bar [role=tab] { flex: none; padding: 4px 12px; }
 .inspector-content { display: grid; min-height: 300px; min-width: 0; }
 .editor { margin: 12px; padding: 16px; display: grid; gap: 12px; background: var(--color-muted); border-radius: 8px; }
@@ -104,3 +104,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .story-split-patch { background: var(--color-muted); font: 12px/1.5 monospace; overflow-wrap: anywhere; }
 .split-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .split-row > span, .split-header { white-space: pre-wrap; padding: 0 4px; }
+
+.checkpoint-entry { padding: .75rem 0; border-bottom: 1px solid var(--color-border); overflow-wrap: anywhere; }
+.checkpoint-entry .actions { flex-wrap: wrap; margin-top: .4rem; }
+.checkpoint-dialog { margin: 8px 0 0; overflow-wrap: anywhere; }

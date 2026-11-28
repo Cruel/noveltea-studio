@@ -12,9 +12,9 @@ const catalog: Catalog = {
   files: [{ path: 'milestones/one.md', size: 100 }, { path: 'authored-content/text.md', size: 150, wordCount: 42 }], diagnostics: [], readiness: { foundation: 'passed' }, approvedReadiness: {},
   totalWordCount: 42, routes: [{ id: 'route', wordCount: 42, totalMinutes: 3 }], commits: [], stagedPaths: [], verifiedPaths: [], milestoneIds: [],
 }
-test('Story inspector has three tabs and Outline groups native records and activity', () => {
+test('Story inspector has four tabs and Outline groups native records and activity', () => {
   const html = renderToStaticMarkup(<Inspector />)
-  for (const tab of ['Outline', 'Explorer', 'Diff']) assert.match(html, new RegExp(tab))
+  for (const tab of ['Outline', 'Explorer', 'Diff', 'Timeline']) assert.match(html, new RegExp(tab))
   const activity = applyInspectorEvent({ milestoneIds: ['milestone.one'] }, {
     type: 'draft_snapshotted', ownerId: 'owner', threadId: 'thread', draftSha: 'draft', changedPaths: ['authored-content/text.md'],
   })
