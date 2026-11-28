@@ -20,8 +20,16 @@ _Avoid_: Job run, task run
 **Thread fork**:
 A new Thread descended from an exact verified checkpoint in another Thread, preserving visible ancestry while evolving independently.
 
+**Checkpoint**:
+A verified snapshot of Story content and Turn execution state that a Thread can inspect, rewind to, or fork from.
+_Avoid_: Savepoint, snapshot receipt
+
 **Creative mode**:
 A policy governing how much creative initiative an agent takes and when it asks for author input; a Thread has a default mode that individual requests may override.
+
+**Role profile**:
+A user-configured model and thinking-level profile assigned to one or more execution scopes (such as planning, authoring, or Editorial review) and overridable per Thread.
+_Avoid_: Hardcoded preset, model tier
 
 ### Authoring & Review
 
