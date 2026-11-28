@@ -20,7 +20,10 @@ export interface Steering {
 export interface SteeringStore {
   enqueue(input: SteeringInput): Promise<Steering>;
   listPending(key: ThreadKey): Promise<readonly Steering[]>;
-  drainPending(key: ThreadKey): Promise<readonly Steering[]>;
+  /** Atomically mark pending items delivered and associate them with one unacknowledged batch. */
+  drainPending(key: ThreadKey, deliveryId: string): Promise<readonly Steering[]>;
+  /** Atomically acknowledge the checkpointed batch, or restore any other unacknowledged batch to pending. Idempotent. */
+  settleDelivery(key: ThreadKey, checkpointedDeliveryId: string | null): Promise<void>;
   requeue(key: ThreadKey, items: readonly Steering[]): Promise<void>;
 }
 
@@ -38,8 +41,11 @@ export class TurnActivity<TState = unknown> {
   constructor(readonly steering: SteeringAccess, readonly resuming = false) {}
 }
 
+type QueueEntry = { id: string; message: string; status: Steering["status"] };
+
 class SteeringQueue {
-  #pending: { id: string; message: string; status: Steering["status"] }[] = [];
+  #pending: QueueEntry[] = [];
+  #delivery: { id: string; items: QueueEntry[] } | null = null;
 
   enqueue(message: string): Steering {
     const entry = { id: randomUUID(), message, status: "pending" as Steering["status"] };
@@ -51,14 +57,28 @@ class SteeringQueue {
     return this.#pending.map(({ id, message, status }) => ({ id, message, status }));
   }
 
-  drain(): Steering[] {
+  drain(deliveryId: string): Steering[] {
+    if (this.#delivery) throw new Error("Settle the previous Steering delivery before draining.");
     const entries = this.#pending.splice(0);
     for (const entry of entries) entry.status = "delivered";
+    if (entries.length) this.#delivery = { id: deliveryId, items: entries };
     return entries;
   }
 
+  settle(deliveryId: string | null) {
+    const delivery = this.#delivery;
+    if (!delivery) return;
+    if (delivery.id === deliveryId) this.#delivery = null;
+    else this.requeue(delivery.items);
+  }
+
   requeue(items: readonly Steering[]) {
-    const entries = items as { id: string; message: string; status: Steering["status"] }[];
+    const ids = new Set(items.map(({ id }) => id));
+    const entries = (this.#delivery?.items ?? []).filter(({ id }) => ids.has(id));
+    if (this.#delivery) {
+      this.#delivery.items = this.#delivery.items.filter(({ id }) => !ids.has(id));
+      if (!this.#delivery.items.length) this.#delivery = null;
+    }
     for (const entry of entries) entry.status = "pending";
     this.#pending = [...entries, ...this.#pending];
   }
@@ -94,8 +114,12 @@ export class InMemorySteeringStore implements SteeringStore {
     return this.#queues.get(this.#key(key))?.pending() ?? [];
   }
 
-  async drainPending(key: ThreadKey): Promise<readonly Steering[]> {
-    return this.#queues.get(this.#key(key))?.drain() ?? [];
+  async drainPending(key: ThreadKey, deliveryId: string): Promise<readonly Steering[]> {
+    return this.#queues.get(this.#key(key))?.drain(deliveryId) ?? [];
+  }
+
+  async settleDelivery(key: ThreadKey, checkpointedDeliveryId: string | null): Promise<void> {
+    this.#queues.get(this.#key(key))?.settle(checkpointedDeliveryId);
   }
 
   async requeue(key: ThreadKey, items: readonly Steering[]): Promise<void> {
@@ -130,13 +154,19 @@ export class SteeringAccess {
     return this.store.listPending(this.key);
   }
 
-  async deliver<T>(plan: (messages: readonly string[]) => Promise<T | undefined>): Promise<T | undefined> {
+  async settle(checkpointedDeliveryId: string | null): Promise<void> {
+    await this.store.settleDelivery(this.key, checkpointedDeliveryId);
+  }
+
+  async deliver<T>(plan: (messages: readonly string[]) => Promise<T | undefined>):
+    Promise<{ result: T | undefined; deliveryId: string | null }> {
     await Promise.allSettled(this.#writes);
-    const entries = await this.store.drainPending(this.key);
+    const deliveryId = randomUUID();
+    const entries = await this.store.drainPending(this.key, deliveryId);
     let result: T | undefined;
     try {
       result = await plan(entries.map(({ message }) => message));
-      return result;
+      return { result, deliveryId: result !== undefined && entries.length ? deliveryId : null };
     } finally {
       if (result === undefined && entries.length) {
         await this.store.requeue(this.key, entries);

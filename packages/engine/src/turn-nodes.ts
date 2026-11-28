@@ -174,12 +174,14 @@ export function createTurnNodes(
     };
   }
 
-  async function intakeAndPlan(state: TurnState, context: NodeContext) {
+  async function intakeAndPlan(state: typeof GraphState.State, context: NodeContext) {
     const { activity } = context;
     const steering = activity?.steering ?? new SteeringAccess(
       { ownerId: state.ownerId, threadId: state.threadId }, options.steeringStore ?? new InMemorySteeringStore(),
     );
-    return steering.deliver((messages) => planAtBoundary(state, context, messages, steering));
+    await steering.settle(state.steeringDeliveryId ?? null);
+    const { result, deliveryId } = await steering.deliver((messages) => planAtBoundary(state, context, messages, steering));
+    return result === undefined ? undefined : { ...result, steeringDeliveryId: deliveryId };
   }
 
   async function awaitAuthor(state: typeof GraphState.State, config: LangGraphRunnableConfig) {

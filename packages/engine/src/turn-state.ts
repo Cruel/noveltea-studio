@@ -94,6 +94,9 @@ export type StartTurnInput = z.input<typeof startTurnSchema>;
 export const TurnInput = Annotation.Root({ turn: Annotation<StartTurnInput | null>() });
 export const GraphState = Annotation.Root({
   ...Turn.spec, ...TurnInput.spec, continueAt: Annotation<WorkNode | null>(),
+  // Cross-store acknowledgement of the most recent successful planner delivery.
+  // Steering content and status remain exclusively owned by SteeringStore.
+  steeringDeliveryId: Annotation<string | null>(),
   completedLenses: Annotation<Partial<Record<ReviewLens, ReviewFeedback>>>(),
   lensResults: Annotation<LensResult[], LensResult[] | null>({
     reducer: (results, update) => update === null ? [] : [...results, ...update],

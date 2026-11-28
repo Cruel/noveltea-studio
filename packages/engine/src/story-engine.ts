@@ -301,6 +301,11 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
     };
   }
 
+  async #settleSteering(thread_id: string, key: ThreadKey): Promise<void> {
+    const latest = await this.graph.getState({ configurable: { thread_id } });
+    await this.#steeringStore.settleDelivery(key, latest.values?.steeringDeliveryId ?? null);
+  }
+
   async #invoke(thread_id: string,
     input: typeof TurnInput.State | Command<unknown, Partial<typeof GraphState.State>, Destination> | null,
     traceMeta: TracedTurnRequest,
@@ -313,6 +318,7 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
     this.#activities.set(thread_id, activity);
     emitTurnEvent(this.#options.onEvent, traceMeta, { type: "turn_started", kind: traceMeta.kind });
     try {
+      await this.#settleSteering(thread_id, key);
       const config = this.#invokeConfig(thread_id, checkpoint_id);
       const state = await traceTurnInvoke(this.#options.tracing, traceMeta, async () => {
         let current = await this.graph.invoke(input, config);
@@ -325,6 +331,7 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
         return current;
       });
       activity.accepting = false;
+      await this.#settleSteering(thread_id, key);
       if (!state.pendingAuthorPrompt) this.#defaultSteeringStore?.clear(key);
       emitTurnEvent(this.#options.onEvent, traceMeta, {
         type: "turn_settled", status: state.cancelled ? "cancelled" : state.pendingAuthorPrompt ? "paused" : "completed",
@@ -477,6 +484,7 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
           const latest = await this.graph.getState({ configurable: { thread_id: key } });
           if (latest.config?.configurable?.checkpoint_id !== checkpointId) {
             // Forking a superseded await_author checkpoint clears prior __resume__ pending writes.
+            await this.#settleSteering(key, { ownerId, threadId });
             const forked = await this.graph.updateState(snapshot.config, null);
             resumeCheckpointId = forked.configurable?.checkpoint_id ?? checkpointId;
           }

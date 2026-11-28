@@ -154,7 +154,7 @@ export function createTurnRuntime(
 
   function atBoundary(
     name: WorkNode,
-    run: (state: typeof GraphState.State, context: NodeContext) => Promise<Partial<TurnState> | undefined>,
+    run: (state: typeof GraphState.State, context: NodeContext) => Promise<Partial<typeof GraphState.State> | undefined>,
     route: (state: typeof GraphState.State, activity: TurnActivity<TurnState> | undefined, previous: TurnState,
       context: NodeContext) => Destination | Send<"independent_review", LensJob>[],
   ) {
@@ -194,7 +194,7 @@ export function createTurnRuntime(
       }
 
       const timer = startWallTimer(deadline, remaining.maxWallTimeMs);
-      let result: Partial<TurnState> | undefined;
+      let result: Partial<typeof GraphState.State> | undefined;
       try {
         result = await run(state, context);
       } catch (error) {

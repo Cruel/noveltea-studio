@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { fileSteeringStore } from "./steering-test-store.js";
 import {
   ACTIVE_NOVELTEA_SKILLS, StoryEngine, runNovelteaNarrative,
   type PiRunRequest, type PiRunResult, type PiRuntimeProvider, type QuestionSetResponseInput, type ThreadInspection, type UnitDispatch,
@@ -3083,39 +3084,9 @@ for (const backend of ["MemorySaver", "SqliteSaver", "PostgresSaver"] as const) 
 
 test("custom async Steering store requeues a failed planner and delivers across engine restarts", async (t) => {
   const f = await fixture(t);
-  type Steering = import("../src/index.js").Steering;
-  type SteeringStore = import("../src/index.js").SteeringStore;
   const path = join(dirname(f.storyRoot), "steering.json");
   await writeFile(path, "[]");
-  const readEntries = async (): Promise<Steering[]> => JSON.parse(await readFile(path, "utf8"));
-  const saveEntries = (entries: Steering[]) => writeFile(path, JSON.stringify(entries));
-  const keys: string[] = [];
-  const makeStore = (): SteeringStore => ({
-    async enqueue(input) {
-      keys.push(JSON.stringify([input.ownerId, input.threadId]));
-      const item = { id: "steer-1", message: input.message, status: "pending" } as const;
-      await saveEntries([...await readEntries(), item]);
-      return item;
-    },
-    async listPending(key) {
-      assert.deepEqual(key, { ownerId: turn.ownerId, threadId: turn.threadId });
-      return (await readEntries()).filter((item) => item.status === "pending");
-    },
-    async drainPending(key) {
-      assert.deepEqual(key, { ownerId: turn.ownerId, threadId: turn.threadId });
-      const entries = await readEntries();
-      const pending = entries.filter((item) => item.status === "pending");
-      await saveEntries(entries.map((item) => ({ ...item, status: "delivered" })));
-      return pending;
-    },
-    async requeue(key, items) {
-      assert.equal(key.threadId, turn.threadId);
-      const ids = new Set(items.map(({ id }) => id));
-      await saveEntries((await readEntries()).map((item) =>
-        ids.has(item.id) ? { ...item, status: "pending" } : item));
-    },
-  });
-  const store = makeStore();
+  const { store, read: readEntries } = fileSteeringStore(path, turn);
   const message = "Keep the harbor quiet.";
   const engine: StoryEngine<typeof store> = new StoryEngine({ ...f, roles, steeringStore: store,
     runtime: scripted(dispatch(turn.objective), async (request) => {
@@ -3124,15 +3095,15 @@ test("custom async Steering store requeues a failed planner and delivers across 
       await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
     }, async (request) => {
       assert.match(request.prompt, /Keep the harbor quiet/);
-      assert.equal((await readEntries()).find(({ id }) => id === "steer-1")?.status, "delivered");
+      assert.equal((await readEntries())[0]?.status, "delivered");
       throw new Error("Planner interrupted");
     }),
   });
   try {
     await assert.rejects(engine.startTurn({ ...turn, storyRoot: f.storyRoot }), /Planner interrupted/);
-    assert.equal((await readEntries()).find(({ id }) => id === "steer-1")?.status, "pending");
+    assert.equal((await readEntries())[0]?.status, "pending");
   } finally { engine.close(); }
-  const reopened = new StoryEngine({ ...f, roles, steeringStore: makeStore(),
+  const reopened = new StoryEngine({ ...f, roles, steeringStore: fileSteeringStore(path, turn).store,
     runtime: scripted(async (request) => {
       assert.match(request.prompt, /Keep the harbor quiet/);
       await complete(request);
@@ -3141,9 +3112,9 @@ test("custom async Steering store requeues a failed planner and delivers across 
   t.after(() => reopened.close());
   assert.equal((await reopened.inspectThread(turn))?.pendingSteering[0]?.message, message);
   await reopened.resumeTurn(turn);
-  assert.equal((await readEntries()).find(({ id }) => id === "steer-1")?.status, "delivered");
+  assert.equal((await readEntries())[0]?.status, "delivered");
   assert.deepEqual((await reopened.inspectThread(turn))?.pendingSteering, []);
-  assert.deepEqual(keys, [JSON.stringify([turn.ownerId, turn.threadId])]);
+  assert.equal((await readEntries())[0]?.deliveryId, null);
 });
 
 test("injected backend, hierarchical Role profiles and typed events cover a full reviewed Turn", async (t) => {
@@ -3233,3 +3204,94 @@ test("injected backend, hierarchical Role profiles and typed events cover a full
   assert.equal(events.filter((event) => event.type === "usage_updated").reduce((sum, event) => sum + event.delta.tokens, 0), result.usage.tokens);
   assert.equal(events.filter((event) => event.type === "node_started").length, events.filter((event) => event.type === "node_completed").length);
 });
+
+for (const crashAt of ["planner", "following-author", "settlement"] as const) {
+  test(`durable Steering recovers after SIGKILL during ${crashAt}`, async (t) => {
+    const f = await fixture(t);
+    const path = join(dirname(f.storyRoot), "steering-crash.json");
+    await writeFile(path, "[]");
+    const { store, read } = fileSteeringStore(path, turn);
+    const message = "Rename the harbor to the quay.";
+    const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      import assert from "node:assert/strict";
+      import { StoryEngine } from "./src/index.ts";
+      import { fileSteeringStore } from "./test/steering-test-store.ts";
+      const { f, path, turn, roles, crashAt, message } = JSON.parse(process.argv[1]);
+      const { store, read } = fileSteeringStore(path, turn);
+      if (crashAt === "settlement") {
+        const settle = store.settleDelivery.bind(store);
+        store.settleDelivery = async (key, deliveryId) => {
+          if (deliveryId && (await read())[0]?.deliveryId === deliveryId) {
+            process.kill(process.pid, "SIGKILL");
+          }
+          return settle(key, deliveryId);
+        };
+      }
+      let planner = 0, author = 0;
+      async function tool(req, name, args = {}) {
+        const match = req.tools.find(t => t.name === name);
+        assert.ok(match);
+        await match.execute("scripted", args, undefined, undefined, {});
+      }
+      const engine = new StoryEngine({ ...f, roles, steeringStore: store, runtime: {
+        async run(req) {
+          if (req.role === "planner") {
+            if (planner++ === 0) {
+              await tool(req, "dispatch_units", { units: [{ objective: "Fix typo", skills: ["nt-narrative-composition"], review: "trivial" }] });
+            } else {
+              assert.match(req.prompt, /Rename the harbor to the quay/);
+              const item = (await read())[0];
+              assert.equal(item.status, "delivered");
+              assert.ok(item.deliveryId);
+              if (crashAt === "planner") process.kill(process.pid, "SIGKILL");
+              if (crashAt === "settlement") await tool(req, "complete_turn");
+              else await tool(req, "dispatch_units", { units: [{ objective: "Rename harbor", skills: ["nt-narrative-composition"], review: "trivial" }] });
+            }
+          } else if (author++ === 0) {
+            await engine.queueSteering({ ...turn, message });
+            await tool(req, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+          } else {
+            assert.equal(crashAt, "following-author");
+            process.kill(process.pid, "SIGKILL");
+          }
+          return { tokens: 7, costUsd: 1 };
+        },
+      } });
+      await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+      throw new Error("Expected abrupt process termination");
+    `, JSON.stringify({ f: { storyRoot: f.storyRoot, skillsDir: f.skillsDir, checkpointPath: f.checkpointPath },
+      path, turn, roles, crashAt, message })], {
+      cwd: process.cwd(), encoding: "utf8", timeout: 30_000,
+    });
+    assert.equal(child.signal, "SIGKILL", child.stderr);
+    assert.equal(child.status, null);
+    const before = (await read())[0]!;
+    assert.equal(before.status, "delivered");
+    assert.ok(before.deliveryId);
+    const edit = async (request: PiRunRequest) => {
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbor", newText: "quay" });
+    };
+    const noDuplicate = async (request: PiRunRequest) => {
+      assert.doesNotMatch(request.prompt, /Rename the harbor to the quay/);
+      await complete(request);
+    };
+    const runtime = crashAt === "planner"
+      ? scripted(async (request) => {
+        assert.match(request.prompt, /Rename the harbor to the quay/);
+        assert.notEqual((await read())[0]?.deliveryId, before.deliveryId);
+        await dispatch("Rename harbor")(request);
+      }, edit, noDuplicate)
+      : crashAt === "following-author" ? scripted(edit, noDuplicate) : scripted(noDuplicate);
+    const reopened = new StoryEngine({ ...f, roles, steeringStore: store, runtime });
+    t.after(() => reopened.close());
+    assert.equal((await reopened.inspectThread(turn))?.status, crashAt === "settlement" ? "completed" : "interrupted");
+    const result = crashAt === "settlement"
+      ? await reopened.startTurn({ ...turn, storyRoot: f.storyRoot, objective: "New independent Turn" })
+      : await reopened.resumeTurn(turn);
+    assert.equal(result.pendingAuthorPrompt, null);
+    assert.match(f.git("show", `${result.commitSha}:characters/mara.md`),
+      crashAt === "settlement" ? /Mara watches the harbor/ : /Mara watches the quay/);
+    assert.deepEqual(await read(), [{ ...before, deliveryId: null }]);
+    assert.deepEqual((await reopened.inspectThread(turn))?.pendingSteering, []);
+  });
+}
