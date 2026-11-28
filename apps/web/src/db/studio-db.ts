@@ -49,6 +49,7 @@ export interface Threads {
 export interface ThreadSteering {
   createdAt: string;
   deliveredAt: string | null;
+  deliveryId: string | null;
   id: string;
   message: string;
   ownerId: string;

@@ -75,8 +75,17 @@ const initial: Migration = {
   },
 }
 
+const steeringDelivery: Migration = {
+  async up(db) {
+    await db.schema.alterTable('threadSteering').addColumn('deliveryId', 'text').execute()
+  },
+  async down(db) {
+    await db.schema.alterTable('threadSteering').dropColumn('deliveryId').execute()
+  },
+}
+
 export async function migrateDatabase(db: Kysely<any>) {
-  const migrator = new Migrator({ db, provider: { async getMigrations() { return { '0001_initial': initial } } } })
+  const migrator = new Migrator({ db, provider: { async getMigrations() { return { '0001_initial': initial, '0002_steering_delivery': steeringDelivery } } } })
   const result = await migrator.migrateToLatest()
   if (result.error) throw result.error
 }

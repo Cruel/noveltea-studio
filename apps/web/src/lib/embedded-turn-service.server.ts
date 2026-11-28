@@ -1,0 +1,211 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import { StoryEngine, parseResumeResponse, type StoryEngineOptions, type ThreadInspection, type ThreadKey, type ResumeTurnInput } from '@noveltea/engine'
+import type { StudioStore } from '../db/studio-store'
+import type { KyselySteeringStore } from '../db/steering-store'
+import type { StoryRepoManager } from './story-repo.server'
+import type { SettingsService } from './settings.server'
+import { budgetSchema } from './settings'
+import type { ForkRequest, ServiceEvent, StartRequest, TurnService } from './turn-service'
+
+const keyOf = (key: ThreadKey) => JSON.stringify([key.ownerId, key.threadId])
+const messageId = (key: ThreadKey, checkpointId: string, status: string) =>
+  createHash('sha256').update(JSON.stringify([keyOf(key), checkpointId, status])).digest('hex')
+
+export class EmbeddedTurnService implements TurnService {
+  private readonly engine: StoryEngine<KyselySteeringStore>
+  private readonly running = new Set<string>()
+  private readonly listeners = new Map<string, Set<(event: ServiceEvent) => void>>()
+
+  constructor(private readonly store: StudioStore, private readonly repos: StoryRepoManager,
+    private readonly settingsService: Pick<SettingsService, 'resolve'>,
+    options: StoryEngineOptions<KyselySteeringStore> & { steeringStore: KyselySteeringStore }) {
+    this.engine = new StoryEngine<KyselySteeringStore>({
+      ...options,
+      resolveRoleProfiles: async key => (await this.settings(key)).roleProfiles,
+      onEvent: event => this.emit(event),
+    })
+  }
+
+  private settings(key: ThreadKey) {
+    return this.settingsService.resolve(key.ownerId, key.threadId)
+  }
+
+  private emit(event: ServiceEvent) {
+    for (const listener of this.listeners.get(keyOf(event)) ?? []) {
+      try { listener(event) } catch { /* Disconnecting clients never interrupt a Turn. */ }
+    }
+  }
+
+  private changed(key: ThreadKey) { this.emit({ ...key, type: 'thread_changed' }) }
+
+  async subscribeEvents(key: ThreadKey, listener: (event: ServiceEvent) => void) {
+    await this.store.getThread(key.ownerId, key.threadId)
+    const id = keyOf(key)
+    const listeners = this.listeners.get(id) ?? new Set()
+    listeners.add(listener)
+    this.listeners.set(id, listeners)
+    return () => {
+      listeners.delete(listener)
+      if (!listeners.size) this.listeners.delete(id)
+    }
+  }
+
+  private async append(key: ThreadKey, kind: 'author_prompt' | 'author_response' | 'steering' | 'system_notice', body: string, payload?: unknown) {
+    await this.store.appendMessage(key.ownerId, {
+      id: randomUUID(), threadId: key.threadId, kind, body,
+      payloadJson: payload === undefined ? null : JSON.stringify(payload), commitSha: null,
+    })
+    this.changed(key)
+  }
+
+  private async summarize(key: ThreadKey, inspection: ThreadInspection | null) {
+    if (!inspection?.checkpointId || inspection.status === 'active') return
+    const { checkpointId, status, commitSha, usage } = inspection
+    await this.store.appendSummary(key.ownerId, {
+      id: messageId(key, checkpointId, status), threadId: key.threadId, kind: 'turn_summary',
+      body: 'Turn ' + status + (status === 'completed' ? ' · ' + commitSha.slice(0, 8) : ''),
+      payloadJson: JSON.stringify({ status, usage }), commitSha,
+    })
+  }
+
+  private async launch(key: ThreadKey, prepare: () => Promise<() => Promise<unknown>>) {
+    const id = keyOf(key)
+    if (this.running.has(id)) throw new Error('A Turn is already running for this Thread')
+    this.running.add(id)
+    try {
+      const run = await prepare()
+      // The service owns this invocation, not the lifetime of an HTTP request.
+      void (async () => {
+        try {
+          await run()
+        } catch (error) {
+          await this.append(key, 'system_notice', error instanceof Error ? error.message : 'Turn failed')
+        } finally {
+          try {
+            await this.summarize(key, await this.engine.inspectThread({ ...key, historyLimit: 1 }))
+          } finally {
+            this.running.delete(id)
+            this.changed(key)
+          }
+        }
+      })().catch(error => console.error('Turn settlement failed', error))
+    } catch (error) {
+      this.running.delete(id)
+      this.changed(key)
+      throw error
+    }
+    this.changed(key)
+  }
+
+  async startTurn(input: StartRequest) {
+    const { ownerId, threadId } = input
+    const key = { ownerId, threadId }
+    const objective = z.string().trim().min(1).max(100_000).parse(input.objective)
+    await this.launch(key, async () => {
+      const { thread, storyRoot } = await this.repos.resolveThread(ownerId, threadId)
+      if (thread.archivedAt) throw new Error('Thread is archived')
+      const previous = await this.engine.inspectThread({ ...key, historyLimit: 1 })
+      if (previous && !['completed', 'cancelled'].includes(previous.status)) throw new Error('Resume the unfinished Turn first')
+      if (previous?.checkpointId !== thread.forkedFromCheckpointId) await this.summarize(key, previous)
+      const settings = await this.settings(key)
+      const mode = z.enum(['collaborative', 'autonomous']).parse(input.mode ?? settings.mode)
+      const limits = budgetSchema.parse({ ...settings.budget, ...input.budget })
+      await this.append(key, 'author_prompt', objective, { mode })
+      return () => this.engine.startTurn({ ...key, objective, mode, storyRoot, budget: limits })
+    })
+  }
+
+  async resumeTurn(input: ResumeTurnInput) {
+    const key = { ownerId: input.ownerId, threadId: input.threadId }
+    await this.launch(key, async () => {
+      const { thread } = await this.repos.resolveThread(key.ownerId, key.threadId)
+      if (thread.archivedAt) throw new Error('Thread is archived')
+      const previous = await this.engine.inspectThread({ ...key, historyLimit: 1 })
+      if (!previous || !['paused', 'interrupted'].includes(previous.status)) throw new Error('No resumable Turn')
+      if (previous?.checkpointId !== thread.forkedFromCheckpointId) await this.summarize(key, previous)
+      if (input.checkpointId && input.checkpointId !== previous.checkpointId) throw new Error('The Thread checkpoint changed; reload before responding')
+      const response = parseResumeResponse(previous.pendingAuthorPrompt, input.response)
+      await this.settings(key)
+      if (response) await this.append(key, 'author_response', 'Author response', response)
+      return () => this.engine.resumeTurn({ ...input, response })
+    })
+  }
+
+  async queueSteering(input: ThreadKey & { message: string }) {
+    await this.store.getThread(input.ownerId, input.threadId)
+    // The engine's accepting activity is authoritative; it rejects late or idle Steering.
+    const entry = await this.engine.queueSteering(input)
+    await this.append(input, 'steering', entry.message)
+    return entry
+  }
+
+  async requestPause(key: ThreadKey) {
+    await this.store.getThread(key.ownerId, key.threadId)
+    const accepted = this.engine.requestPause(key)
+    if (accepted) this.changed(key)
+    return accepted
+  }
+
+  async cancelTurn(key: ThreadKey) {
+    await this.store.getThread(key.ownerId, key.threadId)
+    if (this.running.has(keyOf(key))) return this.engine.cancelTurn(key)
+    const view = await this.engine.inspectThread({ ...key, historyLimit: 1 })
+    if (!view || !['paused', 'interrupted'].includes(view.status)) return false
+    await this.launch(key, async () => () => this.engine.cancelTurn(key))
+    return true
+  }
+
+  async inspectThread(key: ThreadKey) {
+    const thread = await this.store.getThread(key.ownerId, key.threadId)
+    const busy = this.running.has(keyOf(key))
+    const inspection = await this.engine.inspectThread({ ...key, historyLimit: 1 })
+    if (!busy && inspection?.checkpointId && inspection.checkpointId !== thread.forkedFromCheckpointId) {
+      const id = messageId(key, inspection.checkpointId, inspection.status)
+      if (!(await this.store.listMessages(key.ownerId, key.threadId)).some(message => message.id === id)) {
+        await this.summarize(key, inspection)
+      }
+    }
+    return { inspection, messages: await this.store.listMessages(key.ownerId, key.threadId),
+      defaultMode: z.enum(['collaborative', 'autonomous']).parse(thread.defaultMode), busy }
+  }
+
+  private async idleMutation(key: ThreadKey, mutate: () => Promise<unknown>) {
+    const id = keyOf(key)
+    if (this.running.has(id)) throw new Error('A Turn is already running for this Thread')
+    this.running.add(id)
+    try {
+      const inspection = await this.engine.inspectThread({ ...key, historyLimit: 1 })
+      if (inspection && ['active', 'paused', 'interrupted'].includes(inspection.status)) {
+        throw new Error('Settle or cancel the unfinished Turn first')
+      }
+      await mutate()
+    } finally {
+      this.running.delete(id)
+      this.changed(key)
+    }
+  }
+
+  async archiveThread(key: ThreadKey) {
+    await this.store.getThread(key.ownerId, key.threadId)
+    await this.idleMutation(key, () => this.repos.archiveThread(key.ownerId, key.threadId))
+  }
+
+  async deleteThread(key: ThreadKey) {
+    await this.store.getThread(key.ownerId, key.threadId)
+    await this.idleMutation(key, () => this.repos.deleteThread(key.ownerId, key.threadId))
+  }
+
+  async forkThread(input: ForkRequest) {
+    const source = await this.store.getThread(input.ownerId, input.threadId)
+    const { storyRoot, ...target } = await this.repos.prepareFork(input.ownerId, input.threadId, input.title)
+    const result = await this.engine.forkThread({
+      ownerId: input.ownerId, sourceThreadId: input.threadId, targetThreadId: target.id,
+      targetStoryRoot: storyRoot, targetBranch: target.branchName, checkpointId: input.checkpointId,
+    })
+    await this.store.createThread(input.ownerId, { ...target, parentThreadId: source.id,
+      forkedFromCheckpointId: result.sourceCheckpointId, forkedFromCommitSha: result.commitSha,
+      defaultMode: source.defaultMode, roleOverridesJson: source.roleOverridesJson, budgetOverridesJson: source.budgetOverridesJson })
+    return { threadId: target.id }
+  }
+}

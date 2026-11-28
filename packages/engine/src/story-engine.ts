@@ -41,6 +41,13 @@ export interface ResumeTurnInput extends ThreadKey {
   readonly checkpointId?: string;
 }
 
+export function parseResumeResponse(prompt: AuthorPrompt | TurnPausePrompt | null, input: unknown) {
+  if (prompt?.kind === "turn_pause") return continueTurnSchema.parse(input ?? { kind: "continue" });
+  if (prompt) return parseAuthorResponse(prompt, input);
+  if (input !== undefined) throw new Error("Thread is not waiting for an author response.");
+  return undefined;
+}
+
 export type ThreadStatus = "active" | "paused" | "interrupted" | "completed" | "cancelled";
 
 export interface InspectThreadInput extends ThreadKey {
@@ -79,8 +86,10 @@ export interface ThreadInspection {
   readonly draftSha: string | null;
   readonly plan: readonly PlanUnit[];
   readonly activeUnits: readonly (UnitDispatch & { draftStep: string })[];
+  readonly activeNodes: readonly string[];
   readonly pendingAuthorPrompt: AuthorPrompt | TurnPausePrompt | null;
   readonly reviewerFeedback: readonly ReviewFeedback[];
+  readonly reviewRound: number;
   readonly validationFeedback: ValidationFeedback | null;
   readonly usage: TurnUsage;
   readonly budget: TurnBudget;
@@ -192,6 +201,7 @@ export interface StoryEngineOptions<TSteeringStore extends SteeringStore | undef
   readonly checkpointer?: BaseCheckpointSaver;
   readonly roles?: PiRoleConfigs;
   readonly roleProfiles?: RoleProfiles;
+  readonly resolveRoleProfiles?: (key: ThreadKey) => RoleProfiles | Promise<RoleProfiles>;
   readonly workspaceBackendFactory?: WorkspaceBackendFactory;
   readonly onEvent?: TurnEventListener;
   readonly steeringStore?: TSteeringStore;
@@ -221,6 +231,9 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: BaseCheckpo
       const lens = "lens" in input ? { lens: input.lens } : {};
       const emit = (outcome: "completed" | "interrupted" | "failed") =>
         emitTurnEvent(options.onEvent, key, { type: "node_completed", node, ...lens, outcome });
+      const activity = activities.get(threadCheckpointKey(key.ownerId, key.threadId));
+      const nodeKey = lens.lens ? node + ":" + lens.lens : node;
+      activity?.activeNodes.add(nodeKey);
       emitTurnEvent(options.onEvent, key, { type: "node_started", node, ...lens });
       try {
         const result = await run(input, config);
@@ -233,6 +246,8 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: BaseCheckpo
       } catch (error) {
         emit(isGraphInterrupt(error) ? "interrupted" : "failed");
         throw error;
+      } finally {
+        activity?.activeNodes.delete(nodeKey);
       }
     };
   }
@@ -313,7 +328,8 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
     checkpoint_id?: string): Promise<TurnState> {
     const key = { ownerId: traceMeta.ownerId, threadId: traceMeta.threadId };
     const steering = new SteeringAccess(key, this.#steeringStore, this.#defaultSteeringStore);
-    const activity = new TurnActivity<TurnState>(steering, traceMeta.kind !== "start");
+    const activity = new TurnActivity<TurnState>(steering, traceMeta.kind !== "start",
+      cancel ? undefined : await this.#options.resolveRoleProfiles?.(key));
     if (cancel) activity.controller.abort();
     this.#activities.set(thread_id, activity);
     emitTurnEvent(this.#options.onEvent, traceMeta, { type: "turn_started", kind: traceMeta.kind });
@@ -476,9 +492,7 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
       if (snapshot.next.includes("await_author")) {
         const prompt = snapshot.values?.pendingAuthorPrompt ?? null;
         if (!prompt) return null;
-        const response = prompt.kind === "turn_pause"
-          ? continueTurnSchema.parse(input.response ?? { kind: "continue" })
-          : parseAuthorResponse(prompt, input.response);
+        const response = parseResumeResponse(prompt, input.response);
         let resumeCheckpointId = checkpointId;
         if (checkpointId) {
           const latest = await this.graph.getState({ configurable: { thread_id: key } });
@@ -574,7 +588,9 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
       draftSha: sourceState.draftSha ?? null,
       plan: cloneUnits(sourceState.plan ?? []),
       activeUnits: cloneUnits(sourceState.activeUnits ?? []),
+      activeNodes: [...(liveActivity?.activeNodes ?? [])],
       pendingAuthorPrompt: sourceState.pendingAuthorPrompt ? structuredClone(sourceState.pendingAuthorPrompt) : null,
+      reviewRound: sourceState.reviewRound ?? 0,
       reviewerFeedback: (sourceState.reviewerFeedback ?? []).map((review) => ({
         ...review,
         blockers: [...review.blockers],

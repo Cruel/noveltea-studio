@@ -24,12 +24,15 @@ Kysely owns application records only. LangGraph execution state, Pi conversation
 
 Managed Stories start with an empty initial commit on `main`; both managed and connected Stories receive an initial Main Thread. Connect a local repository by its absolute Git root and optionally provide a committed Story subdirectory (e.g. `story`). New Threads branch from the repository's committed HEAD, never from dirty files in the primary checkout. Each Thread has its own linked worktree. Archiving hides the Thread but preserves it. Deletion removes the linked worktree and cascades message/steering rows; committed branches are retained. Deletion refuses dirty or mismatched worktrees to avoid losing uncommitted work.
 
-The Chat area and Outline/Explorer/Diff tabs are shells for subsequent engine and inspector integration. No Turn execution is implemented here.
-
 ## Role profiles and Turn budgets
 
 Open Settings to choose provider/model and thinking levels discovered from the local Pi configuration. The first available reasoning model seeds two editable profiles; no fixed model IDs are assumed. If Pi has no available credentials, budget settings remain editable and profile seeding is deferred until a model is discovered. Run `pi /login` locally or configure a supported API key, then refresh models.
 
-Each base scope (planner, author, reviewer) must have exactly one assignment; specialized scopes override their base. A Thread can inherit the owner's profiles or maintain its own complete profile set. Individual Thread budget fields inherit the owner value when blank; owner blanks are unlimited, and zero is a valid stopping limit. The Thread header also sets its default Creative mode. TurnService can call `SettingsService.resolve(ownerId, threadId)` for fresh engine inputs at Turn start.
+Each base scope (planner, author, reviewer) must have exactly one assignment; specialized scopes override their base. A Thread can inherit the owner's profiles or maintain its own complete profile set. Individual Thread budget fields inherit the owner value when blank; owner blanks are unlimited, and zero is a valid stopping limit. The Thread header also sets its default Creative mode. TurnService calls `SettingsService.resolve(ownerId, threadId)` for fresh engine inputs at Turn start.
 
 For direct Web-package commands that use the engine, build it first (`pnpm --filter @noveltea/engine build`); the root dev, test, typecheck and build commands handle this automatically.
+## Thread chat and Turn execution
+
+The chat composer starts Collaborative or Autonomous Turns through the embedded asynchronous TurnService. Active Turns continue independently of the HTTP connection; SSE delivers transient progress and reconnects from the latest engine inspection plus the append-only transcript. Active Work units, drafts, prompts and execution history stay in LangGraph, not Kysely. The Outline/Explorer/Diff tabs and detailed author-response cards are subsequent milestone work.
+
+SQLite checkpoints live in a separate `checkpoints.sqlite` under `STUDIO_DATA_DIR`; PostgreSQL checkpoints are in a separate `studio_checkpoints` schema. Pi sessions are stored under `pi-sessions` in the same data directory; the local Pi runtime uses its existing credentials. Configure the native `noveltea` CLI on PATH and install the NovelTea authoring skills before running a Turn.

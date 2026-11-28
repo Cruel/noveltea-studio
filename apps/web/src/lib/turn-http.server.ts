@@ -1,0 +1,72 @@
+import { z } from 'zod'
+import type { ThreadKey } from '@noveltea/engine'
+import type { ServiceEvent, TurnService } from './turn-service'
+
+/** Subscribe before reading the snapshot so no event can fall into a reconnect gap.
+ * Events are transient; clients replace durable state with inspection, not replay deltas.
+ */
+export async function threadEventResponse(service: TurnService, key: ThreadKey, signal: AbortSignal) {
+  const encoder = new TextEncoder()
+  let send: ((event: ServiceEvent) => void) | undefined
+  const buffered: ServiceEvent[] = []
+  const unsubscribe = await service.subscribeEvents(key, event => {
+    if (send) send(event)
+    else buffered.push(event)
+  })
+  let snapshot
+  try { snapshot = await service.inspectThread(key) }
+  catch (error) { unsubscribe(); throw error }
+  let cleanup = () => unsubscribe()
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      let closed = false
+      let timer: ReturnType<typeof setInterval> | undefined
+      cleanup = () => {
+        if (closed) return
+        closed = true
+        clearInterval(timer)
+        signal.removeEventListener('abort', cleanup)
+        unsubscribe()
+        try { controller.close() } catch {}
+      }
+      const write = (value: string) => {
+        if (closed) return
+        // A stalled consumer should reconnect and inspect, not retain an unbounded timeline.
+        if ((controller.desiredSize ?? 0) < -512) { cleanup(); return }
+        try { controller.enqueue(encoder.encode(value)) } catch { cleanup() }
+      }
+      const frame = (name: string, data: unknown) => write('event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n')
+      frame('snapshot', snapshot)
+      send = event => frame('progress', event)
+      for (const event of buffered) send(event)
+      buffered.length = 0
+      if (!closed) {
+        timer = setInterval(() => write(': heartbeat\n\n'), 15_000)
+        signal.addEventListener('abort', cleanup, { once: true })
+        if (signal.aborted) cleanup()
+      }
+    },
+    cancel() { cleanup() },
+  })
+  return new Response(body, { headers: {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    'X-Accel-Buffering': 'no',
+  } })
+}
+
+const startInput = z.strictObject({
+  objective: z.string().trim().min(1).max(100_000), mode: z.enum(['collaborative', 'autonomous']),
+})
+
+export async function threadTurnResponse(service: TurnService, key: ThreadKey, request: Request) {
+  if (request.method === 'GET') return Response.json(await service.inspectThread(key), { headers: { 'Cache-Control': 'no-store' } })
+  const parsed = startInput.safeParse(await request.json().catch(() => null))
+  if (!parsed.success) return new Response('Invalid Turn request', { status: 400 })
+  try {
+    await service.startTurn({ ...key, ...parsed.data })
+    return new Response(null, { status: 202 })
+  } catch (error) {
+    return new Response(error instanceof Error ? error.message : 'Could not start Turn', { status: 409 })
+  }
+}

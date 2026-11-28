@@ -171,7 +171,10 @@ export function SettingsPanel({ threadId, onClose }: { threadId?: string; onClos
     },
     onSuccess: async () => {
       await client.invalidateQueries({ queryKey: threadId ? ['thread-settings', threadId] : ['settings'] })
-      if (threadId) await client.invalidateQueries({ queryKey: ['workspace'] })
+      if (threadId) {
+        await client.invalidateQueries({ queryKey: ['workspace'] })
+        await client.invalidateQueries({ queryKey: ['thread', threadId] })
+      }
       onClose()
     },
   })

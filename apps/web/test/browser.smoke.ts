@@ -54,6 +54,68 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.getByRole('button', { name: 'Create', exact: true }).click()
     await page.getByRole('button', { name: 'My managed Story', exact: true }).waitFor()
     await page.getByRole('button', { name: 'Main', exact: true }).waitFor()
+    // Actual production GET + SSE endpoints must be reachable.
+    await page.getByText('Live', { exact: true }).waitFor()
+    const db = new Database(join(dir, 'data', 'studio.sqlite'), { readonly: true })
+    const threadId = (db.prepare('select id from threads').get() as { id: string }).id
+    db.close()
+    const initial = await page.evaluate(async id => (await fetch('/api/threads/' + id + '/turn')).json(), threadId)
+    assert.deepEqual(initial.messages, [])
+    assert.equal(initial.inspection, null)
+
+    // Component contract: drive the actual React composer while a scripted
+    // transport supplies snapshots/progress. Real engine coverage is separate.
+    const posted: Array<{ objective: string; mode: string }> = []
+    let snapshot = initial
+    let streamConnections = 0
+    const endpoint = '**/api/threads/' + threadId
+    await page.route(endpoint + '/turn', async route => {
+      if (route.request().method() === 'POST') {
+        const request = route.request().postDataJSON()
+        posted.push(request)
+        snapshot = { ...initial, messages: posted.map((prompt, index) => ({
+          id: String(index), threadId, ownerId: 'local-admin', kind: 'author_prompt',
+          body: prompt.objective, createdAt: '2026-01-01T00:00:00Z', commitSha: null, payloadJson: null,
+        })) }
+        await route.fulfill({ status: 202 })
+      } else await route.fulfill({ json: snapshot })
+    })
+    await page.route(endpoint + '/events', async route => {
+      streamConnections++
+      const view = snapshot
+      await route.fulfill({ status: 200, contentType: 'text/event-stream', body:
+        'retry: 100\nevent: snapshot\ndata: ' + JSON.stringify(view) + '\n\n' })
+    })
+    await page.reload()
+    await page.getByLabel('Author prompt').fill('Collaborative prompt')
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await page.getByText('Collaborative prompt', { exact: true }).waitFor()
+    await page.getByLabel('Creative mode').selectOption('autonomous')
+    await page.getByLabel('Author prompt').fill('Autonomous prompt')
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await page.getByText('Autonomous prompt', { exact: true }).waitFor()
+    assert.deepEqual(posted, [
+      { objective: 'Collaborative prompt', mode: 'collaborative' },
+      { objective: 'Autonomous prompt', mode: 'autonomous' },
+    ])
+    const beforeReconnect = streamConnections
+    snapshot = { ...snapshot, busy: true, inspection: {
+      status: 'active', activeNodes: ['author_unit'], activeUnits: [{ objective: 'Live work' }],
+      reviewRound: 2, usage: { calls: 4, tokens: 52, costUsd: 0.04 },
+    } }
+    await page.getByText('Turn running', { exact: true }).waitFor()
+    await page.getByText('Work unit: Live work', { exact: true }).waitFor()
+    await page.getByText('Review round 2', { exact: true }).waitFor()
+    assert.ok(streamConnections > beforeReconnect)
+    assert.equal(await page.getByText('Collaborative prompt', { exact: true }).count(), 1)
+    assert.equal(await page.getByText('Autonomous prompt', { exact: true }).count(), 1)
+    await page.reload()
+    await page.getByText('Turn running', { exact: true }).waitFor()
+    assert.equal(await page.getByText('Autonomous prompt', { exact: true }).count(), 1)
+    await page.unroute(endpoint + '/turn')
+    await page.unroute(endpoint + '/events')
+    await page.reload()
+    await page.getByText('Live', { exact: true }).waitFor()
     // Test actual React controls through their accessible UI and persisted server functions.
     await page.getByRole('button', { name: 'Settings', exact: true }).click()
     await page.getByText('No available Pi models.', { exact: false }).waitFor()

@@ -62,7 +62,7 @@ export function createReviewNode({
   }
 
   function finishReview(state: TurnState, reviewerFeedback: ReviewFeedback[]): Partial<TurnState> {
-    emit(state, { type: "review_completed", feedback: reviewerFeedback });
+    emit(state, { type: "review_completed", reviewRound: state.reviewRound + 1, feedback: reviewerFeedback });
     const unit = state.activeUnits[0]!;
     const update = { reviewerFeedback, reviewRound: state.reviewRound + 1 };
     const blockers = reviewerFeedback.flatMap((review) => review.blockers);

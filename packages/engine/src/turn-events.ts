@@ -15,7 +15,7 @@ export type TurnEvent = ThreadKey & (
   | { type: "draft_snapshotted"; draftSha: string; changedPaths: readonly string[] }
   | { type: "validation_completed"; feedback: ValidationFeedback; needsRepair: boolean }
   | { type: "review_lens_completed"; lens: ReviewLens; feedback: ReviewFeedback }
-  | { type: "review_completed"; feedback: readonly ReviewFeedback[] }
+  | { type: "review_completed"; reviewRound: number; feedback: readonly ReviewFeedback[] }
   | { type: "author_prompt_ready"; prompt: AuthorPrompt | TurnPausePrompt }
   | { type: "checkpoint_committed"; commitSha: string; changedPaths: readonly string[] }
   | { type: "usage_updated"; delta: TurnUsage }

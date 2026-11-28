@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { RoleProfiles } from "./pi-runtime.js";
 import type { BudgetLimit, TurnUsage } from "./turn-budget.js";
 
 export interface ThreadKey {
@@ -35,10 +36,11 @@ export class TurnActivity<TState = unknown> {
   readonly controller = new AbortController();
   pauseRequested = false;
   accepting = true;
+  readonly activeNodes = new Set<string>();
   liveState: TState | null = null;
   liveUsage: (() => TurnUsage) | null = null;
 
-  constructor(readonly steering: SteeringAccess, readonly resuming = false) {}
+  constructor(readonly steering: SteeringAccess, readonly resuming = false, readonly roleProfiles?: RoleProfiles) {}
 }
 
 type QueueEntry = { id: string; message: string; status: Steering["status"] };

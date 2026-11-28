@@ -7,7 +7,7 @@ const now = () => studioTimestamp(new Date())
 const guard = (ownerId: string, kind: WriteGuard['kind'], id: string): WriteGuard => ({ ownerId, kind, id })
 
 export type StoryInput = Pick<Stories, 'id' | 'title' | 'repoPath' | 'storySubdir'> & { sourceKind: 'managed' | 'local' }
-export type ThreadInput = Pick<Threads, 'id' | 'storyId' | 'title' | 'branchName' | 'worktreePath'>
+export type ThreadInput = Pick<Threads, 'id' | 'storyId' | 'title' | 'branchName' | 'worktreePath'> & Partial<Pick<Threads, 'parentThreadId' | 'forkedFromCheckpointId' | 'forkedFromCommitSha' | 'defaultMode' | 'roleOverridesJson' | 'budgetOverridesJson'>>
 
 export class StudioStore {
   constructor(private readonly db: SharedDatabase<StudioDb>) {}
@@ -110,8 +110,24 @@ export class StudioStore {
   }
 
   appendMessage(ownerId: string, input: Omit<ThreadMessages, 'ownerId' | 'createdAt'>) {
-    return this.db.withWriteTransaction([guard(ownerId, 'thread', input.threadId)], async tx =>
-      tx.insertInto('threadMessages').values({ ...input, ownerId, createdAt: now() }).returningAll().executeTakeFirstOrThrow())
+    return this.insertMessage(ownerId, input, false).then(row => {
+      if (!row) throw new Error('Message was not appended')
+      return row
+    })
+  }
+
+  appendSummary(ownerId: string, input: Omit<ThreadMessages, 'ownerId' | 'createdAt'>) {
+    return this.insertMessage(ownerId, input, true)
+  }
+
+  private insertMessage(ownerId: string, input: Omit<ThreadMessages, 'ownerId' | 'createdAt'>, idempotent: boolean) {
+    return this.db.withWriteTransaction([guard(ownerId, 'thread', input.threadId)], async tx => {
+      const last = await tx.selectFrom('threadMessages').select('createdAt')
+        .where('ownerId', '=', ownerId).where('threadId', '=', input.threadId).orderBy('createdAt', 'desc').executeTakeFirst()
+      const createdAt = studioTimestamp(new Date(Math.max(Date.now(), last ? Date.parse(last.createdAt) + 1 : 0)))
+      const insert = tx.insertInto('threadMessages').values({ ...input, ownerId, createdAt })
+      return (idempotent ? insert.onConflict(c => c.column('id').doNothing()) : insert).returningAll().executeTakeFirst()
+    })
   }
 
   listMessages(ownerId: string, threadId: string) {
@@ -120,7 +136,7 @@ export class StudioStore {
 
   enqueueSteering(ownerId: string, input: Pick<ThreadSteering, 'id' | 'threadId' | 'message'>) {
     return this.db.withWriteTransaction([guard(ownerId, 'thread', input.threadId)], async tx =>
-      tx.insertInto('threadSteering').values({ ...input, ownerId, status: 'pending', createdAt: now(), deliveredAt: null }).returningAll().executeTakeFirstOrThrow())
+      tx.insertInto('threadSteering').values({ ...input, ownerId, status: 'pending', createdAt: now(), deliveredAt: null, deliveryId: null }).returningAll().executeTakeFirstOrThrow())
   }
 
   listSteering(ownerId: string, threadId: string) {
@@ -131,8 +147,8 @@ export class StudioStore {
 function threadValues(ownerId: string, input: ThreadInput): Threads {
   const timestamp = now()
   return {
-    ...input, ownerId, createdAt: timestamp, updatedAt: timestamp, archivedAt: null,
+    ownerId, createdAt: timestamp, updatedAt: timestamp, archivedAt: null,
     parentThreadId: null, forkedFromCheckpointId: null, forkedFromCommitSha: null,
-    defaultMode: 'collaborative', roleOverridesJson: storedStudioJson({}), budgetOverridesJson: storedStudioJson({}),
+    defaultMode: 'collaborative', roleOverridesJson: storedStudioJson({}), budgetOverridesJson: storedStudioJson({}), ...input,
   }
 }

@@ -29,6 +29,7 @@ export {
 export {
   StoryEngine,
   createStoryGraph,
+  parseResumeResponse,
   type StoryEngineOptions,
   type StudioGraphOptions,
   type StartTurnInput,

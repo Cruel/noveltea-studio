@@ -42,13 +42,45 @@ export const renameThread = createServerFn({ method: 'POST' }).validator(z.objec
 })
 
 export const archiveThread = createServerFn({ method: 'POST' }).validator(id).handler(async ({ data }) => {
-  const { user, repos } = await studioContext()
-  await repos.archiveThread(user.id, data)
+  const { user, turns } = await studioContext()
+  await turns.archiveThread({ ownerId: user.id, threadId: data })
 })
 
 export const deleteThread = createServerFn({ method: 'POST' }).validator(id).handler(async ({ data }) => {
-  const { user, repos } = await studioContext()
-  await repos.deleteThread(user.id, data)
+  const { user, turns } = await studioContext()
+  await turns.deleteThread({ ownerId: user.id, threadId: data })
+})
+
+export const resumeTurn = createServerFn({ method: 'POST' }).validator(z.object({
+  threadId: id, response: z.unknown().optional(), checkpointId: z.string().min(1).optional(),
+})).handler(async ({ data }) => {
+  const { user, turns } = await studioContext()
+  await turns.resumeTurn({ ownerId: user.id, threadId: data.threadId, checkpointId: data.checkpointId,
+    response: data.response as import('@noveltea/engine').ResumeTurnInput['response'] })
+})
+
+export const queueSteering = createServerFn({ method: 'POST' }).validator(z.object({
+  threadId: id, message: z.string().trim().min(1).max(100_000),
+})).handler(async ({ data }) => {
+  const { user, turns } = await studioContext()
+  return turns.queueSteering({ ownerId: user.id, ...data })
+})
+
+export const requestPause = createServerFn({ method: 'POST' }).validator(id).handler(async ({ data }) => {
+  const { user, turns } = await studioContext()
+  return turns.requestPause({ ownerId: user.id, threadId: data })
+})
+
+export const cancelTurn = createServerFn({ method: 'POST' }).validator(id).handler(async ({ data }) => {
+  const { user, turns } = await studioContext()
+  return turns.cancelTurn({ ownerId: user.id, threadId: data })
+})
+
+export const forkThread = createServerFn({ method: 'POST' }).validator(z.object({
+  threadId: id, title, checkpointId: z.string().min(1).optional(),
+})).handler(async ({ data }) => {
+  const { user, turns } = await studioContext()
+  return turns.forkThread({ ownerId: user.id, ...data })
 })
 
 export const getSettings = createServerFn({ method: 'GET' }).handler(async () => {

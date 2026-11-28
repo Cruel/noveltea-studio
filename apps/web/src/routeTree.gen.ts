@@ -10,33 +10,59 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as ApiThreadsThreadIdEventsRouteImport } from './routes/api/threads/$threadId.events'
+import { Route as ApiThreadsThreadIdTurnRouteImport } from './routes/api/threads/$threadId.turn'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiThreadsThreadIdEventsRoute =
+  ApiThreadsThreadIdEventsRouteImport.update({
+    id: '/api/threads/$threadId/events',
+    path: '/api/threads/$threadId/events',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiThreadsThreadIdTurnRoute = ApiThreadsThreadIdTurnRouteImport.update({
+  id: '/api/threads/$threadId/turn',
+  path: '/api/threads/$threadId/turn',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/api/threads/$threadId/events': typeof ApiThreadsThreadIdEventsRoute
+  '/api/threads/$threadId/turn': typeof ApiThreadsThreadIdTurnRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/api/threads/$threadId/events': typeof ApiThreadsThreadIdEventsRoute
+  '/api/threads/$threadId/turn': typeof ApiThreadsThreadIdTurnRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/api/threads/$threadId/events': typeof ApiThreadsThreadIdEventsRoute
+  '/api/threads/$threadId/turn': typeof ApiThreadsThreadIdTurnRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/'
+  fullPaths:
+    '/' | '/api/threads/$threadId/events' | '/api/threads/$threadId/turn'
   fileRoutesByTo: FileRoutesByTo
-  to: '/'
-  id: '__root__' | '/'
+  to: '/' | '/api/threads/$threadId/events' | '/api/threads/$threadId/turn'
+  id:
+    | '__root__'
+    | '/'
+    | '/api/threads/$threadId/events'
+    | '/api/threads/$threadId/turn'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  ApiThreadsThreadIdEventsRoute: typeof ApiThreadsThreadIdEventsRoute
+  ApiThreadsThreadIdTurnRoute: typeof ApiThreadsThreadIdTurnRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -48,11 +74,27 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/threads/$threadId/events': {
+      id: '/api/threads/$threadId/events'
+      path: '/api/threads/$threadId/events'
+      fullPath: '/api/threads/$threadId/events'
+      preLoaderRoute: typeof ApiThreadsThreadIdEventsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/threads/$threadId/turn': {
+      id: '/api/threads/$threadId/turn'
+      path: '/api/threads/$threadId/turn'
+      fullPath: '/api/threads/$threadId/turn'
+      preLoaderRoute: typeof ApiThreadsThreadIdTurnRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  ApiThreadsThreadIdEventsRoute: ApiThreadsThreadIdEventsRoute,
+  ApiThreadsThreadIdTurnRoute: ApiThreadsThreadIdTurnRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

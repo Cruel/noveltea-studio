@@ -252,10 +252,11 @@ export function createTurnRuntime(
     if (context.stoppedForBudget) return false;
 
     const { signal } = context;
+    const profiles = context.activity?.roleProfiles ?? options.roleProfiles;
     const roleScope: RoleScope = request.role === "author"
-      ? authorRoleScope(state.activeUnits[0]?.skills ?? [], options.roleProfiles)
+      ? authorRoleScope(state.activeUnits[0]?.skills ?? [], profiles)
       : request.role === "reviewer" && lens ? `reviewer:${lens}` : request.role;
-    const roleConfig = resolveRoleProfile(roleScope, options.roleProfiles, options.roles);
+    const roleConfig = resolveRoleProfile(roleScope, profiles, options.roles);
     const piStarted = performance.now();
     let result: PiRunResult | undefined;
     try {
@@ -279,14 +280,14 @@ export function createTurnRuntime(
           threadId: state.threadId,
           roleConfig,
           ...(options.roles ? { roles: options.roles } : {}),
-          ...(options.roleProfiles ? {
+          ...(profiles ? {
             roleScope,
             roles: {
-              planner: resolveRoleProfile("planner", options.roleProfiles, options.roles),
-              author: resolveRoleProfile("author", options.roleProfiles, options.roles),
-              reviewer: resolveRoleProfile("reviewer", options.roleProfiles, options.roles),
+              planner: resolveRoleProfile("planner", profiles, options.roles),
+              author: resolveRoleProfile("author", profiles, options.roles),
+              reviewer: resolveRoleProfile("reviewer", profiles, options.roles),
             },
-            boundedSingleStageUnits: needsBoundedPlanner(options.roleProfiles, options.roles),
+            boundedSingleStageUnits: needsBoundedPlanner(profiles, options.roles),
           } : {}),
           extensions,
           signal,

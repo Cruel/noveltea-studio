@@ -1,10 +1,11 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Archive, BookOpen, FileText, FolderGit2, GitBranch, GitCompare, MessageSquare, Pencil, Plus, Settings, Trash2 } from 'lucide-react'
+import { ThreadChat } from './thread-chat'
 import { Button } from './ui/button'
 import { SettingsPanel } from './settings-panel'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
-import { archiveThread, createStory, createThread, deleteThread, getMessages, getWorkspace, renameThread } from '../lib/studio.functions'
+import { archiveThread, createStory, createThread, deleteThread, getWorkspace, renameThread } from '../lib/studio.functions'
 
 type Workspace = Awaited<ReturnType<typeof getWorkspace>>
 type Action = () => Promise<void>
@@ -22,6 +23,7 @@ export function StudioWorkspace() {
   const [threadSettingsId, setThreadSettingsId] = useState<string | null>(null)
   const [storyId, setStoryId] = useState('')
   const [threadId, setThreadId] = useState('')
+  const [restoredSelection, setRestoredSelection] = useState(false)
   const [form, setForm] = useState<'story' | 'thread' | 'rename' | null>(null)
   const [name, setName] = useState('')
   const [sourceKind, setSourceKind] = useState<'managed' | 'local'>('managed')
@@ -34,6 +36,24 @@ export function StudioWorkspace() {
   const threads = data?.threads.filter(t => t.storyId === story?.id) ?? []
   const thread = threads.find(t => t.id === threadId) ?? threads[0]
 
+  // Preserve the selected Thread across a page reload, including an active
+  // non-default Thread. The transcript itself is always fetched from the server.
+  useEffect(() => {
+    try {
+      setStoryId(sessionStorage.getItem('studio.story') ?? '')
+      setThreadId(sessionStorage.getItem('studio.thread') ?? '')
+    } catch { /* Storage can be disabled in private browser contexts. */ }
+    setRestoredSelection(true)
+  }, [])
+  useEffect(() => {
+    if (!restoredSelection || !data) return
+    try {
+      sessionStorage.setItem('studio.story', story?.id ?? '')
+      sessionStorage.setItem('studio.thread', thread?.id ?? '')
+    } catch {}
+  }, [restoredSelection, data, story?.id, thread?.id])
+
+
   const mutation = useMutation({
     mutationFn: (action: Action) => action(),
     onMutate: () => setActionError(''),
@@ -41,11 +61,6 @@ export function StudioWorkspace() {
     onError: e => setActionError(e instanceof Error ? e.message : 'Request failed'),
   })
   const busy = mutation.isPending
-  const messages = useQuery({
-    queryKey: ['messages', thread?.id],
-    queryFn: () => getMessages({ data: thread!.id }),
-    enabled: Boolean(thread),
-  })
 
   function openForm(next: typeof form, initial = '') {
     setName(initial); setActionError(''); setDeleteTarget(null); setForm(next)
@@ -111,12 +126,9 @@ export function StudioWorkspace() {
             <div className="actions"><Button variant="destructive" disabled={busy} onClick={() => mutation.mutate(() => deleteThread({ data: deleteTarget.id }))}>Delete Thread</Button>
             <Button variant="ghost" disabled={busy} onClick={() => setDeleteTarget(null)}>Cancel</Button></div>
           </div>}
-          <div className="transcript">
-            {messages.error && <p role="alert">{messages.error.message}</p>}
-            {messages.data?.map(message => <article key={message.id}><small className="muted">{message.kind.replaceAll('_', ' ')}</small><p>{message.body}</p></article>)}
-            {!messages.data?.length && <div className="empty"><MessageSquare size={26} /><strong>{thread ? 'Your conversation starts here' : 'Select or create a Story'}</strong>
-              <p>{thread ? 'Authoring and live Turn controls will be connected in the next milestone work.' : 'Each Thread evolves its own Story revision.'}</p></div>}
-          </div>
+          {thread && threadSettingsId === thread.id ? null : thread ? <ThreadChat key={thread.id} threadId={thread.id} /> :
+            <div className="transcript"><div className="empty"><MessageSquare size={26} /><strong>Select or create a Story</strong>
+              <p>Each Thread evolves its own Story revision.</p></div></div>}
         </section>
       </section>
       <section className="inspector" aria-label="Story inspector"><Inspector /></section>

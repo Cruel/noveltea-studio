@@ -138,6 +138,15 @@ export class StoryRepoManager {
     }
   }
 
+  async prepareFork(ownerId: string, sourceThreadId: string, name: string) {
+    const { story } = await this.resolveThread(ownerId, sourceThreadId)
+    const id = randomUUID()
+    const worktreePath = this.ownerPath('worktrees', ownerId, id)
+    await this.prepareParent(worktreePath)
+    return { id, storyId: story.id, title: title(name), branchName: 'studio/' + id,
+      worktreePath, storyRoot: join(worktreePath, story.storySubdir) }
+  }
+
   async renameThread(ownerId: string, id: string, name: string) {
     return this.store.renameThread(ownerId, id, title(name))
   }
