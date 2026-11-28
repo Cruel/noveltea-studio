@@ -17,3 +17,9 @@ Pi agents in NovelTea Studio will never receive a raw `bash` tool; they interact
 - `WorkspaceToolBackend` includes an optional read-only external source root alongside writable `/story` so future `nt-story-import` document conversion plugs cleanly into the same confinement model without mixing raw manuscripts into Story canon.
 - Path-confined `move` and `delete` file tools allow writers to recover from filename/directory typos without a shell, while read-only `git_status`/`git_diff`, a single flexible `noveltea_narrative` tool aligned directly with `noveltea-skills` CLI syntax, and host-resolved installed skill paths prevent relative-path, wrapper-drift, and raw-CLI stumbles observed in Phase 0 field testing.
 - Ported `sandbox-controller` in Milestone 1 is decoupled from `noveltea-gen`'s legacy `Job` tables and authorizes mounts solely by Thread/Work-unit identity.
+
+## Addendum (Milestone 2 Review)
+
+- Multi-user Docker Compose sandboxing moved to Milestone 2 (ADR 0007 / ADR 0010).
+- In sandboxed Compose deployments (`NT_REQUIRE_SANDBOX_TOOLS=1`), typed file tools run inside minimal `alpine` rootless Docker containers mounting only a validated non-empty `/story` subdirectory (never `.git`) and read-only `skills`, split by access mode: shared `:ro` container per `(ownerId, threadId)` for concurrent planning and Editorial review lenses, and exclusive `:rw` container per authoring step torn down before `snapshotDraft`.
+- Shell-free `noveltea_narrative` runs in trusted `agent-worker` alongside `git_status`/`git_diff` (reusing `noveltea-narrative.ts`'s host-pinned `<storyRoot>` and blocked-flag guardrails) because the native `noveltea` CLI dynamically links against glibc/`libstdc++` (incompatible with Alpine's musl) and `validate --base` requires `.git` history that sandbox containers must never mount. `attachedSources` mounts remain deferred until `nt-story-import` is implemented (`hasAttachedSources: false`).
