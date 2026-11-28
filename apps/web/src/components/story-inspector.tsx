@@ -1,12 +1,13 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BookOpen, FileText, GitCompare, History } from 'lucide-react'
 import { CheckpointTimeline } from './checkpoint-timeline'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
+import type { ThreadView } from '../lib/turn-service'
 import { getStagedDiff, getThreadView, postFork, postResume } from '../lib/turn-client'
 import { getStoryCatalog, getStoryDiff, getStoryFile, getStoryCheckpoints, getStoryHistory } from '../lib/studio.functions'
-import { subscribeThreadEvents } from '../lib/thread-events'
+import { subscribeThreadEvents, threadEventRefreshesView } from '../lib/thread-events'
 import { applyInspectorEvent, inspectorEventRefreshesCatalog, recordHighlights, snapshotActivity, type Activity, type Catalog, type InspectorRevision, type Highlight, type StoryDiff, type StoryFile } from '../lib/story-inspector'
 
 const groups: Record<string, string> = {
@@ -128,15 +129,14 @@ function ConnectedInspector({ threadId, selection, onForked }: { threadId: strin
   const approval = typeof selectionRevision === 'object' ? selectionRevision : undefined
   const revision = typeof selectionRevision === 'string' ? selectionRevision : approval?.draftSha
   const [activity, setActivity] = useState<Activity>()
-  const [busy, setBusy] = useState(false)
   const query = useQuery({ queryKey: ['story-catalog', threadId], queryFn: () => getStoryCatalog({ data: threadId }),
-    refetchInterval: busy ? 2500 : false })
+    refetchOnWindowFocus: false, refetchOnReconnect: false })
   const catalog = query.data
   const file = useQuery({ queryKey: ['story-file', threadId, catalog?.revision, selected],
     queryFn: () => getStoryFile({ data: { threadId, path: selected!, revision: catalog!.revision } }),
     enabled: tab === 'explorer' && Boolean(catalog && selected && catalog.files.some(f => f.path === selected)) })
   const history = useQuery({ queryKey: ['story-checkpoints', threadId], queryFn: () => getStoryCheckpoints({ data: threadId }), enabled: tab === 'diff' })
-  const timeline = useQuery({ queryKey: ['checkpoint-timeline', threadId], queryFn: () => getThreadView(threadId, true), enabled: tab === 'timeline', refetchInterval: busy ? 2500 : false })
+  const timeline = useQuery({ queryKey: ['checkpoint-timeline', threadId], queryFn: () => getThreadView(threadId, true), enabled: tab === 'timeline', refetchOnWindowFocus: false, refetchOnReconnect: false })
   const commitsQuery = useInfiniteQuery({
     queryKey: ['story-history', threadId, catalog?.commitSha],
     queryFn: ({ pageParam }) => getStoryHistory({ data: { threadId, commitSha: catalog!.commitSha, offset: pageParam } }),
@@ -162,27 +162,64 @@ function ConnectedInspector({ threadId, selection, onForked }: { threadId: strin
   useEffect(() => {
     if (selection) { setTab(selection.tab); setRevision(selection.revision) }
   }, [selection])
+  const lastSnapshot = useRef<ThreadView | undefined>(undefined)
+  const requestedRevision = useRef<string | undefined>(undefined)
+  const revisionKey = (value: { commitSha: string; draftSha: string | null }) => JSON.stringify([value.commitSha, value.draftSha])
+  // Chat owns the same durable query; observing it here also catches a rewind
+  // or draft discard that changes revision without a new Git snapshot event.
+  const threadView = useQuery({ queryKey: ['thread', threadId], queryFn: ({ signal }) => getThreadView(threadId, false, signal),
+    enabled: false }).data
   useEffect(() => {
-    const refresh = () => {
-      void client.invalidateQueries({ queryKey: ['story-catalog', threadId] })
+    const refreshHistory = () => {
       void client.invalidateQueries({ queryKey: ['story-checkpoints', threadId] })
       void client.invalidateQueries({ queryKey: ['checkpoint-timeline', threadId] })
+    }
+    const refreshCatalog = () => {
+      const queryKey = ['story-catalog', threadId]
+      // Cancel even an initial fetch: its response may describe the previous revision.
+      void client.cancelQueries({ queryKey }).then(() => client.invalidateQueries({ queryKey }))
+      refreshHistory()
     }
     return subscribeThreadEvents(threadId, {
       onSnapshot: view => {
         setActivity(snapshotActivity(view))
-        setBusy(view.busy || view.inspection?.status === 'active')
-        refresh()
+        const previous = lastSnapshot.current
+        lastSnapshot.current = view
+        const current = client.getQueryData<Catalog>(['story-catalog', threadId])
+        const inspection = view.inspection
+        const revision = inspection && revisionKey(inspection)
+        if (revision && (!current || revisionKey(current) !== revision) && requestedRevision.current !== revision) {
+          requestedRevision.current = revision
+          refreshCatalog()
+        }
+        else if (previous && previous.inspection?.checkpointId !== inspection?.checkpointId) refreshHistory()
       },
       onProgress: data => {
         setActivity(previous => applyInspectorEvent(previous ?? { milestoneIds: [] }, data))
-        if (data.type === 'turn_started') setBusy(true)
-        if (data.type === 'turn_settled') setBusy(false)
-        if (inspectorEventRefreshesCatalog(data)) refresh()
+        if (inspectorEventRefreshesCatalog(data)) {
+          if (data.type === 'draft_snapshotted') {
+            const base = client.getQueryData<Catalog>(['story-catalog', threadId])?.commitSha
+            requestedRevision.current = base ? revisionKey({ commitSha: base, draftSha: data.draftSha }) : undefined
+          }
+          if (data.type === 'checkpoint_committed') requestedRevision.current = revisionKey({ commitSha: data.commitSha, draftSha: null })
+          refreshCatalog()
+        }
+        else if (threadEventRefreshesView(data) && data.type !== 'steering_changed') refreshHistory()
       },
-      onError: refresh,
     })
   }, [client, threadId])
+  useEffect(() => {
+    if (!threadView?.inspection) return
+    const { commitSha, draftSha } = threadView.inspection
+    // Only compare on durable view changes, not on every catalog response.
+    const current = client.getQueryData<Catalog>(['story-catalog', threadId])
+    const revision = revisionKey({ commitSha, draftSha })
+    if ((!current || revisionKey(current) !== revision) && requestedRevision.current !== revision) {
+      requestedRevision.current = revision
+      const queryKey = ['story-catalog', threadId]
+      void client.cancelQueries({ queryKey }).then(() => client.invalidateQueries({ queryKey }))
+    }
+  }, [client, threadId, threadView?.inspection?.commitSha, threadView?.inspection?.draftSha])
   const error = tab === 'timeline' ? timeline.error : query.error ?? (tab === 'explorer' ? file.error : tab === 'diff' ? diff.error : null)
   return <InspectorTabs tab={tab} setTab={setTab}>
     {error && <p className="error" role="alert">{error.message}</p>}

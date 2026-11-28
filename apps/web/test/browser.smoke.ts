@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
-import { chromium } from 'playwright'
+import { chromium, type Request as BrowserRequest } from 'playwright'
 import Database from 'better-sqlite3'
 
 async function freePort() {
@@ -47,16 +47,29 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     const page = await browser.newPage()
     await page.addInitScript(`
       (() => {
-        const Native = window.EventSource;
-        const sources = new Set();
-        window.EventSource = class extends Native {
-          constructor(url, init) { super(url, init); sources.add(this); }
-          close() { sources.delete(this); super.close(); }
+        const nativeFetch = window.fetch.bind(window);
+        const sources = new Map();
+        window.fetch = async (input, init) => {
+          const response = await nativeFetch(input, init);
+          const url = String(input);
+          if (!url.endsWith('/events') || !response.ok || !response.body) return response;
+          let controller;
+          const transform = new TransformStream({
+            start(value) { controller = value; sources.set(url, value); },
+            transform(chunk, value) { value.enqueue(chunk); },
+            flush() { if (sources.get(url) === controller) sources.delete(url); },
+          });
+          init?.signal?.addEventListener('abort', () => {
+            if (sources.get(url) === controller) sources.delete(url);
+          }, { once: true });
+          return new Response(response.body.pipeThrough(transform), { headers: response.headers, status: response.status });
         };
-        window.emitTestProgress = (threadId, payload) => {
-          for (const source of sources) if (source.url.endsWith('/' + threadId + '/events'))
-            source.dispatchEvent(new MessageEvent('progress', { data: JSON.stringify(payload) }));
+        const emit = (threadId, event, payload) => {
+          for (const [url, controller] of sources) if (url.endsWith('/' + threadId + '/events'))
+            controller.enqueue(new TextEncoder().encode('event: ' + event + '\\ndata: ' + JSON.stringify(payload) + '\\n\\n'));
         };
+        window.emitTestProgress = (threadId, payload) => emit(threadId, 'progress', payload);
+        window.emitTestSnapshot = (threadId, payload) => emit(threadId, 'snapshot', payload);
       })()
     `)
     page.setDefaultTimeout(5000)
@@ -295,6 +308,45 @@ initial_knowledge: []
     const inspectionDb = new Database(join(dir, 'data', 'studio.sqlite'), { readonly: true })
     const inspected = inspectionDb.prepare("select id, worktree_path as path from threads where story_id = (select id from stories where title = 'Connected Story')").get() as { id: string; path: string }
     inspectionDb.close()
+    // Keep an actual production SSE connection open while injecting an active
+    // snapshot and transient progress. Neither panel should refetch during a
+    // period exceeding both of the former active-Turn polling intervals.
+    await inspector.getByRole('tab', { name: 'Outline' }).click()
+    await page.getByText('Live', { exact: true }).waitFor()
+    const idleView = await page.evaluate(async id => (await fetch('/api/threads/' + id + '/turn')).json(), inspected.id)
+    await page.evaluate(({ id, view }) => {
+      const emit = (window as unknown as { emitTestSnapshot: (id: string, payload: unknown) => void }).emitTestSnapshot
+      emit(id, { ...view, busy: true })
+    }, { id: inspected.id, view: idleView })
+    await page.getByText('Turn running', { exact: true }).waitFor()
+    const unexpectedRequests: string[] = []
+    const recordRequest = (request: BrowserRequest) => {
+      if (['fetch', 'xhr'].includes(request.resourceType())) unexpectedRequests.push(request.url())
+    }
+    page.on('request', recordRequest)
+    try {
+      await page.evaluate(id => {
+        const emit = (window as unknown as { emitTestProgress: (id: string, payload: unknown) => void }).emitTestProgress
+        const key = { threadId: id, ownerId: 'local-admin' }
+        const usage = { calls: 2, tokens: 73, costUsd: 0.04, elapsedMs: 100 }
+        emit(id, { ...key, type: 'node_started', node: 'independent_review', lens: 'continuity' })
+        emit(id, { ...key, type: 'review_completed', reviewRound: 3, feedback: [] })
+        emit(id, { ...key, type: 'usage_updated', delta: usage, total: usage })
+        emit(id, { ...key, type: 'usage_updated', delta: usage, total: usage })
+      }, inspected.id)
+      await page.getByText('independent review · continuity', { exact: true }).waitFor()
+      await page.getByText('Review round 3', { exact: true }).waitFor()
+      await page.getByText(/2 calls · 73 tokens/).waitFor()
+      await delay(3100)
+      assert.deepEqual(unexpectedRequests, [], 'Healthy SSE transient progress must not issue Chat or Inspector requests')
+    } finally {
+      page.off('request', recordRequest)
+    }
+    await page.evaluate(({ id, view }) => {
+      const emit = (window as unknown as { emitTestSnapshot: (id: string, payload: unknown) => void }).emitTestSnapshot
+      emit(id, view)
+    }, { id: inspected.id, view: idleView })
+    await page.getByText('Turn running', { exact: true }).waitFor({ state: 'detached' })
     const checkpoint = 'commit'
     const threadGit = (...args: string[]) => execFileSync('git', args, { cwd: inspected.path, encoding: 'utf8' }).trim()
     const priorSha = threadGit('rev-parse', 'HEAD')

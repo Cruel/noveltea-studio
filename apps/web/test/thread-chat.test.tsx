@@ -6,17 +6,34 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { ThreadChat, ThreadChatView, activityFromSnapshot, applyActivityEvent } from '../src/components/thread-chat'
 import { subscribeThreadEvents } from '../src/lib/thread-events'
 import type { ThreadView } from '../src/lib/turn-service'
-test('subscribeThreadEvents shares one EventSource across multiple subscribers and closes on last unsubscribe', () => {
-  const originalSource = globalThis.EventSource
-  let created = 0
-  let closed = 0
-  let active!: EventTarget
-  class SharedTestSource extends EventTarget {
-    onerror: (() => void) | null = null
-    constructor() { super(); created += 1; active = this }
-    close() { closed += 1 }
+const tick = () => new Promise<void>(resolve => setImmediate(resolve))
+function testStream(signal?: AbortSignal | null) {
+  let controller!: ReadableStreamDefaultController<Uint8Array>
+  let closed = false
+  const encoder = new TextEncoder()
+  const response = new Response(new ReadableStream<Uint8Array>({
+    start(value) { controller = value },
+    cancel() { closed = true },
+  }), { headers: { 'Content-Type': 'text/event-stream' } })
+  signal?.addEventListener('abort', () => { if (!closed) { closed = true; try { controller.close() } catch {} } }, { once: true })
+  return {
+    response, get closed() { return closed },
+    emit(type: string, data: unknown) {
+      controller.enqueue(encoder.encode('event: ' + type + '\ndata: ' + JSON.stringify(data) + '\n\n'))
+    },
+    end() { if (!closed) { closed = true; controller.close() } },
   }
-  globalThis.EventSource = SharedTestSource as unknown as typeof EventSource
+}
+
+test('subscribeThreadEvents shares one stream and aborts on last unsubscribe', async () => {
+  const originalFetch = globalThis.fetch
+  let created = 0
+  let stream!: ReturnType<typeof testStream>
+  globalThis.fetch = async (_url, init) => {
+    created++
+    stream = testStream(init?.signal)
+    return stream.response
+  }
   try {
     const seenA: string[] = []
     const seenB: string[] = []
@@ -24,25 +41,73 @@ test('subscribeThreadEvents shares one EventSource across multiple subscribers a
       onSnapshot: v => seenA.push('snap:' + v.defaultMode),
       onProgress: e => seenA.push(e.type),
     })
-    active.dispatchEvent(new MessageEvent('snapshot', { data: JSON.stringify(view) }))
+    stream.emit('snapshot', view)
+    await tick()
     const unsubB = subscribeThreadEvents('shared-thread', {
       onSnapshot: v => seenB.push('snap:' + v.defaultMode),
       onProgress: e => seenB.push(e.type),
     })
     assert.equal(created, 1)
     assert.deepEqual(seenB, ['snap:collaborative'])
-    active.dispatchEvent(new MessageEvent('progress', {
-      data: JSON.stringify({ ownerId: 'owner', threadId: 'shared-thread', type: 'turn_started', kind: 'start' }),
-    }))
+    stream.emit('progress', { ownerId: 'owner', threadId: 'shared-thread', type: 'turn_started', kind: 'start' })
+    await tick()
     assert.deepEqual(seenA, ['snap:collaborative', 'turn_started'])
     assert.deepEqual(seenB, ['snap:collaborative', 'turn_started'])
     unsubA()
-    assert.equal(closed, 0)
+    assert.equal(stream.closed, false)
     unsubB()
-    assert.equal(closed, 1)
-  } finally {
-    globalThis.EventSource = originalSource
+    assert.equal(stream.closed, true)
+  } finally { globalThis.fetch = originalFetch }
+})
+
+test('SSE disconnect starts one catch-up poller, reconnect stops it, and 401 stops reconnect', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const originalFetch = globalThis.fetch
+  let streams = 0, polls = 0
+  let stream!: ReturnType<typeof testStream>
+  const states: string[] = []
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/events')) {
+      if (++streams === 3) return new Response(null, { status: 401 })
+      stream = testStream(init?.signal)
+      return stream.response
+    }
+    polls++
+    return Response.json(view)
   }
+  const unsub = subscribeThreadEvents('reconnect', { onConnection: state => states.push(state) })
+  const second = subscribeThreadEvents('reconnect', {})
+  try {
+    stream.emit('snapshot', view)
+    await tick()
+    t.mock.timers.tick(3000)
+    await tick()
+    assert.equal(polls, 0)
+    stream.end()
+    await tick()
+    assert.equal(polls, 1)
+    assert.equal(states.at(-1), 'reconnecting')
+    t.mock.timers.tick(1000)
+    await tick()
+    stream.emit('snapshot', view)
+    await tick()
+    assert.equal(states.at(-1), 'live')
+    t.mock.timers.tick(3000)
+    await tick()
+    assert.equal(polls, 1)
+    // No heartbeat or progress for the watchdog period.
+    t.mock.timers.tick(45000)
+    await tick()
+    assert.equal(states.at(-1), 'reconnecting')
+    assert.equal(polls, 2)
+    t.mock.timers.tick(1000)
+    await tick()
+    assert.equal(states.at(-1), 'unauthorized')
+    t.mock.timers.tick(60000)
+    await tick()
+    assert.equal(streams, 3)
+    assert.equal(polls, 2)
+  } finally { unsub(); second(); globalThis.fetch = originalFetch; t.mock.timers.reset() }
 })
 
 const key = { ownerId: 'owner', threadId: 'thread' }
@@ -84,7 +149,6 @@ test('Thread chat renders durable messages and reconnect activity without duplic
 test('composer submits both modes and reconnect replaces, rather than appends, the active view', async () => {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost' })
   const originalFetch = globalThis.fetch
-  const originalSource = globalThis.EventSource
   Object.assign(globalThis, {
     window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
     Node: dom.window.Node, MutationObserver: dom.window.MutationObserver,
@@ -93,15 +157,15 @@ test('composer submits both modes and reconnect replaces, rather than appends, t
   const { render, cleanup, screen, waitFor, act } = await import('@testing-library/react')
   const { default: userEvent } = await import('@testing-library/user-event')
   let snapshot: ThreadView = { ...view, inspection: null, busy: false, messages: [] }
-  let source: EventTarget
-  class TestSource extends EventTarget {
-    onerror: (() => void) | null = null
-    constructor() { super(); source = this }
-    close() {}
-  }
+  let stream!: ReturnType<typeof testStream>
+  let gets = 0
   const posted: unknown[] = []
-  globalThis.EventSource = TestSource as unknown as typeof EventSource
-  globalThis.fetch = async (_input, init) => {
+  globalThis.fetch = async (input, init) => {
+    if (String(input).endsWith('/events')) {
+      stream = testStream(init?.signal)
+      stream.emit('snapshot', snapshot)
+      return stream.response
+    }
     if (init?.method === 'POST' || init?.method === 'PATCH') {
       posted.push(JSON.parse(String(init.body)))
       const request = posted.at(-1) as { objective?: string; action?: string; message?: string }
@@ -120,6 +184,7 @@ test('composer submits both modes and reconnect replaces, rather than appends, t
       }
       return new Response(null, { status: 202 })
     }
+    gets++
     return Response.json(snapshot)
   }
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -139,10 +204,15 @@ test('composer submits both modes and reconnect replaces, rather than appends, t
       { objective: 'Autonomous work', mode: 'autonomous' },
     ])
     snapshot = { ...view, messages: snapshot.messages }
-    const emit = (type: string, data: unknown) => source.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(data) }))
+    const emit = (type: string, data: unknown) => stream.emit(type, data)
     await act(async () => { emit('snapshot', snapshot); emit('snapshot', snapshot) })
     await screen.findByText('Turn running')
     assert.equal(screen.getAllByText('Autonomous work').length, 1)
+    const beforeProgress = gets
+    const cumulative = { calls: 5, tokens: 42, costUsd: 0.05, elapsedMs: 50 }
+    await act(async () => { emit('progress', { ...key, type: 'usage_updated', total: cumulative, delta: usage }); emit('progress', { ...key, type: 'usage_updated', total: cumulative, delta: usage }) })
+    await screen.findByText(/42 tokens/)
+    assert.equal(gets, beforeProgress)
     const validation = { diagnostics: [{ code: 'missing-field', message: 'Motivation is missing', path: 'characters/mara.md' }], protectionUnverified: false, milestoneReadiness: null }
     const review = { verdict: 'revise', summary: 'Clarify motivation', blockers: ['Explain the stakes'], suggestions: ['Tighten prose'] } as const
     snapshot = { ...snapshot, inspection: { ...snapshot.inspection!, validationFeedback: validation } }
@@ -168,6 +238,7 @@ test('composer submits both modes and reconnect replaces, rather than appends, t
     snapshot = { ...snapshot, inspection: { ...snapshot.inspection!, validationFeedback: passedValidation } }
     await act(async () => { emit('progress', { ...key, type: 'validation_completed', feedback: passedValidation, needsRepair: false }) })
     await screen.findByText('Native validation: Passed')
+    assert.equal(gets, beforeProgress, 'Transient events must not refetch Thread data')
     await user.type(screen.getByLabelText('Steering'), 'Keep the harbor quiet')
     await user.click(screen.getByRole('button', { name: 'Send Steering' }))
     await screen.findByText('Keep the harbor quiet')
@@ -206,6 +277,6 @@ test('composer submits both modes and reconnect replaces, rather than appends, t
     assert.equal((screen.getByLabelText('Author prompt') as HTMLTextAreaElement).disabled, false)
   } finally {
     cleanup(); client.clear(); dom.window.close()
-    globalThis.fetch = originalFetch; globalThis.EventSource = originalSource
+    globalThis.fetch = originalFetch
   }
 })

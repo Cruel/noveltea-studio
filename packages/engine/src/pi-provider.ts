@@ -35,6 +35,12 @@ export interface PiRuntimeProviderOptions {
   readonly modelRuntime?: ModelRuntime | ((ownerId: string) => ModelRuntime | Promise<ModelRuntime>);
   /** Pi agent config directory used for local auth when `modelRuntime` is omitted. */
   readonly agentDir?: string;
+  /**
+   * Require an explicitly injected per-owner runtime factory; reject ambient provider credentials.
+   * The trusted caller must construct it with owner-scoped credential storage and
+   * modelsPath: null (not the host Pi auth/models files).
+   */
+  readonly suppressAmbientHostCredentials?: boolean;
   /** Directory where per-owner/per-thread Pi `.jsonl` sessions are stored for session reuse. */
   readonly sessionsDir?: string;
   /** Default provider prefix when a role model omits `<provider>/`. Defaults to `"openai-codex"`. */
@@ -292,13 +298,42 @@ async function resolveUsableModel(
   return model;
 }
 
+async function requireOwnerCredential(runtime: ModelRuntime, provider: string) {
+  if (!(await runtime.listCredentials()).some(credential => credential.providerId === provider)) {
+    throw new Error(`No usable Pi credential for owner provider "${provider}".`);
+  }
+}
+
+async function resolveOwnerAuth(
+  runtime: ModelRuntime,
+  model: string | Model<Api>,
+  signal?: AbortSignal,
+) {
+  const provider = typeof model === "string" ? model : model.provider;
+  await requireOwnerCredential(runtime, provider);
+  // Pi exposes separate string and model overloads, so narrow before invoking.
+  const auth = typeof model === "string"
+    ? await runtime.getAuth(model, { signal })
+    : await runtime.getAuth(model, { signal });
+  if (!auth || (auth.source !== "stored credential" && auth.source !== "OAuth") || !auth.auth.apiKey) {
+    throw new Error(`No usable Pi credential for owner provider "${provider}".`);
+  }
+  return auth;
+}
+
 function wrapModelRuntimeForRun(
   base: ModelRuntime,
   checkBeforeCall: () => { readonly allow: true } | { readonly allow: false; readonly limit?: BudgetLimit },
   onCallStarted: () => void,
+  isolated: boolean,
 ): ModelRuntime {
   return new Proxy(base, {
     get(target, prop, receiver) {
+      if (isolated && prop === "getAuth") {
+        return async (model: string | Model<Api>, overrides?: Parameters<ModelRuntime["getAuth"]>[1]) => {
+          return resolveOwnerAuth(target, model, overrides?.signal);
+        };
+      }
       if (prop === "streamSimple") {
         return (model: Model<Api>, context: Context, streamOptions?: ModelsSimpleStreamOptions) => {
           const decision = checkBeforeCall();
@@ -310,7 +345,26 @@ function wrapModelRuntimeForRun(
             return stream;
           }
           onCallStarted();
-          return target.streamSimple(model, context, streamOptions);
+          if (!isolated) return target.streamSimple(model, context, streamOptions);
+          const stream = createAssistantMessageEventStream();
+          void (async () => {
+            try {
+              // Virtual routing inside the SDK would bypass this per-request guard.
+              // Pi's agent resolves routes before invoking the physical model stream.
+              if (String(model.api) === "pi-virtual") throw new Error("Resolve the owner model route before streaming.");
+              const auth = await resolveOwnerAuth(target, model, streamOptions?.signal);
+              const requestModel = auth.auth.baseUrl ? { ...model, baseUrl: auth.auth.baseUrl } : model;
+              const source = target.streamSimple(requestModel, context, { ...streamOptions, apiKey: auth.auth.apiKey,
+                headers: { ...streamOptions?.headers, ...auth.auth.headers }, env: auth.env });
+              for await (const event of source) stream.push(event);
+              stream.end(await source.result());
+            } catch {
+              const error = { ...abortedAssistantMessage(model), stopReason: "error" as const, errorMessage: "Owner Pi credential or request unavailable." };
+              stream.push({ type: "error", reason: "error", error });
+              stream.end(error);
+            }
+          })();
+          return stream;
         };
       }
       const value = Reflect.get(target, prop, receiver);
@@ -326,7 +380,11 @@ function wrapModelRuntimeForRun(
  * `modelRuntime` factory seam for Milestone 1 multi-user credentials.
  */
 export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}): PiRuntimeProvider {
-  const agentDir = options.agentDir ?? getAgentDir();
+  const isolated = options.suppressAmbientHostCredentials === true;
+  if (isolated && (typeof options.modelRuntime !== "function" || !options.sessionsDir)) {
+    throw new Error("Suppressed ambient Pi credentials require an owner ModelRuntime factory and explicit sessionsDir.");
+  }
+  const agentDir = isolated ? resolve(options.sessionsDir!, "isolated-agent-config") : options.agentDir ?? getAgentDir();
   const defaultProvider = options.defaultProvider ?? DEFAULT_PROVIDER;
   const defaultModel = options.defaultModel ?? DEFAULT_MODEL;
   const defaultThinking = options.defaultThinking ?? DEFAULT_THINKING;
@@ -337,10 +395,19 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
     : join(agentDir, "noveltea-studio-sessions");
 
   let sharedRuntimePromise: Promise<ModelRuntime> | undefined;
+  const runtimeOwners = new WeakMap<ModelRuntime, string>();
 
   async function getModelRuntime(ownerId: string): Promise<ModelRuntime> {
     if (typeof options.modelRuntime === "function") {
-      return options.modelRuntime(ownerId);
+      const runtime = await options.modelRuntime(ownerId);
+      if (isolated) {
+        const existingOwner = runtimeOwners.get(runtime);
+        if (existingOwner !== undefined && existingOwner !== ownerId) {
+          throw new Error("An isolated Pi ModelRuntime cannot be shared between owners.");
+        }
+        runtimeOwners.set(runtime, ownerId);
+      }
+      return runtime;
     }
     if (options.modelRuntime) {
       return options.modelRuntime;
@@ -368,7 +435,9 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
 
       const baseRuntime = await getModelRuntime(request.ownerId);
       const { provider, modelId } = parseModelSpec(request.roleConfig.model, defaultProvider, defaultModel);
+      if (isolated) await requireOwnerCredential(baseRuntime, provider);
       const model = await resolveUsableModel(baseRuntime, provider, modelId);
+      if (isolated) await resolveOwnerAuth(baseRuntime, model, request.signal);
       const thinkingLevel = resolveRoleThinkingLevel(
         modelId,
         request.roleConfig.thinking,
@@ -425,6 +494,7 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
         () => {
           callsStarted++;
         },
+        isolated,
       );
 
       const guardExtension: ExtensionFactory = (pi) => {

@@ -331,36 +331,41 @@ export function createTurnNodes(
     const baselineSha = state.draftSha ?? state.commitSha;
     const { worktree } = await openReconciledWorktree(state, baselineSha, context);
     const { workspace, inventory } = await piWorkspace(state, "author");
-    const skillNames = new Set<NovelTeaSkillName>(["nt-catalog", ...unit.skills]);
     const writerSessionId = state.writerSessionId ?? randomUUID();
-    const milestoneContext = unit.milestone
-      ? `\nMilestone: ${unit.milestone.id} (readiness stage: ${unit.milestone.stage})`
-      : "";
-    const validationContext = state.validationFeedback &&
-      (state.validationFeedback.diagnostics.length || state.validationFeedback.protectionUnverified || state.validationFeedback.milestoneReadiness)
-      ? `\nRepair the staged draft using these native validation findings: ${JSON.stringify(state.validationFeedback)}\n`
-      : "";
-    const blockers = state.reviewerFeedback.flatMap((review) => review.blockers);
-    const editorialContext = blockers.length
-      ? `\nResolve these Editorial review blockers in the Story: ${JSON.stringify(blockers)}\n`
-      : "";
     const authorPrompts: QuestionSetPrompt[] = [];
-    const completed = await runPi(state, context, {
-      role: "author", sessionId: writerSessionId,
-      skills: [...skillNames].map((name) => inventory.get(name)),
-      tools: [
-        ...createPiWorkspaceTools(workspace, { profile: "writer" }),
-        createAskAuthorTool(async (prompt) => {
-          if (!(await worktree.matchesTree(baselineSha))) {
-            throw new Error("Cannot call ask_author after modifying Story files. Finish your turn cleanly so the approval gates can inspect your staged draft.");
-          }
-          authorPrompts.push(prompt);
-        }),
-      ],
-      prompt: `Turn objective: ${state.objective}\nWork unit: ${unit.objective}${milestoneContext}${formatAuthorContext(state.authorResponses)}\n${validationContext}${editorialContext}` +
-        (state.writerSessionId && !validationContext ? "Continue the Work unit from its staged files.\n" : "") +
-        "Use the supplied tools and skills to edit canonical draft records in /story. Stay within the Work unit objective, or call ask_author without making writes if blocked on author direction.",
-    });
+    let completed: boolean;
+    try {
+      const skillNames = new Set<NovelTeaSkillName>(["nt-catalog", ...unit.skills]);
+      const milestoneContext = unit.milestone
+        ? `\nMilestone: ${unit.milestone.id} (readiness stage: ${unit.milestone.stage})`
+        : "";
+      const validationContext = state.validationFeedback &&
+        (state.validationFeedback.diagnostics.length || state.validationFeedback.protectionUnverified || state.validationFeedback.milestoneReadiness)
+        ? `\nRepair the staged draft using these native validation findings: ${JSON.stringify(state.validationFeedback)}\n`
+        : "";
+      const blockers = state.reviewerFeedback.flatMap((review) => review.blockers);
+      const editorialContext = blockers.length
+        ? `\nResolve these Editorial review blockers in the Story: ${JSON.stringify(blockers)}\n`
+        : "";
+      completed = await runPi(state, context, {
+        role: "author", sessionId: writerSessionId,
+        skills: [...skillNames].map((name) => inventory.get(name)),
+        tools: [
+          ...createPiWorkspaceTools(workspace, { profile: "writer" }),
+          createAskAuthorTool(async (prompt) => {
+            if (!(await worktree.matchesTree(baselineSha))) {
+              throw new Error("Cannot call ask_author after modifying Story files. Finish your turn cleanly so the approval gates can inspect your staged draft.");
+            }
+            authorPrompts.push(prompt);
+          }),
+        ],
+        prompt: `Turn objective: ${state.objective}\nWork unit: ${unit.objective}${milestoneContext}${formatAuthorContext(state.authorResponses)}\n${validationContext}${editorialContext}` +
+          (state.writerSessionId && !validationContext ? "Continue the Work unit from its staged files.\n" : "") +
+          "Use the supplied tools and skills to edit canonical draft records in /story. Stay within the Work unit objective, or call ask_author without making writes if blocked on author direction.",
+      });
+    } finally {
+      await workspace.dispose?.();
+    }
     await worktree.assertHead(state.branchRef, state.commitSha);
     if (!completed && await worktree.matchesTree(baselineSha)) return { writerSessionId };
     if (completed && authorPrompts.length > 0) {

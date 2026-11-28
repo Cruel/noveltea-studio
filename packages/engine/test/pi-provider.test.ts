@@ -1084,3 +1084,69 @@ test("mixed role preset assigns Sol to planning and Editorial review and Luna hi
   });
   assert.doesNotMatch(solOnlyFake.calls[0]!.systemPrompt, /bounded single-stage units/i);
 });
+
+test("suppressed ambient Pi credentials cannot authorize a Turn without owner credentials", async t => {
+  const { ModelRuntime } = await import("@earendil-works/pi-coding-agent");
+  const { InMemoryCredentialStore } = await import("@earendil-works/pi-ai");
+  const f = await createFixture(t);
+  const hostDir = join(f.root, "host-pi");
+  await mkdir(hostDir);
+  await writeFile(join(hostDir, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "host-file-secret" } }));
+  const originalKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "host-env-secret";
+  t.after(() => { if (originalKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = originalKey; });
+  const credentials = new InMemoryCredentialStore();
+  const ownerRuntime = await ModelRuntime.create({ credentials, modelsPath: null, refreshOnCreate: false });
+  const model = ownerRuntime.getModels("openai")[0]!;
+  assert.ok(model);
+  assert.equal((await ownerRuntime.getAuth(model))?.auth.apiKey, "host-env-secret");
+  assert.throws(() => createPiRuntimeProvider({ suppressAmbientHostCredentials: true, sessionsDir: f.sessionsDir, agentDir: hostDir }), /owner ModelRuntime/);
+  const engine = new StoryEngine({
+    ...f,
+    runtime: createPiRuntimeProvider({ suppressAmbientHostCredentials: true, modelRuntime: () => ownerRuntime,
+      sessionsDir: f.sessionsDir, agentDir: hostDir }),
+    roles: { planner: { model: model.provider + "/" + model.id } },
+  });
+  t.after(() => engine.close());
+  await assert.rejects(engine.startTurn({ ownerId: "owner-empty", threadId: "thread-empty", storyRoot: f.storyRoot, objective: "Check Story" }),
+    /No usable Pi credential for owner provider/);
+  // Even a stored placeholder must not make an ambient environment key usable.
+  await credentials.modify("openai", async () => ({ type: "api_key", key: "" }));
+  assert.equal((await ownerRuntime.getAuth(model))?.auth.apiKey, "host-env-secret");
+  await assert.rejects(engine.startTurn({ ownerId: "owner-empty", threadId: "thread-placeholder", storyRoot: f.storyRoot, objective: "Check Story" }),
+    /No usable Pi credential for owner provider/);
+});
+
+test("suppressed ambient Pi credentials permit explicitly supplied owner credentials", async t => {
+  const f = await createFixture(t);
+  const model = makeModel("openai-codex", "gpt-6.2-sol");
+  const fake = createFakeModelRuntime([model], call => call.context.messages.at(-1)?.role === "toolResult"
+    ? { text: "Done." } : { toolCalls: [{ name: "complete_turn", arguments: {} }] });
+  Object.assign(fake.runtime, {
+    listCredentials: async () => [{ providerId: model.provider, type: "oauth" }],
+    getAuth: async () => ({ source: "OAuth", auth: { apiKey: "owner-token", baseUrl: "https://owner.example" } }),
+  });
+  const owners: string[] = [];
+  const engine = new StoryEngine({
+    ...f,
+    runtime: createPiRuntimeProvider({
+      suppressAmbientHostCredentials: true,
+      modelRuntime: ownerId => { owners.push(ownerId); return fake.runtime; },
+      sessionsDir: f.sessionsDir,
+    }),
+    roles: { planner: { model: model.provider + "/" + model.id } },
+  });
+  t.after(() => engine.close());
+  await engine.startTurn({ ownerId: "owner-explicit", threadId: "thread-explicit", storyRoot: f.storyRoot, objective: "Check Story" });
+  assert.deepEqual(owners, ["owner-explicit"]);
+  assert.ok(fake.calls.length > 0);
+  for (const call of fake.calls) {
+    assert.equal(call.options?.apiKey, "owner-token");
+    assert.equal(call.model.baseUrl, "https://owner.example");
+  }
+  const second = await createFixture(t);
+  const before = fake.calls.length;
+  await assert.rejects(engine.startTurn({ ownerId: "owner-other", threadId: "thread-other", storyRoot: second.storyRoot, objective: "Check Story" }),
+    /cannot be shared between owners/);
+  assert.equal(fake.calls.length, before, "No provider call for a different owner");
+});

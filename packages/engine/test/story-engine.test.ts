@@ -3206,7 +3206,14 @@ test("injected backend, hierarchical Role profiles and typed events cover a full
   const ordered = ["unit_dispatched", "draft_snapshotted", "validation_completed", "review_lens_completed", "review_completed", "checkpoint_committed"] as const;
   assert.deepEqual(ordered.map((type) => eventTypes.indexOf(type)), ordered.map((type) => eventTypes.indexOf(type)).sort((a, b) => a - b));
   assert.ok(ordered.every((type) => eventTypes.includes(type)));
-  assert.equal(events.filter((event) => event.type === "usage_updated").reduce((sum, event) => sum + event.delta.tokens, 0), result.usage.tokens);
+  const usages = events.filter(event => event.type === "usage_updated");
+  assert.equal(usages.reduce((sum, event) => sum + event.delta.tokens, 0), result.usage.tokens);
+  let runningTokens = 0;
+  for (const event of usages) {
+    runningTokens += event.delta.tokens;
+    assert.equal(event.total.tokens, runningTokens);
+  }
+  assert.equal(usages.at(-1)?.total.calls, result.usage.calls);
   assert.equal(events.filter((event) => event.type === "node_started").length, events.filter((event) => event.type === "node_completed").length);
 });
 
@@ -3298,5 +3305,49 @@ for (const crashAt of ["planner", "following-author", "settlement"] as const) {
       crashAt === "settlement" ? /Mara watches the harbor/ : /Mara watches the quay/);
     assert.deepEqual(await read(), [{ ...before, deliveryId: null }]);
     assert.deepEqual((await reopened.inspectThread(turn))?.pendingSteering, []);
+  });
+}
+
+for (const outcome of ["success", "error", "abort"] as const) {
+  test(`author step disposes its backend once before snapshot or on ${outcome}`, async t => {
+    const { createLocalWorkspaceBackend } = await import("../src/index.js");
+    const f = await fixture(t);
+    let disposeCount = 0;
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    let snapshotObserved = false;
+    const engine = new StoryEngine({
+      ...f, roles,
+      workspaceBackendFactory: async context => {
+        const backend = await createLocalWorkspaceBackend(context);
+        return context.step === "author" ? { ...backend, async dispose() {
+          disposeCount++;
+          assert.equal(f.git("for-each-ref", "--format=%(objectname)", "refs/noveltea/drafts"), "");
+          // Simulate a sandbox flushing its last writes while being torn down.
+          if (outcome === "success") await backend.edit({ path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+        } } : backend;
+      },
+      onEvent(event) {
+        if (event.type === "draft_snapshotted") snapshotObserved = disposeCount === 1;
+      },
+      runtime: scripted(dispatch(turn.objective), async request => {
+        started();
+        if (outcome === "error") throw new Error("writer failure");
+        if (outcome === "abort") {
+          if (!request.signal.aborted) await new Promise<void>(resolve => request.signal.addEventListener("abort", () => resolve(), { once: true }));
+          request.signal.throwIfAborted();
+        }
+      }, complete),
+    });
+    t.after(() => engine.close());
+    const running = engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+    if (outcome === "error") await assert.rejects(running, /writer failure/);
+    else {
+      if (outcome === "abort") { await ready; await engine.cancelTurn(turn); }
+      await running;
+    }
+    assert.equal(disposeCount, 1);
+    assert.equal(snapshotObserved, outcome === "success");
+    if (outcome === "success") assert.match(f.git("show", "HEAD:characters/mara.md"), /harbor/);
   });
 }

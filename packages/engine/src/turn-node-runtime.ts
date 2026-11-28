@@ -22,6 +22,7 @@ export type Destination = WorkNode | "await_author" | typeof END;
 export interface LensJob {
   state: TurnState;
   lens: ReviewLens;
+  baseUsage?: TurnUsage;
 }
 
 export interface NodeContext {
@@ -100,6 +101,11 @@ export function createTurnRuntime(
 
   async function emitSnapshot(state: TurnState, worktree: Awaited<ReturnType<typeof openThreadWorktree>>,
     type: "draft_snapshotted" | "checkpoint_committed", sha: string) {
+    const activity = activities.get(JSON.stringify([state.ownerId, state.threadId]));
+    if (activity) {
+      activity.liveState = { ...state, ...(type === "draft_snapshotted"
+        ? { draftSha: sha } : { commitSha: sha, draftSha: null }) };
+    }
     if (!options.onEvent) return;
     // The Git operation has already succeeded. Observability must not invalidate it.
     try {
@@ -307,7 +313,17 @@ export function createTurnRuntime(
       tokens: context.usage.tokens + delta.tokens,
       costUsd: context.usage.costUsd + delta.costUsd,
     };
-    emit(state, { type: "usage_updated", delta });
+    // Parallel review lenses have independent budget contexts. Aggregate their
+    // completed calls into the shared live inspection before publishing totals.
+    const activity = context.activity;
+    if (lens && activity) {
+      const previous = activity.liveUsage ?? (() => state.usage);
+      const base = previous();
+      const total = { ...base, calls: base.calls + delta.calls,
+        tokens: base.tokens + delta.tokens, costUsd: base.costUsd + delta.costUsd };
+      activity.liveUsage = () => total;
+    }
+    emit(state, { type: "usage_updated", delta, total: activity?.liveUsage?.() ?? usageAtBoundary(context) });
     cancel?.throwIfAborted();
     if (!signal.aborted && result && remaining.maxCostUsd !== undefined && result.costUsd === undefined) {
       throw new Error("PiRuntimeProvider must report costUsd when the Turn has a cost ceiling.");

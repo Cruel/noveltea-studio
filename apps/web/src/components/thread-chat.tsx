@@ -3,14 +3,14 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { MessageSquare } from 'lucide-react'
 import type { ServiceEvent, ThreadView, CreativeMode } from '../lib/turn-service'
 import { getThreadView, postTurn, postResume } from '../lib/turn-client'
-import { subscribeThreadEvents } from '../lib/thread-events'
+import { subscribeThreadEvents, threadEventRefreshesView, type ConnectionState } from '../lib/thread-events'
 import { Button } from './ui/button'
 import { AuthorPromptCard, type ResumeResponse, type StagedDiff } from './author-prompt-card'
 
 type Inspection = NonNullable<ThreadView['inspection']>
 type Review = Inspection['reviewerFeedback'][number]
 type Validation = NonNullable<Inspection['validationFeedback']>
-type Activity = { nodes: string[]; unit?: string; reviewRound?: number;
+type Activity = { nodes: string[]; unit?: string; reviewRound?: number; usage?: Inspection['usage'];
   validation?: { feedback: Validation; needsRepair: boolean }; reviews?: readonly Review[];
   lenses?: NonNullable<Inspection['reviewLensFeedback']> }
 const validationNeedsRepair = (feedback: Validation) => feedback.diagnostics.length > 0 ||
@@ -22,20 +22,34 @@ export function activityFromSnapshot(view: ThreadView): Activity {
   const inspection = view.inspection
   return { nodes: inspection?.status === 'active' ? [...inspection.activeNodes] : [],
     unit: inspection?.activeUnits[0]?.title ?? inspection?.activeUnits[0]?.objective,
-    reviewRound: inspection?.reviewRound,
+    reviewRound: inspection?.reviewRound, usage: inspection?.usage,
     validation: inspection?.validationFeedback ? { feedback: inspection.validationFeedback, needsRepair: validationNeedsRepair(inspection.validationFeedback) } : undefined,
     reviews: inspection?.reviewerFeedback, lenses: inspection?.reviewLensFeedback }
 }
 
 export function applyActivityEvent(previous: Activity, event: ServiceEvent): Activity {
   switch (event.type) {
-    case 'turn_started': return event.kind === 'start' ? { nodes: [] } : { ...previous, nodes: [] }
+    case 'turn_started': return event.kind === 'start'
+      ? { nodes: [], usage: { calls: 0, tokens: 0, costUsd: 0, elapsedMs: 0 } }
+      : { ...previous, nodes: [], usage: undefined }
     case 'node_started': return { ...previous, nodes: [...new Set([...previous.nodes, nodeKey(event)])] }
     case 'node_completed': return { ...previous, nodes: previous.nodes.filter(node => node !== nodeKey(event)) }
-    case 'unit_dispatched': return { nodes: previous.nodes, unit: event.unit.title ?? event.unit.objective, reviewRound: 0 }
+    case 'unit_dispatched': return { nodes: previous.nodes, usage: previous.usage, unit: event.unit.title ?? event.unit.objective, reviewRound: 0 }
     case 'validation_completed': return { ...previous, validation: { feedback: event.feedback, needsRepair: event.needsRepair } }
     case 'review_lens_completed': return { ...previous, lenses: { ...previous.lenses, [event.lens]: event.feedback } }
     case 'review_completed': return { ...previous, reviewRound: event.reviewRound, reviews: event.feedback, lenses: {} }
+    case 'usage_updated': {
+      const old = previous.usage
+      // The snapshot may already include a buffered event. Totals, not deltas,
+      // keep duplicates and snapshot overlap from incrementing usage twice.
+      const usage = old ? {
+        calls: Math.max(old.calls, event.total.calls),
+        tokens: Math.max(old.tokens, event.total.tokens),
+        costUsd: Math.max(old.costUsd, event.total.costUsd),
+        elapsedMs: Math.max(old.elapsedMs, event.total.elapsedMs),
+      } : event.total
+      return { ...previous, usage }
+    }
     case 'turn_settled': return { ...previous, nodes: [] }
     default: return previous
   }
@@ -88,6 +102,7 @@ export function ThreadChatView({ view, activity, mode, setMode, prompt, setPromp
     prompt: string; setPrompt: (prompt: string) => void; submit: () => void; pending: boolean; error?: string
     connection: string; respond?: (checkpointId: string, response: ResumeResponse) => void; openDiff?: (diff: StagedDiff | string) => void; control: (action: 'pause' | 'cancel' | 'resume') => void }) {
   const inspection = view?.inspection
+  const usage = activity.usage ?? inspection?.usage
   const [confirmCancel, setConfirmCancel] = useState(false)
   const active = view?.busy || inspection?.status === 'active'
   const resumable = inspection?.status === 'paused' || inspection?.status === 'interrupted'
@@ -112,7 +127,7 @@ export function ThreadChatView({ view, activity, mode, setMode, prompt, setPromp
       {activity.unit && <span>Work unit: {activity.unit}</span>}
       {Boolean(activity.reviewRound) && <span>Review round {activity.reviewRound}</span>}
       <ActivityFeedback activity={activity} />
-      {inspection && <span>{inspection.usage.calls} calls · {inspection.usage.tokens} tokens · ${inspection.usage.costUsd.toFixed(4)}</span>}
+      {usage && <span>{usage.calls} calls · {usage.tokens} tokens · ${usage.costUsd.toFixed(4)}</span>}
       {inspection?.pendingAuthorPrompt && !active && <span>Waiting for author: {nodeLabel(inspection.pendingAuthorPrompt.kind)}</span>}
       {active && inspection?.pauseRequested && <span>Pause requested · waiting for the active node to finish</span>}
       <div className="actions">
@@ -145,34 +160,31 @@ export function ThreadChatView({ view, activity, mode, setMode, prompt, setPromp
 export function ThreadChat({ threadId, openDiff }: { threadId: string; openDiff?: (diff: StagedDiff | string) => void }) {
   const client = useQueryClient()
   const queryKey = ['thread', threadId]
-  const query = useQuery({ queryKey, queryFn: () => getThreadView(threadId),
-    // Catch up usage while active even if a proxy buffers the stream.
-    refetchInterval: q => q.state.data?.busy ? 1500 : false })
-  const [activity, setActivity] = useState<Activity>({ nodes: [] })
-  const [connection, setConnection] = useState('Connecting…')
+  const [connection, setConnection] = useState<ConnectionState>('connecting')
+  const query = useQuery({ queryKey, queryFn: ({ signal }) => getThreadView(threadId, false, signal),
+    enabled: connection !== 'unauthorized', retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false })
+  const [liveActivity, setActivity] = useState<Activity>()
   const [selectedMode, setMode] = useState<CreativeMode>()
   const [prompt, setPrompt] = useState('')
   useEffect(() => {
     return subscribeThreadEvents(threadId, {
       onSnapshot: view => {
+        void client.cancelQueries({ queryKey: ['thread', threadId] })
         client.setQueryData(['thread', threadId], view)
         setActivity(activityFromSnapshot(view))
-        setConnection('Live')
       },
       onProgress: data => {
-        setActivity(previous => applyActivityEvent(previous, data))
-        if (['thread_changed', 'steering_changed', 'turn_settled', 'usage_updated', 'checkpoint_committed', 'author_prompt_ready', 'validation_completed', 'review_lens_completed', 'review_completed', 'node_started', 'node_completed'].includes(data.type))
-          void client.invalidateQueries({ queryKey: ['thread', threadId] })
+        setActivity(previous => applyActivityEvent(previous ?? activityFromSnapshot(
+          client.getQueryData<ThreadView>(['thread', threadId]) ?? { inspection: null, messages: [], busy: false, defaultMode: 'collaborative' }), data))
+        if (threadEventRefreshesView(data)) void client.invalidateQueries({ queryKey: ['thread', threadId] })
       },
-      onError: () => {
-        setConnection('Reconnecting…')
-        void client.invalidateQueries({ queryKey: ['thread', threadId] })
-      },
+      onConnection: setConnection,
     })
   }, [client, threadId])
-  useEffect(() => {
-    if (query.data) setActivity(activityFromSnapshot(query.data))
-  }, [query.data])
+  // Durable fetches must not erase a newer live review or usage event.
+  const activity = connection === 'live' && liveActivity && (query.data?.busy || query.data?.inspection?.status === 'active') ? liveActivity :
+    query.data ? activityFromSnapshot(query.data) : { nodes: [] }
+  const connectionLabel = { connecting: 'Connecting…', live: 'Live', reconnecting: 'Reconnecting…', unauthorized: 'Sign in again' }[connection]
   const mode = selectedMode ?? query.data?.defaultMode ?? 'collaborative'
   const active = Boolean(query.data?.busy || query.data?.inspection?.status === 'active')
   const mutation = useMutation({
@@ -192,6 +204,6 @@ export function ThreadChat({ threadId, openDiff }: { threadId: string; openDiff?
   })
   return <ThreadChatView view={query.data} activity={activity} mode={mode} setMode={setMode} prompt={prompt}
     setPrompt={setPrompt} submit={() => mutation.mutate('send')} pending={mutation.isPending}
-    error={mutation.error?.message ?? query.error?.message} connection={connection} control={action => mutation.mutate(action)}
+    error={mutation.error?.message ?? query.error?.message} connection={connectionLabel} control={action => mutation.mutate(action)}
     respond={(checkpointId, response) => mutation.mutate({ checkpointId, response })} openDiff={openDiff} />
 }

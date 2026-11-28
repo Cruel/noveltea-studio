@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import type { ThreadKey, ResumeTurnInput } from '@noveltea/engine'
-import type { ServiceEvent, TurnService } from './turn-service'
+import type { ServiceEvent, ThreadView, TurnService } from './turn-service'
 
 /** Subscribe before reading the snapshot so no event can fall into a reconnect gap.
  * Events are transient; clients replace durable state with inspection, not replay deltas.
@@ -8,14 +8,37 @@ import type { ServiceEvent, TurnService } from './turn-service'
 export async function threadEventResponse(service: TurnService, key: ThreadKey, signal: AbortSignal) {
   const encoder = new TextEncoder()
   let send: ((event: ServiceEvent) => void) | undefined
-  const buffered: ServiceEvent[] = []
+  let changed = false
   const unsubscribe = await service.subscribeEvents(key, event => {
     if (send) send(event)
-    else buffered.push(event)
+    else changed = true
   })
-  let snapshot
-  try { snapshot = await service.inspectThread(key) }
-  catch (error) { unsubscribe(); throw error }
+  let disconnected = false
+  const abortBeforeSnapshot = () => { disconnected = true; unsubscribe() }
+  signal.addEventListener('abort', abortBeforeSnapshot, { once: true })
+  if (signal.aborted) abortBeforeSnapshot()
+  let snapshot: ThreadView | undefined
+  try {
+    signal.throwIfAborted()
+    // Inspect against a quiet event boundary. An event overlapping inspection
+    // can already be reflected in its result (notably a new Turn or a review
+    // round), so replaying that event after the snapshot is not generally safe.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      changed = false
+      snapshot = await service.inspectThread(key)
+      signal.throwIfAborted()
+      if (!changed) break
+    }
+    if (changed) {
+      // No consistent initial boundary yet. Let the client catch up and retry
+      // rather than sending a potentially regressive or truncated replay.
+      unsubscribe()
+      return new Response('Thread changed during inspection', { status: 503, headers: { 'Cache-Control': 'no-store' } })
+    }
+  } catch (error) {
+    if (!disconnected) unsubscribe()
+    throw error
+  } finally { signal.removeEventListener('abort', abortBeforeSnapshot) }
   let cleanup = () => unsubscribe()
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -38,10 +61,8 @@ export async function threadEventResponse(service: TurnService, key: ThreadKey, 
       const frame = (name: string, data: unknown) => write('event: ' + name + '\ndata: ' + JSON.stringify(data) + '\n\n')
       frame('snapshot', snapshot)
       send = event => frame('progress', event)
-      for (const event of buffered) send(event)
-      buffered.length = 0
       if (!closed) {
-        timer = setInterval(() => write(': heartbeat\n\n'), 15_000)
+        timer = setInterval(() => frame('heartbeat', null), 15_000)
         signal.addEventListener('abort', cleanup, { once: true })
         if (signal.aborted) cleanup()
       }

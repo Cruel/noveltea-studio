@@ -18,7 +18,7 @@ export type TurnEvent = ThreadKey & (
   | { type: "review_completed"; reviewRound: number; feedback: readonly ReviewFeedback[] }
   | { type: "author_prompt_ready"; prompt: AuthorPrompt | TurnPausePrompt }
   | { type: "checkpoint_committed"; commitSha: string; changedPaths: readonly string[] }
-  | { type: "usage_updated"; delta: TurnUsage }
+  | { type: "usage_updated"; delta: TurnUsage; total: TurnUsage }
   | { type: "turn_settled"; status: "completed" | "paused" | "cancelled" | "interrupted" }
 );
 export type TurnEventListener = (event: TurnEvent) => void;

@@ -849,3 +849,35 @@ async function deletionWorkflow(t: import('node:test').TestContext, database?: D
 test('Thread deletion removes execution checkpoints, preserves Git and fork independence, and retries partial failure (SQLite)', { timeout: 30_000 }, t => deletionWorkflow(t))
 test('Thread deletion removes execution checkpoints, preserves Git and fork independence, and retries partial failure (Postgres)', { timeout: 30_000, skip: !pgUrl },
   t => withDisposablePostgres(pgUrl!, options => deletionWorkflow(t, options)))
+
+test('SSE abort unsubscribes during initial inspection and after opening', async () => {
+  const key = { ownerId: 'owner', threadId: 'thread' }
+  const snapshot: ThreadView = { messages: [], inspection: null, busy: false, defaultMode: 'collaborative' }
+  let unsubscribed = 0
+  let release!: (view: ThreadView) => void
+  let inspecting!: () => void
+  const started = new Promise<void>(resolve => { inspecting = resolve })
+  const service = {
+    subscribeEvents: async () => () => { unsubscribed++ },
+    inspectThread: async () => { inspecting(); return new Promise<ThreadView>(resolve => { release = resolve }) },
+  } as unknown as import('../src/lib/turn-service').TurnService
+  const initialAbort = new AbortController()
+  const pending = threadEventResponse(service, key, initialAbort.signal)
+  const rejected = assert.rejects(pending, { name: 'AbortError' })
+  await started
+  initialAbort.abort()
+  assert.equal(unsubscribed, 1)
+  release(snapshot)
+  await rejected
+  assert.equal(unsubscribed, 1)
+
+  const connected = new AbortController()
+  const response = await threadEventResponse({ ...service, inspectThread: async () => snapshot }, key, connected.signal)
+  assert.equal(response.headers.get('X-Accel-Buffering'), 'no')
+  assert.match(response.headers.get('Cache-Control')!, /no-transform/)
+  const reader = response.body!.getReader()
+  assert.equal((await readFrame(reader)).name, 'snapshot')
+  connected.abort()
+  assert.equal((await reader.read()).done, true)
+  assert.equal(unsubscribed, 2)
+})

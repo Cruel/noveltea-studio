@@ -121,13 +121,14 @@ export function createReviewNode({
       if (budget.maxModelCalls !== undefined) budget.maxModelCalls = share(budget.maxModelCalls);
       if (budget.maxTokens !== undefined) budget.maxTokens = share(budget.maxTokens);
       if (budget.maxCostUsd !== undefined) budget.maxCostUsd /= lenses.length;
-      const job: LensJob = { lens, state: { ...state, budget, usage: emptyUsage } };
+      const job: LensJob = { lens, baseUsage: state.usage, state: { ...state, budget, usage: emptyUsage } };
       return new Send("independent_review", job);
     });
   });
 
-  async function reviewLens({ lens, state }: LensJob, activity: TurnActivity<TurnState> | undefined) {
+  async function reviewLens({ lens, state, baseUsage }: LensJob, activity: TurnActivity<TurnState> | undefined) {
     const targetSha = reviewTargetSha(state);
+    if (activity && !activity.liveUsage && baseUsage) activity.liveUsage = () => baseUsage;
     const { context, deadline } = createNodeContext(activity, performance.now(), emptyUsage);
     const timer = startWallTimer(deadline, state.budget.maxWallTimeMs);
     // One reconciliation for overlapping readers, including when Send tasks replay after restart.
@@ -173,6 +174,7 @@ export function createReviewNode({
       if (result.rescueRef) rescueRef = result.rescueRef;
     }
     usage.elapsedMs += batchElapsed;
+    if (activity) activity.liveUsage = () => usage;
     let update: typeof GraphState.Update = {
       usage, completedLenses, lensResults: null, ...(rescueRef ? { rescueRef } : {}),
     };

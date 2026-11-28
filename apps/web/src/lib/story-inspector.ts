@@ -20,7 +20,7 @@ export function snapshotActivity(view: ThreadView): Activity {
   return { milestoneIds: view.inspection?.status === 'active' ? view.inspection.activeUnits.flatMap(u => u.milestone ? [u.milestone.id] : []) : [] }
 }
 export function inspectorEventRefreshesCatalog(event: ServiceEvent) {
-  return ['draft_snapshotted', 'checkpoint_committed', 'unit_dispatched', 'turn_settled', 'thread_changed', 'node_completed', 'author_prompt_ready'].includes(event.type)
+  return ['draft_snapshotted', 'checkpoint_committed', 'turn_settled', 'author_prompt_ready'].includes(event.type)
 }
 export function applyInspectorEvent(previous: Activity, event: ServiceEvent): Activity {
   switch (event.type) {

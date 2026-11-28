@@ -3,12 +3,12 @@ import type { CreativeMode, ThreadView } from './turn-service'
 
 const url = (threadId: string) => '/api/threads/' + encodeURIComponent(threadId) + '/turn'
 async function check(response: Response) {
-  if (!response.ok) throw new Error((await response.text()) || 'Thread request failed')
+  if (!response.ok) throw Object.assign(new Error((await response.text()) || 'Thread request failed'), { status: response.status })
   return response
 }
 
-export async function getThreadView(threadId: string, includeHistory = false): Promise<ThreadView> {
-  return (await check(await fetch(url(threadId) + (includeHistory ? '?history=1' : '')))).json()
+export async function getThreadView(threadId: string, includeHistory = false, signal?: AbortSignal): Promise<ThreadView> {
+  return (await check(await fetch(url(threadId) + (includeHistory ? '?history=1' : ''), { signal }))).json()
 }
 export type TurnRequest = { objective: string; mode: CreativeMode }
   | { action: 'steer'; message: string }

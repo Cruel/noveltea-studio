@@ -160,6 +160,8 @@ export type WorkspaceBackendFactory = (context: WorkspaceBackendContext) =>
   WorkspaceToolBackend | Promise<WorkspaceToolBackend>;
 
 export interface WorkspaceToolBackend {
+  /** Release step-scoped resources before Git snapshots the draft. */
+  dispose?(): void | Promise<void>;
   readonly hasAttachedSources: boolean;
   readonly installedSkills: InstalledSkillInventory | null;
   read(params: ReadFileParams): Promise<ReadFileResult>;
