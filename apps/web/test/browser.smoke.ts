@@ -66,6 +66,7 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     // Component contract: drive the actual React composer while a scripted
     // transport supplies snapshots/progress. Real engine coverage is separate.
     const posted: Array<{ objective: string; mode: string }> = []
+    const resumed: unknown[] = []
     let snapshot = initial
     let streamConnections = 0
     const endpoint = '**/api/threads/' + threadId
@@ -77,6 +78,10 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
           id: String(index), threadId, ownerId: 'local-admin', kind: 'author_prompt',
           body: prompt.objective, createdAt: '2026-01-01T00:00:00Z', commitSha: null, payloadJson: null,
         })) }
+        await route.fulfill({ status: 202 })
+      } else if (route.request().method() === 'PATCH') {
+        resumed.push(route.request().postDataJSON())
+        snapshot = { ...snapshot, inspection: null, busy: false }
         await route.fulfill({ status: 202 })
       } else await route.fulfill({ json: snapshot })
     })
@@ -106,12 +111,43 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.getByText('Turn running', { exact: true }).waitFor()
     await page.getByText('Work unit: Live work', { exact: true }).waitFor()
     await page.getByText('Review round 2', { exact: true }).waitFor()
-    assert.ok(streamConnections > beforeReconnect)
+    // The GET refetch can render the new snapshot before the SSE reconnect.
+    for (let i = 0; i < 100 && streamConnections <= beforeReconnect; i++) await delay(50)
+    assert.ok(streamConnections > beforeReconnect, 'Expected SSE reconnect')
     assert.equal(await page.getByText('Collaborative prompt', { exact: true }).count(), 1)
     assert.equal(await page.getByText('Autonomous prompt', { exact: true }).count(), 1)
     await page.reload()
     await page.getByText('Turn running', { exact: true }).waitFor()
     assert.equal(await page.getByText('Autonomous prompt', { exact: true }).count(), 1)
+    // Reload into a durable Foundation pause and exercise the actual card,
+    // staged Diff tab jump, and checkpoint-bound PATCH request.
+    const baseSha = 'a'.repeat(40)
+    const draftSha = 'b'.repeat(40)
+    snapshot = { ...snapshot, busy: false, inspection: {
+      status: 'paused', checkpointId: 'foundation-checkpoint', commitSha: baseSha, draftSha,
+      activeNodes: [], activeUnits: [], usage: { calls: 4, tokens: 52, costUsd: 0.04, elapsedMs: 100 },
+      pendingAuthorPrompt: { kind: 'foundation_approval', summary: 'Approve Creative Direction',
+        draftSha, foundationId: 'creative-direction.harbor', foundationTitle: 'Harbor',
+        foundationPath: 'creative-direction/harbor.md', direction: [{ label: 'Premise', value: 'A harbor mystery' }],
+        decisions: [{ id: 'pace', statement: 'Balanced pacing', origin: 'agent', authority: 'delegated' }],
+      },
+    } }
+    await page.route(endpoint + '/turn?stagedDiff=*', async route => {
+      assert.equal(new URL(route.request().url()).searchParams.get('stagedDiff'), 'foundation-checkpoint')
+      await route.fulfill({ json: { commitSha: baseSha, draftSha, patch: '+Balanced pacing' } })
+    })
+    await page.reload()
+    await page.getByRole('heading', { name: 'Foundation approval' }).waitFor()
+    await page.getByText('A harbor mystery', { exact: false }).waitFor()
+    await page.getByRole('button', { name: /Inspect staged diff/ }).click()
+    assert.equal(await page.getByRole('tab', { name: 'Diff' }).getAttribute('aria-selected'), 'true')
+    await page.getByText('+Balanced pacing', { exact: true }).waitFor()
+    await page.getByRole('checkbox', { name: /Balanced pacing/ }).check()
+    await page.getByRole('button', { name: 'Approve selected decisions' }).click()
+    await page.getByRole('heading', { name: 'Foundation approval' }).waitFor({ state: 'detached' })
+    assert.deepEqual(resumed, [{ checkpointId: 'foundation-checkpoint',
+      response: { kind: 'foundation_approval', decision: 'approve', acceptedDecisionIds: ['pace'] } }])
+    await page.unroute(endpoint + '/turn?stagedDiff=*')
     await page.unroute(endpoint + '/turn')
     await page.unroute(endpoint + '/events')
     await page.reload()
