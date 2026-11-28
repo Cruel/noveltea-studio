@@ -26,7 +26,7 @@ function reviewTargetSha(state: TurnState): string {
 const finalReviewLenses = Object.keys(FINAL_REVIEW_LENSES) as ReviewLens[];
 
 export function createReviewNode({
-  activityFor, atBoundary, cancelAt, narrative, pauseAt, piWorkspace, runPi,
+  activityFor, atBoundary, cancelAt, narrative, pauseAt, piWorkspace, runPi, emit,
 }: ReturnType<typeof createTurnRuntime>) {
   const readingWorktrees = new Map<string, { ready: Promise<{ rescueRef: string | null }>; readers: number }>();
 
@@ -35,7 +35,7 @@ export function createReviewNode({
     if (!unit) throw new Error("No Work unit to review.");
     const baseSha = unit.review === "final" ? state.turnBaseSha : state.commitSha;
     const targetSha = reviewTargetSha(state);
-    const { workspace, inventory } = await piWorkspace(state);
+    const { workspace, inventory } = await piWorkspace(state, "reviewer", lens);
     const reviews: ReviewFeedback[] = [];
     const completed = await runPi(state, context, {
       role: "reviewer", sessionId: randomUUID(),
@@ -57,10 +57,12 @@ export function createReviewNode({
     }, lens);
     if (!completed) return;
     if (reviews.length !== 1) throw new Error("Reviewer must submit exactly one Editorial verdict.");
+    if (lens) emit(state, { type: "review_lens_completed", lens, feedback: reviews[0]! });
     return reviews[0]!;
   }
 
   function finishReview(state: TurnState, reviewerFeedback: ReviewFeedback[]): Partial<TurnState> {
+    emit(state, { type: "review_completed", feedback: reviewerFeedback });
     const unit = state.activeUnits[0]!;
     const update = { reviewerFeedback, reviewRound: state.reviewRound + 1 };
     const blockers = reviewerFeedback.flatMap((review) => review.blockers);

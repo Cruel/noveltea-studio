@@ -67,7 +67,7 @@ export type {
   ValidationEscalationResponse,
 } from "./author-prompt.js";
 export type { DraftDiagnostic, MilestoneReadiness, ProtectedDecisionFinding, ValidationFeedback } from "./draft-validation.js";
-export { createMixedRoleConfigs, type PiRole, type PiRoleConfig, type PiRoleConfigs, type PiRunRequest, type PiRunResult, type PiRuntimeProvider } from "./pi-runtime.js";
+export { createMixedRoleConfigs, type PiRole, type PiRoleConfig, type PiRoleConfigs, type RoleScope, type RoleProfiles, type PiRunRequest, type PiRunResult, type PiRuntimeProvider } from "./pi-runtime.js";
 export {
   createPiRuntimeProvider,
   isLunaModelId,
@@ -77,7 +77,8 @@ export {
   type PiThinkingLevel,
 } from "./pi-provider.js";
 export type { BudgetLimit, TurnBudget, TurnUsage } from "./turn-budget.js";
-export type { Steering, SteeringInput, ThreadKey, TurnPausePrompt } from "./turn-controls.js";
+export { resolveRoleProfile } from "./role-profiles.js";
+export type { SteeringStore, Steering, SteeringInput, ThreadKey, TurnPausePrompt } from "./turn-controls.js";
 export {
   createPiLangSmithExtension,
   type CreatePiLangSmithExtensionOptions,
@@ -106,6 +107,10 @@ export type {
   ReadFileResult,
   WorkspaceReadScope,
   WorkspaceToolBackend,
+  WorkspaceBackendContext,
+  WorkspaceBackendFactory,
   WriteFileParams,
   WriteFileResult,
 } from "./workspace-backend.js";
+
+export type { TurnEvent, TurnEventListener, TurnNode } from "./turn-events.js";

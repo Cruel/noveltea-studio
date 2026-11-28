@@ -491,11 +491,13 @@ export async function createLocalWorkspaceBackend(
 
     async novelteaNarrative(
       request: NovelteaNarrativeRequest,
+      execution?: { readonly signal?: AbortSignal; readonly maxOutputBytes?: number },
     ): Promise<NovelteaNarrativeResult> {
       return runNovelteaNarrative(request, {
         storyRoot: storyRootReal,
         binary: options.novelteaBinary,
-        maxOutputBytes: options.maxNarrativeOutputBytes,
+        maxOutputBytes: execution?.maxOutputBytes ?? options.maxNarrativeOutputBytes,
+        signal: execution?.signal,
       });
     },
   };

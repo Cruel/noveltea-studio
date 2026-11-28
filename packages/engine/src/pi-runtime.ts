@@ -10,6 +10,10 @@ export interface PiRoleConfig {
   readonly thinking?: ThinkingLevel | "off";
 }
 
+export type RoleScope = PiRole | `${PiRole}:${string}`;
+/** Scope-to-profile mapping; callers can assign the same profile to multiple scopes. */
+export type RoleProfiles = Readonly<Partial<Record<RoleScope | "default", PiRoleConfig>>>;
+
 export type PiRoleConfigs = Readonly<Partial<Record<PiRole, PiRoleConfig>>>;
 
 /** Opt-in mixed-model preset; model IDs resolve through the host's configured provider. */
@@ -27,6 +31,8 @@ export interface PiRunRequest {
   readonly role: PiRole;
   readonly roleConfig: PiRoleConfig;
   readonly roles?: PiRoleConfigs;
+  readonly roleScope?: RoleScope;
+  readonly boundedSingleStageUnits?: boolean;
   readonly sessionId: string;
   readonly prompt: string;
   readonly skills: readonly InstalledSkill[];

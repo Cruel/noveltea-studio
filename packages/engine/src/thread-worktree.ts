@@ -222,6 +222,14 @@ export async function openThreadWorktree(storyRoot: string) {
 
   return {
     head, assertHead, assertClean, matchesTree, reconcile,
+    async changedPaths(from: string, to: string): Promise<string[]> {
+      const { stdout } = await exec("git", [
+        "--literal-pathspecs", "diff", "--name-only", "-z", "--no-renames",
+        ...(storyRelative ? [`--relative=${storyPath}`] : ["--relative"]),
+        from, to, "--", storyPath,
+      ], { cwd, env: repositorySubprocessEnv(), maxBuffer: 16 * 1024 * 1024 });
+      return stdout.split("\0").filter(Boolean);
+    },
     async snapshotDraft({ baseSha, ref, threadId, message }: {
       baseSha: string; ref: string; threadId: string; message: string;
     }) {

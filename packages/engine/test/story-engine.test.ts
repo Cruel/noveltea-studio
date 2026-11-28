@@ -3026,3 +3026,210 @@ test("fork checkpoint compatibility replays parallel Editorial lenses against th
   assert.match(await readFile(join(f.storyRoot, path), "utf8"), /source-only edit/);
   assert.match(await readFile(join(targetStoryRoot, path), "utf8"), /original draft/);
 });
+
+for (const backend of ["MemorySaver", "SqliteSaver", "PostgresSaver"] as const) {
+  test(`injected ${backend} preserves a paused Thread and forks its checkpoint`, {
+    skip: backend === "PostgresSaver" && !process.env.DATABASE_URL ? "DATABASE_URL not configured" : false,
+  }, async (t) => {
+    const { MemorySaver } = await import("@langchain/langgraph");
+    const { SqliteSaver } = await import("@langchain/langgraph-checkpoint-sqlite");
+    const { PostgresSaver } = await import("@langchain/langgraph-checkpoint-postgres");
+    const { randomUUID } = await import("node:crypto");
+    const f = await fixture(t);
+    const thread = { ...turn, threadId: `checkpointer-${randomUUID()}` };
+    const targetThreadId = `${thread.threadId}-fork`;
+    const checkpointer = backend === "MemorySaver" ? new MemorySaver()
+      : backend === "SqliteSaver" ? SqliteSaver.fromConnString(f.checkpointPath)
+        : PostgresSaver.fromConnString(process.env.DATABASE_URL!);
+    if (checkpointer instanceof SqliteSaver) t.after(() => checkpointer.db.close());
+    if (checkpointer instanceof PostgresSaver) {
+      t.after(async () => {
+        try {
+          for (const id of [thread.threadId, targetThreadId]) {
+            await checkpointer.deleteThread(JSON.stringify([thread.ownerId, id]));
+          }
+        } finally { await checkpointer.end(); }
+      });
+      await checkpointer.setup();
+    }
+    const events: import("../src/index.js").TurnEvent[] = [];
+    const runtime = scripted(dispatch(thread.objective), async (request) => {
+      engine.requestPause(thread);
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+    });
+    const engine = new StoryEngine({ runtime, roles, skillsDir: f.skillsDir, checkpointer,
+      onEvent: (event) => { events.push(event); } });
+    try {
+      const paused = await engine.startTurn({ ...thread, storyRoot: f.storyRoot });
+      assert.ok(paused.pendingAuthorPrompt);
+      assert.ok(events.some((event) => event.type === "author_prompt_ready" && event.prompt.kind === "turn_pause"));
+      assert.equal(events.at(-1)?.type, "turn_settled");
+    } finally { engine.close(); }
+    const reopened = new StoryEngine({ runtime: scripted(complete), roles, skillsDir: f.skillsDir, checkpointer });
+    t.after(() => reopened.close());
+    const inspection = await reopened.inspectThread(thread);
+    assert.equal(inspection?.status, "paused");
+    const fork = await reopened.forkThread({
+      ownerId: thread.ownerId, sourceThreadId: thread.threadId, targetThreadId,
+      targetStoryRoot: join(dirname(f.storyRoot), "fork"), checkpointId: inspection!.checkpointId!,
+    });
+    assert.equal(fork.inspection.status, "paused");
+    const done = await reopened.resumeTurn({ ownerId: thread.ownerId, threadId: fork.threadId });
+    assert.equal(done.pendingAuthorPrompt, null);
+    assert.notEqual(done.commitSha, f.base);
+    assert.equal((await reopened.inspectThread(thread))?.status, "paused");
+  });
+}
+
+test("custom async Steering store requeues a failed planner and delivers across engine restarts", async (t) => {
+  const f = await fixture(t);
+  type Steering = import("../src/index.js").Steering;
+  type SteeringStore = import("../src/index.js").SteeringStore;
+  const path = join(dirname(f.storyRoot), "steering.json");
+  await writeFile(path, "[]");
+  const readEntries = async (): Promise<Steering[]> => JSON.parse(await readFile(path, "utf8"));
+  const saveEntries = (entries: Steering[]) => writeFile(path, JSON.stringify(entries));
+  const keys: string[] = [];
+  const makeStore = (): SteeringStore => ({
+    async enqueue(input) {
+      keys.push(JSON.stringify([input.ownerId, input.threadId]));
+      const item = { id: "steer-1", message: input.message, status: "pending" } as const;
+      await saveEntries([...await readEntries(), item]);
+      return item;
+    },
+    async listPending(key) {
+      assert.deepEqual(key, { ownerId: turn.ownerId, threadId: turn.threadId });
+      return (await readEntries()).filter((item) => item.status === "pending");
+    },
+    async drainPending(key) {
+      assert.deepEqual(key, { ownerId: turn.ownerId, threadId: turn.threadId });
+      const entries = await readEntries();
+      const pending = entries.filter((item) => item.status === "pending");
+      await saveEntries(entries.map((item) => ({ ...item, status: "delivered" })));
+      return pending;
+    },
+    async requeue(key, items) {
+      assert.equal(key.threadId, turn.threadId);
+      const ids = new Set(items.map(({ id }) => id));
+      await saveEntries((await readEntries()).map((item) =>
+        ids.has(item.id) ? { ...item, status: "pending" } : item));
+    },
+  });
+  const store = makeStore();
+  const message = "Keep the harbor quiet.";
+  const engine: StoryEngine<typeof store> = new StoryEngine({ ...f, roles, steeringStore: store,
+    runtime: scripted(dispatch(turn.objective), async (request) => {
+      const entry = await engine.queueSteering({ ...turn, message });
+      assert.equal(entry.status, "pending");
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+    }, async (request) => {
+      assert.match(request.prompt, /Keep the harbor quiet/);
+      assert.equal((await readEntries()).find(({ id }) => id === "steer-1")?.status, "delivered");
+      throw new Error("Planner interrupted");
+    }),
+  });
+  try {
+    await assert.rejects(engine.startTurn({ ...turn, storyRoot: f.storyRoot }), /Planner interrupted/);
+    assert.equal((await readEntries()).find(({ id }) => id === "steer-1")?.status, "pending");
+  } finally { engine.close(); }
+  const reopened = new StoryEngine({ ...f, roles, steeringStore: makeStore(),
+    runtime: scripted(async (request) => {
+      assert.match(request.prompt, /Keep the harbor quiet/);
+      await complete(request);
+    }),
+  });
+  t.after(() => reopened.close());
+  assert.equal((await reopened.inspectThread(turn))?.pendingSteering[0]?.message, message);
+  await reopened.resumeTurn(turn);
+  assert.equal((await readEntries()).find(({ id }) => id === "steer-1")?.status, "delivered");
+  assert.deepEqual((await reopened.inspectThread(turn))?.pendingSteering, []);
+  assert.deepEqual(keys, [JSON.stringify([turn.ownerId, turn.threadId])]);
+});
+
+test("injected backend, hierarchical Role profiles and typed events cover a full reviewed Turn", async (t) => {
+  const { createLocalWorkspaceBackend, resolveRoleProfile } = await import("../src/index.js");
+  type Event = import("../src/index.js").TurnEvent;
+  const f = await fixture(t, false, {}, true);
+  const events: Event[] = [];
+  const steps: string[] = [];
+  const nativeSteps: string[] = [];
+  const scopes: string[] = [];
+  const profiles = {
+    default: { model: "test/default", thinking: "medium" },
+    author: { model: "test/base" },
+    "author:nt-narrative-composition": { model: "openai-codex/gpt-6-luna", thinking: "low" },
+    reviewer: { model: "test/reviewer" },
+    "reviewer:continuity": { model: "test/continuity" },
+  } as const;
+  assert.deepEqual(resolveRoleProfile("author:nt-catalog", profiles), profiles.author);
+  assert.deepEqual(resolveRoleProfile("planner", profiles), profiles.default);
+  let plans = 0;
+  const engine = new StoryEngine({
+    ...f, roleProfiles: profiles,
+    onEvent(event) {
+      events.push(event);
+      // Payload is detached from execution state; failure is non-fatal.
+      if (event.type === "unit_dispatched") {
+        (event.unit as { objective: string }).objective = "observer mutation";
+        throw new Error("Disconnected listener");
+      }
+    },
+    workspaceBackendFactory: async (context) => {
+      assert.equal(context.threadId, turn.threadId);
+      assert.equal(context.storyRoot, f.storyRoot);
+      steps.push(context.step);
+      const backend = await createLocalWorkspaceBackend(context);
+      return {
+        ...backend,
+        async novelteaNarrative(request, options) {
+          nativeSteps.push(context.step);
+          return backend.novelteaNarrative(request, options);
+        },
+      };
+    },
+    runtime: {
+      async run(request) {
+        scopes.push(request.roleScope!);
+        if (request.role === "planner") {
+          assert.deepEqual(request.roleConfig, profiles.default);
+          assert.equal(request.boundedSingleStageUnits, true);
+          if (plans++ === 0) await dispatch(turn.objective, undefined, "final")(request);
+          else await complete(request);
+        } else if (request.role === "author") {
+          assert.equal(request.roleConfig.model, "openai-codex/gpt-6-luna");
+          assert.equal(request.roleConfig.thinking, "high");
+          assert.doesNotMatch(request.prompt, /observer mutation/);
+          await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+        } else {
+          assert.deepEqual(request.roleConfig, request.roleScope === "reviewer:continuity" ? profiles["reviewer:continuity"] : profiles.reviewer);
+          await passReview(request);
+        }
+        return { tokens: 7, costUsd: 1 };
+      },
+    },
+  });
+  t.after(() => engine.close());
+  const result = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(result.pendingAuthorPrompt, null);
+  assert.deepEqual(new Set(steps), new Set(["planner", "author", "validation", "reviewer"]));
+  assert.ok(nativeSteps.includes("planner"));
+  assert.ok(nativeSteps.includes("validation"));
+  assert.ok(scopes.includes("author:nt-narrative-composition"));
+  assert.ok(scopes.includes("reviewer:continuity"));
+  assert.equal(events[0]?.type, "turn_started");
+  assert.deepEqual(events.at(-1), { type: "turn_settled", ownerId: turn.ownerId, threadId: turn.threadId, status: "completed" });
+  const draft = events.find((event) => event.type === "draft_snapshotted");
+  const commit = events.find((event) => event.type === "checkpoint_committed");
+  assert.ok(draft && commit);
+  assert.deepEqual(draft.changedPaths, ["characters/mara.md"]);
+  assert.deepEqual(commit.changedPaths, ["characters/mara.md"]);
+  assert.equal(commit.commitSha, result.commitSha);
+  assert.equal(draft.draftSha, commit.commitSha);
+  assert.deepEqual(events.filter((event) => event.type === "review_lens_completed").map((event) => event.lens).sort(), ["continuity", "fairness", "voice"]);
+  const eventTypes = events.map((event) => event.type);
+  const ordered = ["unit_dispatched", "draft_snapshotted", "validation_completed", "review_lens_completed", "review_completed", "checkpoint_committed"] as const;
+  assert.deepEqual(ordered.map((type) => eventTypes.indexOf(type)), ordered.map((type) => eventTypes.indexOf(type)).sort((a, b) => a - b));
+  assert.ok(ordered.every((type) => eventTypes.includes(type)));
+  assert.equal(events.filter((event) => event.type === "usage_updated").reduce((sum, event) => sum + event.delta.tokens, 0), result.usage.tokens);
+  assert.equal(events.filter((event) => event.type === "node_started").length, events.filter((event) => event.type === "node_completed").length);
+});

@@ -2,8 +2,10 @@ import { realpath } from "node:fs/promises";
 import { Command, END, type LangGraphRunnableConfig, type Send } from "@langchain/langgraph";
 import type { ReviewLens } from "./editorial-review.js";
 import { createLocalWorkspaceBackend } from "./local-workspace-backend.js";
-import { runNovelteaNarrative, type NovelteaNarrativeRequest } from "./noveltea-narrative.js";
-import type { PiRunRequest, PiRunResult } from "./pi-runtime.js";
+import type { NovelteaNarrativeRequest } from "./noveltea-narrative.js";
+import type { PiRunRequest, PiRunResult, RoleScope } from "./pi-runtime.js";
+import { authorRoleScope, needsBoundedPlanner, resolveRoleProfile } from "./role-profiles.js";
+import type { WorkspaceBackendContext, WorkspaceToolBackend } from "./workspace-backend.js";
 import { resolveInstalledSkills } from "./skills.js";
 import type { StudioGraphOptions } from "./story-engine.js";
 import { openThreadWorktree } from "./thread-worktree.js";
@@ -12,6 +14,7 @@ import type { TurnActivity, TurnPausePrompt } from "./turn-controls.js";
 import {
   emptyUsage, startTurnSchema, workUnitReset, type GraphState, type StartTurnInput, type TurnState, type WorkNode,
 } from "./turn-state.js";
+import { emitTurnEvent, type TurnEventPayload } from "./turn-events.js";
 import { tracePiRun } from "./tracing.js";
 
 export type Destination = WorkNode | "await_author" | typeof END;
@@ -28,6 +31,7 @@ export interface NodeContext {
   readonly wallDeadline: AbortSignal;
   usage: TurnUsage;
   stoppedForBudget?: BudgetLimit;
+  replanRequested?: boolean;
   rescueRef?: string | null;
 }
 
@@ -90,6 +94,23 @@ export function createTurnRuntime(
   options: StudioGraphOptions,
   activities: ReadonlyMap<string, TurnActivity<TurnState>>,
 ) {
+  function emit(state: TurnState, event: TurnEventPayload) {
+    emitTurnEvent(options.onEvent, state, event);
+  }
+
+  async function emitSnapshot(state: TurnState, worktree: Awaited<ReturnType<typeof openThreadWorktree>>,
+    type: "draft_snapshotted" | "checkpoint_committed", sha: string) {
+    if (!options.onEvent) return;
+    // The Git operation has already succeeded. Observability must not invalidate it.
+    try {
+      const changedPaths = await worktree.changedPaths(state.commitSha, sha);
+      emit(state, type === "draft_snapshotted" ? { type, draftSha: sha, changedPaths }
+        : { type, commitSha: sha, changedPaths });
+    } catch {
+      // A transient Git read failure should not interrupt the Turn.
+    }
+  }
+
   function activityFor(config: LangGraphRunnableConfig): TurnActivity<TurnState> | undefined {
     return activities.get(config.configurable?.thread_id);
   }
@@ -134,8 +155,8 @@ export function createTurnRuntime(
   function atBoundary(
     name: WorkNode,
     run: (state: typeof GraphState.State, context: NodeContext) => Promise<Partial<TurnState> | undefined>,
-    route: (state: typeof GraphState.State, activity: TurnActivity<TurnState> | undefined, previous: TurnState) =>
-      Destination | Send<"independent_review", LensJob>[],
+    route: (state: typeof GraphState.State, activity: TurnActivity<TurnState> | undefined, previous: TurnState,
+      context: NodeContext) => Destination | Send<"independent_review", LensJob>[],
   ) {
     return async (input: typeof GraphState.State, config: LangGraphRunnableConfig) => {
       const started = performance.now();
@@ -200,7 +221,7 @@ export function createTurnRuntime(
       }
       if (cancel?.aborted) return cancelAt(updated, update);
       if (context.stoppedForBudget) return pauseAt(name, update, context.stoppedForBudget);
-      const next = route(updated, activity, state);
+      const next = route(updated, activity, state, context);
       if (activity?.pauseRequested && next !== "await_author" && next !== END) {
         return pauseAt(Array.isArray(next) ? name : next, update);
       }
@@ -209,9 +230,11 @@ export function createTurnRuntime(
     };
   }
 
-  async function piWorkspace(state: TurnState) {
+  async function piWorkspace(state: TurnState, step: WorkspaceBackendContext["step"], lens?: ReviewLens) {
     const inventory = await resolveInstalledSkills({ skillsDir: options.skillsDir });
-    const workspace = await createLocalWorkspaceBackend({
+    const workspace = await (options.workspaceBackendFactory ?? createLocalWorkspaceBackend)({
+      ownerId: state.ownerId, threadId: state.threadId, step,
+      unit: state.activeUnits[0], lens,
       storyRoot: state.storyRoot,
       installedSkills: inventory,
       novelteaBinary: options.novelteaBinary,
@@ -229,7 +252,11 @@ export function createTurnRuntime(
     if (context.stoppedForBudget) return false;
 
     const { signal } = context;
-    const roleConfig = options.roles?.[request.role] ?? {};
+    const roleScope: RoleScope = request.role === "author"
+      ? authorRoleScope(state.activeUnits[0]?.skills ?? [], options.roleProfiles)
+      : request.role === "reviewer" && lens ? `reviewer:${lens}` : request.role;
+    const roleConfig = resolveRoleProfile(roleScope, options.roleProfiles, options.roles);
+    const piStarted = performance.now();
     let result: PiRunResult | undefined;
     try {
       result = await tracePiRun(
@@ -252,6 +279,15 @@ export function createTurnRuntime(
           threadId: state.threadId,
           roleConfig,
           ...(options.roles ? { roles: options.roles } : {}),
+          ...(options.roleProfiles ? {
+            roleScope,
+            roles: {
+              planner: resolveRoleProfile("planner", options.roleProfiles, options.roles),
+              author: resolveRoleProfile("author", options.roleProfiles, options.roles),
+              reviewer: resolveRoleProfile("reviewer", options.roleProfiles, options.roles),
+            },
+            boundedSingleStageUnits: needsBoundedPlanner(options.roleProfiles, options.roles),
+          } : {}),
           extensions,
           signal,
           remainingBudget: remaining,
@@ -260,12 +296,17 @@ export function createTurnRuntime(
     } catch (error) {
       if (!signal.aborted) throw error;
     }
+    const delta = {
+      calls: result?.calls ?? 1, tokens: result?.tokens ?? 0, costUsd: result?.costUsd ?? 0,
+      elapsedMs: performance.now() - piStarted,
+    };
     context.usage = {
       ...context.usage,
-      calls: context.usage.calls + (result?.calls ?? 1),
-      tokens: context.usage.tokens + (result?.tokens ?? 0),
-      costUsd: context.usage.costUsd + (result?.costUsd ?? 0),
+      calls: context.usage.calls + delta.calls,
+      tokens: context.usage.tokens + delta.tokens,
+      costUsd: context.usage.costUsd + delta.costUsd,
     };
+    emit(state, { type: "usage_updated", delta });
     cancel?.throwIfAborted();
     if (!signal.aborted && result && remaining.maxCostUsd !== undefined && result.costUsd === undefined) {
       throw new Error("PiRuntimeProvider must report costUsd when the Turn has a cost ceiling.");
@@ -274,17 +315,15 @@ export function createTurnRuntime(
     return !context.stoppedForBudget;
   }
 
-  async function narrative(state: TurnState, context: NodeContext,
+  async function narrative(workspace: WorkspaceToolBackend, context: NodeContext,
     request: NovelteaNarrativeRequest, maxOutputBytes?: number) {
     try {
-      return await runNovelteaNarrative(request, {
-        storyRoot: state.storyRoot, binary: options.novelteaBinary, signal: context.signal, maxOutputBytes,
-      });
+      return await workspace.novelteaNarrative(request, { signal: context.signal, maxOutputBytes });
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === "ABORT_ERR") context.signal.throwIfAborted();
       throw error;
     }
   }
 
-  return { activityFor, atBoundary, cancelAt, narrative, pauseAt, piWorkspace, runPi };
+  return { activityFor, atBoundary, cancelAt, narrative, pauseAt, piWorkspace, runPi, emit, emitSnapshot };
 }

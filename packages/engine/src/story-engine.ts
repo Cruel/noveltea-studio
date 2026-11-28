@@ -1,7 +1,7 @@
 import { realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { Command, END, START, StateGraph, type StateSnapshot } from "@langchain/langgraph";
+import { Command, END, START, StateGraph, isGraphInterrupt, type StateSnapshot, type BaseCheckpointSaver, type LangGraphRunnableConfig } from "@langchain/langgraph";
 import { SqliteSaver } from "@langchain/langgraph-checkpoint-sqlite";
 import { z } from "zod";
 import {
@@ -10,18 +10,20 @@ import {
 } from "./author-prompt.js";
 import type { ValidationFeedback } from "./draft-validation.js";
 import type { ReviewFeedback } from "./editorial-review.js";
-import type { PiRoleConfigs, PiRuntimeProvider } from "./pi-runtime.js";
+import type { PiRoleConfigs, PiRuntimeProvider, RoleProfiles } from "./pi-runtime.js";
+import type { WorkspaceBackendFactory } from "./workspace-backend.js";
 import { copyForkCheckpoint } from "./fork-checkpoint.js";
 import { openThreadWorktree } from "./thread-worktree.js";
 import type { TurnBudget, TurnUsage } from "./turn-budget.js";
 import {
-  SteeringQueue, TurnActivity, type Steering, type SteeringInput, type ThreadKey, type TurnPausePrompt,
+  SteeringAccess, InMemorySteeringStore, TurnActivity, type SteeringStore, type Steering, type SteeringInput, type ThreadKey, type TurnPausePrompt,
 } from "./turn-controls.js";
 import {
   createSuppressedLangGraphCallbacks, traceTurnInvoke, type StoryEngineTracingOptions, type TracedTurnRequest,
 } from "./tracing.js";
+import { emitTurnEvent, type TurnEventListener, type TurnNode } from "./turn-events.js";
 import { createTurnNodes } from "./turn-nodes.js";
-import type { Destination } from "./turn-node-runtime.js";
+import type { Destination, LensJob } from "./turn-node-runtime.js";
 import { needsEditorialReview } from "./turn-review-node.js";
 import {
   continueTurnSchema, emptyUsage, GraphState, startTurnSchema, threadIdSchema, threadKeySchema, Turn, TurnInput,
@@ -183,10 +185,16 @@ function summarizeCheckpoint(snapshot: StateSnapshot, checkpointId: string): Thr
   };
 }
 
-export interface StoryEngineOptions {
+export interface StoryEngineOptions<TSteeringStore extends SteeringStore | undefined = SteeringStore | undefined> {
   readonly runtime: PiRuntimeProvider;
-  readonly checkpointPath: string;
+  readonly checkpointPath?: string;
+  /** Caller owns the lifetime of an injected saver. */
+  readonly checkpointer?: BaseCheckpointSaver;
   readonly roles?: PiRoleConfigs;
+  readonly roleProfiles?: RoleProfiles;
+  readonly workspaceBackendFactory?: WorkspaceBackendFactory;
+  readonly onEvent?: TurnEventListener;
+  readonly steeringStore?: TSteeringStore;
   readonly skillsDir?: string;
   readonly novelteaBinary?: string;
   readonly tracing?: StoryEngineTracingOptions;
@@ -200,32 +208,56 @@ function threadCheckpointKey(ownerId: string, threadId: string): string {
   return JSON.stringify([ownerId, threadId]);
 }
 
-function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver | undefined,
+function compileTurnGraph(options: StudioGraphOptions, checkpointer: BaseCheckpointSaver | undefined,
   activities: ReadonlyMap<string, TurnActivity<TurnState>>) {
   const { atBoundary, intakeAndPlan, awaitAuthor, authorUnit, mergeAndValidate, independentReview, commitCheckpoint } =
     createTurnNodes(options, activities);
+  function observeNode<I extends typeof GraphState.State | LensJob, R>(
+    node: TurnNode, run: (input: I, config: LangGraphRunnableConfig) => R,
+  ) {
+    return async (input: I, config: LangGraphRunnableConfig): Promise<Awaited<R>> => {
+      const state = input as typeof GraphState.State;
+      const key = "lens" in input ? (input as LensJob).state : state.turn ?? state;
+      const lens = "lens" in input ? { lens: input.lens } : {};
+      const emit = (outcome: "completed" | "interrupted" | "failed") =>
+        emitTurnEvent(options.onEvent, key, { type: "node_completed", node, ...lens, outcome });
+      emitTurnEvent(options.onEvent, key, { type: "node_started", node, ...lens });
+      try {
+        const result = await run(input, config);
+        if (result instanceof Command && result.update && !Array.isArray(result.update)) {
+          const prompt = (result.update as Partial<TurnState>).pendingAuthorPrompt;
+          if (prompt) emitTurnEvent(options.onEvent, key, { type: "author_prompt_ready", prompt });
+        }
+        emit("completed");
+        return result;
+      } catch (error) {
+        emit(isGraphInterrupt(error) ? "interrupted" : "failed");
+        throw error;
+      }
+    };
+  }
   const suppressedCallbacks = !checkpointer ? createSuppressedLangGraphCallbacks(options.tracing) : undefined;
   return new StateGraph({ stateSchema: GraphState, input: TurnInput, output: Turn })
-    .addNode("intake_and_plan", atBoundary("intake_and_plan", intakeAndPlan, (state, activity) => {
+    .addNode("intake_and_plan", observeNode("intake_and_plan", atBoundary("intake_and_plan", intakeAndPlan, (state, _activity, _previous, context) => {
       if (state.pendingAuthorPrompt) return "await_author";
       if (state.activeUnits.length) return state.activeUnits[0]?.reviewOnly ? "independent_review" : "author_unit";
-      return activity?.steering.hasPending ? "intake_and_plan" : END;
-    }), { ends: ["await_author", "author_unit", "independent_review", "intake_and_plan", END] })
-    .addNode("await_author", awaitAuthor, {
+      return context.replanRequested ? "intake_and_plan" : END;
+    })), { ends: ["await_author", "author_unit", "independent_review", "intake_and_plan", END] })
+    .addNode("await_author", observeNode("await_author", awaitAuthor), {
       ends: ["intake_and_plan", "author_unit", "merge_and_validate", "independent_review", "commit_checkpoint", END],
     })
-    .addNode("author_unit", atBoundary("author_unit", authorUnit,
-      (state) => state.pendingAuthorPrompt ? "await_author" : "merge_and_validate"),
+    .addNode("author_unit", observeNode("author_unit", atBoundary("author_unit", authorUnit,
+      (state) => state.pendingAuthorPrompt ? "await_author" : "merge_and_validate")),
     { ends: ["await_author", "merge_and_validate", END] })
-    .addNode("merge_and_validate", atBoundary("merge_and_validate", mergeAndValidate,
+    .addNode("merge_and_validate", observeNode("merge_and_validate", atBoundary("merge_and_validate", mergeAndValidate,
       (state, _activity, previous) => {
         if (state.pendingAuthorPrompt) return "await_author";
         if (state.validationRetryCount > previous.validationRetryCount) return "author_unit";
         return needsEditorialReview(state.activeUnits[0]) ? "independent_review" : "commit_checkpoint";
-      }), { ends: ["await_author", "author_unit", "independent_review", "commit_checkpoint", END] })
-    .addNode("independent_review", independentReview,
+      })), { ends: ["await_author", "author_unit", "independent_review", "commit_checkpoint", END] })
+    .addNode("independent_review", observeNode("independent_review", independentReview),
       { ends: ["independent_review", "await_author", "author_unit", "commit_checkpoint", END] })
-    .addNode("commit_checkpoint", atBoundary("commit_checkpoint", commitCheckpoint, () => "intake_and_plan"),
+    .addNode("commit_checkpoint", observeNode("commit_checkpoint", atBoundary("commit_checkpoint", commitCheckpoint, () => "intake_and_plan")),
       { ends: ["await_author", "intake_and_plan", END] })
     .addEdge(START, "intake_and_plan")
     .compile(checkpointer ? { checkpointer } : {})
@@ -239,17 +271,24 @@ export function createStoryGraph(options: StudioGraphOptions) {
   return compileTurnGraph(options, undefined, new Map());
 }
 
-export class StoryEngine {
-  readonly #checkpointer: SqliteSaver;
+export class StoryEngine<TSteeringStore extends SteeringStore | undefined = undefined> {
+  readonly #checkpointer: BaseCheckpointSaver;
+  readonly #ownedCheckpointer?: SqliteSaver;
   readonly #options: StoryEngineOptions;
   readonly graph: ReturnType<typeof compileTurnGraph>;
   readonly #running = new Set<string>();
-  readonly #queues = new Map<string, SteeringQueue>();
+  readonly #defaultSteeringStore?: InMemorySteeringStore;
+  readonly #steeringStore: SteeringStore;
   readonly #activities = new Map<string, TurnActivity<TurnState>>();
 
-  constructor(options: StoryEngineOptions) {
+  constructor(options: StoryEngineOptions<TSteeringStore>) {
     this.#options = options;
-    this.#checkpointer = SqliteSaver.fromConnString(options.checkpointPath);
+    this.#defaultSteeringStore = options.steeringStore ? undefined : new InMemorySteeringStore();
+    this.#steeringStore = options.steeringStore ?? this.#defaultSteeringStore!;
+    if (options.checkpointer && options.checkpointPath) throw new Error("Supply either checkpointer or checkpointPath, not both.");
+    if (!options.checkpointer && !options.checkpointPath) throw new Error("A checkpointer or checkpointPath is required.");
+    this.#ownedCheckpointer = options.checkpointer ? undefined : SqliteSaver.fromConnString(options.checkpointPath!);
+    this.#checkpointer = options.checkpointer ?? this.#ownedCheckpointer!;
     this.graph = compileTurnGraph(options, this.#checkpointer, this.#activities);
   }
 
@@ -267,14 +306,12 @@ export class StoryEngine {
     traceMeta: TracedTurnRequest,
     cancel = false,
     checkpoint_id?: string): Promise<TurnState> {
-    let queue = this.#queues.get(thread_id);
-    if (!queue) {
-      queue = new SteeringQueue();
-      this.#queues.set(thread_id, queue);
-    }
-    const activity = new TurnActivity<TurnState>(queue, traceMeta.kind !== "start");
+    const key = { ownerId: traceMeta.ownerId, threadId: traceMeta.threadId };
+    const steering = new SteeringAccess(key, this.#steeringStore, this.#defaultSteeringStore);
+    const activity = new TurnActivity<TurnState>(steering, traceMeta.kind !== "start");
     if (cancel) activity.controller.abort();
     this.#activities.set(thread_id, activity);
+    emitTurnEvent(this.#options.onEvent, traceMeta, { type: "turn_started", kind: traceMeta.kind });
     try {
       const config = this.#invokeConfig(thread_id, checkpoint_id);
       const state = await traceTurnInvoke(this.#options.tracing, traceMeta, async () => {
@@ -287,8 +324,16 @@ export class StoryEngine {
         }
         return current;
       });
-      if (!state.pendingAuthorPrompt) this.#queues.delete(thread_id);
+      activity.accepting = false;
+      if (!state.pendingAuthorPrompt) this.#defaultSteeringStore?.clear(key);
+      emitTurnEvent(this.#options.onEvent, traceMeta, {
+        type: "turn_settled", status: state.cancelled ? "cancelled" : state.pendingAuthorPrompt ? "paused" : "completed",
+      });
       return state;
+    } catch (error) {
+      activity.accepting = false;
+      emitTurnEvent(this.#options.onEvent, traceMeta, { type: "turn_settled", status: "interrupted" });
+      throw error;
     } finally {
       this.#activities.delete(thread_id);
     }
@@ -320,7 +365,7 @@ export class StoryEngine {
       if (existing.next.length > 0) {
         throw new Error("Thread has an interrupted Turn; call resumeTurn.");
       }
-      this.#queues.delete(thread_id);
+      this.#defaultSteeringStore?.clear(parsed);
       return await this.#invoke(
         thread_id,
         { turn: { ...parsed, storyRoot } },
@@ -335,12 +380,12 @@ export class StoryEngine {
     });
   }
 
-  queueSteering(input: SteeringInput): Steering {
+  queueSteering(input: SteeringInput): TSteeringStore extends SteeringStore ? Promise<Steering> : Steering {
     const { ownerId, threadId, message } = threadKeySchema.extend({ message: z.string().trim().min(1) }).parse(input);
     const key = threadCheckpointKey(ownerId, threadId);
     const activity = this.#activities.get(key);
     if (!activity?.accepting || activity.controller.signal.aborted) throw new Error("Thread has no active Turn.");
-    return activity.steering.enqueue(message);
+    return activity.steering.enqueue(message) as TSteeringStore extends SteeringStore ? Promise<Steering> : Steering;
   }
 
   requestPause(input: ThreadKey): boolean {
@@ -505,7 +550,8 @@ export class StoryEngine {
       Boolean(latest.values?.cancelled),
     );
     const usage = liveActivity?.liveUsage ? liveActivity.liveUsage() : cloneUsage(sourceState.usage);
-    const pendingSteering = liveActivity?.steering.pending() ?? this.#queues.get(key)?.pending() ?? [];
+    const pendingSteering = await (liveActivity?.steering.pending() ??
+      this.#steeringStore.listPending({ ownerId: parsed.ownerId, threadId: parsed.threadId }));
     return {
       ownerId: sourceState.ownerId,
       threadId: sourceState.threadId,
@@ -677,6 +723,6 @@ export class StoryEngine {
 
   close(): void {
     if (this.#running.size) throw new Error("Cannot close StoryEngine while a Turn is running.");
-    this.#checkpointer.db.close();
+    this.#ownedCheckpointer?.db.close();
   }
 }

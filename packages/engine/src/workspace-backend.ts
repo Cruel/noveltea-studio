@@ -2,6 +2,9 @@ import type {
   NovelteaNarrativeRequest,
   NovelteaNarrativeResult,
 } from "./noveltea-narrative.js";
+import type { ThreadKey } from "./turn-controls.js";
+import type { UnitDispatch } from "./turn-state.js";
+import type { ReviewLens } from "./editorial-review.js";
 import type { InstalledSkillInventory } from "./skills.js";
 
 export type WorkspaceReadScope = "story" | "attachedSources";
@@ -144,6 +147,18 @@ export interface GitDiffResult {
  * Milestone 0 uses LocalWorkspaceToolBackend; Milestone 1 swaps in
  * a Thread-scoped rootless Docker backend behind this same seam.
  */
+export interface WorkspaceBackendContext extends ThreadKey {
+  readonly storyRoot: string;
+  readonly step: "planner" | "author" | "validation" | "reviewer";
+  readonly unit?: UnitDispatch & { readonly draftStep: string };
+  readonly lens?: ReviewLens;
+  readonly installedSkills: InstalledSkillInventory;
+  readonly novelteaBinary?: string;
+}
+
+export type WorkspaceBackendFactory = (context: WorkspaceBackendContext) =>
+  WorkspaceToolBackend | Promise<WorkspaceToolBackend>;
+
 export interface WorkspaceToolBackend {
   readonly hasAttachedSources: boolean;
   readonly installedSkills: InstalledSkillInventory | null;
@@ -157,5 +172,5 @@ export interface WorkspaceToolBackend {
   ls(params?: LsParams): Promise<LsResult>;
   gitStatus(): Promise<GitStatusResult>;
   gitDiff(params?: GitDiffParams): Promise<GitDiffResult>;
-  novelteaNarrative(request: NovelteaNarrativeRequest): Promise<NovelteaNarrativeResult>;
+  novelteaNarrative(request: NovelteaNarrativeRequest, options?: { readonly signal?: AbortSignal; readonly maxOutputBytes?: number }): Promise<NovelteaNarrativeResult>;
 }

@@ -1,6 +1,5 @@
 import { isMap, isSeq, parseDocument } from "yaml";
 import type { CreativeDecisionSummary, FoundationApprovalPrompt } from "./author-prompt.js";
-import { createLocalWorkspaceBackend } from "./local-workspace-backend.js";
 import type { openThreadWorktree } from "./thread-worktree.js";
 import type { WorkspaceToolBackend } from "./workspace-backend.js";
 
@@ -202,26 +201,23 @@ export async function approveFoundationRecord({
 
 export async function stageApprovedFoundation({
   worktree,
-  storyRoot,
+  workspace,
   commitSha,
   threadId,
   prompt,
   acceptedDecisionIds,
   approvedRef,
   commitMessage,
-  novelteaBinary,
 }: {
   worktree: Awaited<ReturnType<typeof openThreadWorktree>>;
-  storyRoot: string;
+  workspace: WorkspaceToolBackend;
   commitSha: string;
   threadId: string;
   prompt: FoundationApprovalPrompt;
   acceptedDecisionIds: readonly string[];
   approvedRef: string;
   commitMessage: string;
-  novelteaBinary?: string;
 }): Promise<string> {
-  const workspace = await createLocalWorkspaceBackend({ storyRoot, novelteaBinary });
   await approveFoundationRecord({
     workspace,
     foundationPath: prompt.foundationPath,

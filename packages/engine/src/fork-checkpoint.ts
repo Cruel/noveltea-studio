@@ -1,5 +1,5 @@
 import { Send, type StateSnapshot } from "@langchain/langgraph";
-import type { SqliteSaver } from "@langchain/langgraph-checkpoint-sqlite";
+import type { BaseCheckpointSaver, CheckpointTuple } from "@langchain/langgraph";
 
 // LangGraph 1.7.5 compatibility boundary. Public updateState cannot transfer
 // a historical checkpoint and its pending tasks to a different Thread ID.
@@ -39,17 +39,15 @@ function buildForkChannelValues(
 }
 
 export async function copyForkCheckpoint(
-  checkpointer: SqliteSaver,
+  checkpointer: BaseCheckpointSaver,
   targetKey: string,
   targetThreadId: string,
   selected: StateSnapshot,
-  sourceTuple: NonNullable<Awaited<ReturnType<SqliteSaver["getTuple"]>>>,
+  sourceTuple: CheckpointTuple,
   forked: { readonly storyRoot: string; readonly branchRef: string; readonly draftRefs: readonly string[] },
 ): Promise<void> {
   const forkedCheckpoint = {
-    v: sourceTuple.checkpoint.v,
-    id: sourceTuple.checkpoint.id,
-    ts: sourceTuple.checkpoint.ts,
+    ...sourceTuple.checkpoint,
     channel_values: buildForkChannelValues(
       sourceTuple.checkpoint.channel_values ?? {},
       targetThreadId,
@@ -65,6 +63,7 @@ export async function copyForkCheckpoint(
       ...(sourceTuple.metadata ?? { source: "fork", step: 0 }),
       parents: {},
     },
+    forkedCheckpoint.channel_versions,
   );
   if (selected.next.includes("await_author") && sourceTuple.pendingWrites?.length) {
     const writesByTask = new Map<string, [string, unknown][]>();

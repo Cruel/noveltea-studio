@@ -8,12 +8,11 @@ import {
 } from "./author-prompt.js";
 import { readDraftValidation, type ValidationFeedback } from "./draft-validation.js";
 import { inspectFoundationRecord, inspectValidationSummary, stageApprovedFoundation } from "./foundation.js";
-import { createLocalWorkspaceBackend } from "./local-workspace-backend.js";
 import { createPiWorkspaceTools } from "./pi-tools.js";
 import type { NovelTeaSkillName } from "./skills.js";
 import type { StudioGraphOptions } from "./story-engine.js";
 import { openThreadWorktree } from "./thread-worktree.js";
-import type { TurnActivity } from "./turn-controls.js";
+import { InMemorySteeringStore, SteeringAccess, type TurnActivity } from "./turn-controls.js";
 import { createTurnRuntime, openReconciledWorktree, type NodeContext } from "./turn-node-runtime.js";
 import { createReviewNode, needsEditorialReview } from "./turn-review-node.js";
 import {
@@ -85,7 +84,7 @@ export function createTurnNodes(
   activities: ReadonlyMap<string, TurnActivity<TurnState>>,
 ) {
   const runtime = createTurnRuntime(options, activities);
-  const { activityFor, atBoundary, cancelAt, narrative, piWorkspace, runPi } = runtime;
+  const { activityFor, atBoundary, cancelAt, narrative, piWorkspace, runPi, emit, emitSnapshot } = runtime;
   const independentReview = createReviewNode(runtime);
 
   function draftRef(state: TurnState, step: string) {
@@ -98,12 +97,12 @@ export function createTurnNodes(
   }
 
   async function planAtBoundary(state: TurnState, context: NodeContext,
-    steering: readonly string[]): Promise<Partial<TurnState> | undefined> {
+    steering: readonly string[], steeringAccess: SteeringAccess): Promise<Partial<TurnState> | undefined> {
     const { worktree } = await openReconciledWorktree(state, state.draftSha ?? state.commitSha, context);
-    const { workspace, inventory } = await piWorkspace(state);
+    const { workspace, inventory } = await piWorkspace(state, "planner");
     const [readiness, metrics] = await Promise.all([
-      narrative(state, context, { subcommand: "validate", args: ["--summary", "--readiness"] }),
-      narrative(state, context, { subcommand: "metrics" }),
+      narrative(workspace, context, { subcommand: "validate", args: ["--summary", "--readiness"] }),
+      narrative(workspace, context, { subcommand: "metrics" }),
     ]);
     const storyHasFoundation = state.storyHasFoundation ||
       (!state.draftSha && inspectValidationSummary(readiness.stdout).hasCreativeDirection);
@@ -136,8 +135,12 @@ export function createTurnNodes(
     const committed = state.plan.filter((unit) => unit.status === "committed");
     if (decision.kind === "complete_turn") {
       const { activity } = context;
-      if (activity?.steering.hasPending) return { ...update, activeUnits: [] };
       if (activity) activity.accepting = false;
+      if ((await steeringAccess.pending()).length) {
+        context.replanRequested = true;
+        if (activity) activity.accepting = true;
+        return { ...update, activeUnits: [] };
+      }
       if (state.draftSha) {
         const discardRescue = await worktree.reconcile(state.commitSha, state.threadId, {
           branchRef: state.branchRef,
@@ -157,22 +160,26 @@ export function createTurnNodes(
         plan: committed,
       };
     }
+    const activeUnits = decision.units.slice(0, 1).map((unit) => ({ ...unit, draftStep: randomUUID() }));
+    const plan = [...committed, ...decision.units.map((unit): PlanUnit => ({ ...unit, status: "pending" }))];
+    emit(state, { type: "unit_dispatched", unit: activeUnits[0]!, plan });
     return {
       ...update,
       pendingAuthorPrompt: null,
       ...workUnitReset,
       reviewerFeedback: [],
       validationFeedback: null,
-      activeUnits: decision.units.slice(0, 1).map((unit) => ({ ...unit, draftStep: randomUUID() })),
-      plan: [...committed, ...decision.units.map((unit): PlanUnit => ({ ...unit, status: "pending" }))],
+      activeUnits,
+      plan,
     };
   }
 
   async function intakeAndPlan(state: TurnState, context: NodeContext) {
     const { activity } = context;
-    return activity
-      ? activity.steering.deliver((messages) => planAtBoundary(state, context, messages))
-      : planAtBoundary(state, context, []);
+    const steering = activity?.steering ?? new SteeringAccess(
+      { ownerId: state.ownerId, threadId: state.threadId }, options.steeringStore ?? new InMemorySteeringStore(),
+    );
+    return steering.deliver((messages) => planAtBoundary(state, context, messages, steering));
   }
 
   async function awaitAuthor(state: typeof GraphState.State, config: LangGraphRunnableConfig) {
@@ -264,19 +271,19 @@ export function createTurnNodes(
           cancel?.throwIfAborted();
           approvedDraftSha = await stageApprovedFoundation({
             worktree,
-            storyRoot: state.storyRoot,
+            workspace: (await piWorkspace(state, "validation")).workspace,
             commitSha: state.commitSha,
             threadId: state.threadId,
             prompt,
             acceptedDecisionIds: response.acceptedDecisionIds,
             approvedRef,
             commitMessage: unitCommitMessage(unit),
-            novelteaBinary: options.novelteaBinary,
           });
         } catch (error) {
           if (cancel?.aborted) return cancelAt(state, rescueRef ? { rescueRef } : {});
           throw error;
         }
+        await emitSnapshot(state, worktree, "draft_snapshotted", approvedDraftSha);
         return new Command({
           goto: "merge_and_validate",
           update: {
@@ -320,7 +327,7 @@ export function createTurnNodes(
     if (!unit) throw new Error("No Work unit was dispatched.");
     const baselineSha = state.draftSha ?? state.commitSha;
     const { worktree } = await openReconciledWorktree(state, baselineSha, context);
-    const { workspace, inventory } = await piWorkspace(state);
+    const { workspace, inventory } = await piWorkspace(state, "author");
     const skillNames = new Set<NovelTeaSkillName>(["nt-catalog", ...unit.skills]);
     const writerSessionId = state.writerSessionId ?? randomUUID();
     const milestoneContext = unit.milestone
@@ -369,6 +376,7 @@ export function createTurnNodes(
     const draftSha = await worktree.snapshotDraft({
       baseSha: state.commitSha, ref, threadId: state.threadId, message: unitCommitMessage(unit),
     });
+    await emitSnapshot(state, worktree, "draft_snapshotted", draftSha);
     return {
       draftSha,
       draftRefs: [...new Set([...state.draftRefs, ref])],
@@ -380,13 +388,15 @@ export function createTurnNodes(
     const unit = state.activeUnits[0];
     if (!state.draftSha || !unit) throw new Error("No staged draft to validate.");
     await openReconciledWorktree(state, state.draftSha, context);
+    const { workspace } = await piWorkspace(state, "validation");
     const milestoneArgs = unit.milestone
       ? ["--stage", unit.milestone.stage, "--milestone", unit.milestone.id]
       : [];
-    const validation = await narrative(state, context, {
+    const validation = await narrative(workspace, context, {
       subcommand: "validate", args: ["--base", state.commitSha, "--summary", "--readiness", ...milestoneArgs],
     }, 16 * 1024 * 1024);
     const { feedback, needsRepair, protectedFindings } = readDraftValidation(validation, state.commitSha, unit.milestone?.id);
+    emit(state, { type: "validation_completed", feedback, needsRepair });
     const needsFoundation = needsFoundationApproval(state);
     const validationFeedback = needsRepair || feedback.milestoneReadiness ? feedback : null;
     const pause = (pendingAuthorPrompt: AuthorPrompt) =>
@@ -418,7 +428,6 @@ export function createTurnNodes(
       });
     }
     if (needsFoundation) {
-      const workspace = await createLocalWorkspaceBackend({ storyRoot: state.storyRoot });
       const foundation = await inspectFoundationRecord(workspace);
       return pause({
         kind: "foundation_approval",
@@ -450,6 +459,7 @@ export function createTurnNodes(
         skipEmpty: unit.reviewOnly,
         signal: context.activity?.controller.signal,
       }));
+      await emitSnapshot(state, worktree, "checkpoint_committed", commitSha);
     }
     return {
       commitSha, draftSha: null, draftRefs: [], storyHasFoundation: draftSha ? true : state.storyHasFoundation,

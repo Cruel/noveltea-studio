@@ -377,7 +377,7 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
       );
       const authorModelId = parseModelSpec(request.roles?.author?.model, defaultProvider, defaultModel).modelId;
       const useBoundedGuidance =
-        options.boundedSingleStageUnits ?? (isLunaModelId(modelId) || isLunaModelId(authorModelId));
+        options.boundedSingleStageUnits ?? (request.boundedSingleStageUnits || isLunaModelId(modelId) || isLunaModelId(authorModelId));
 
       const threadSessionDir = join(
         sessionsBaseDir,
