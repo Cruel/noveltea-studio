@@ -9,7 +9,7 @@ import {
   type AuthorExchange, type AuthorPrompt, type AuthorResponse, type AuthorResponseInput,
 } from "./author-prompt.js";
 import type { ValidationFeedback } from "./draft-validation.js";
-import type { ReviewFeedback } from "./editorial-review.js";
+import type { ReviewFeedback, ReviewLens } from "./editorial-review.js";
 import type { PiRoleConfigs, PiRuntimeProvider, RoleProfiles } from "./pi-runtime.js";
 import type { WorkspaceBackendFactory } from "./workspace-backend.js";
 import { copyForkCheckpoint } from "./fork-checkpoint.js";
@@ -90,6 +90,7 @@ export interface ThreadInspection {
   readonly activeNodes: readonly string[];
   readonly pendingAuthorPrompt: AuthorPrompt | TurnPausePrompt | null;
   readonly reviewerFeedback: readonly ReviewFeedback[];
+  readonly reviewLensFeedback?: Readonly<Partial<Record<ReviewLens, ReviewFeedback>>>;
   readonly reviewRound: number;
   readonly validationFeedback: ValidationFeedback | null;
   readonly usage: TurnUsage;
@@ -520,6 +521,22 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
     return result;
   }
 
+  /** Delete only LangGraph execution history; Git and application records belong to callers. */
+  async deleteThreadCheckpoints(input: ThreadKey): Promise<void> {
+    const key = threadKeySchema.parse(input);
+    const id = threadCheckpointKey(key.ownerId, key.threadId);
+    if (this.#running.has(id)) throw new Error("A Turn is already running for this Thread.");
+    this.#running.add(id);
+    try {
+      const latest = await this.graph.getState({ configurable: { thread_id: id } });
+      if (latest.next.length) throw new Error("Settle or cancel the unfinished Turn first.");
+      await this.#checkpointer.deleteThread(id);
+      this.#defaultSteeringStore?.clear(key);
+    } finally {
+      this.#running.delete(id);
+    }
+  }
+
   async inspectThread(input: InspectThreadInput): Promise<ThreadInspection | null> {
     const parsed = threadKeySchema.extend({
       historyLimit: z.int().positive().optional(),
@@ -573,6 +590,14 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
       latest.values?.pendingAuthorPrompt,
       Boolean(latest.values?.cancelled),
     );
+    const durable = latest.values as typeof GraphState.State;
+    const sameReview = durable?.activeUnits?.[0]?.draftStep === sourceState.activeUnits[0]?.draftStep &&
+      durable?.reviewRound === sourceState.reviewRound;
+    const reviewLensFeedback = sourceState.activeUnits[0]?.review === "final"
+      ? { ...(sameReview ? durable.completedLenses : {}),
+          ...Object.fromEntries((sameReview ? durable.lensResults ?? [] : []).flatMap(result => result.feedback ? [[result.lens, result.feedback]] : [])),
+          ...liveActivity?.liveReviewLenses }
+      : {};
     const usage = liveActivity?.liveUsage ? liveActivity.liveUsage() : cloneUsage(sourceState.usage);
     const pendingSteering = await (liveActivity?.steering.pending() ??
       this.#steeringStore.listPending({ ownerId: parsed.ownerId, threadId: parsed.threadId }));
@@ -598,6 +623,7 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
         blockers: [...review.blockers],
         suggestions: [...review.suggestions],
       })),
+      reviewLensFeedback: structuredClone(reviewLensFeedback),
       validationFeedback: sourceState.validationFeedback ? structuredClone(sourceState.validationFeedback) : null,
       usage,
       budget: { ...(sourceState.budget ?? {}) },

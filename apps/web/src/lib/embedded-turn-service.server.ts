@@ -19,6 +19,7 @@ export class EmbeddedTurnService implements TurnService {
   readonly inspector: StoryInspectorService
   private readonly engine: StoryEngine<KyselySteeringStore>
   private readonly running = new Set<string>()
+  private readonly lifecycle = new Set<string>()
   private readonly listeners = new Map<string, Set<(event: ServiceEvent) => void>>()
 
   constructor(private readonly store: StudioStore, private readonly repos: StoryRepoManager,
@@ -217,7 +218,16 @@ export class EmbeddedTurnService implements TurnService {
       defaultMode: z.enum(['collaborative', 'autonomous']).parse(thread.defaultMode), busy }
   }
 
+  private async withLifecycle<T>(key: ThreadKey, mutate: () => Promise<T>): Promise<T> {
+    const id = keyOf(key)
+    if (this.lifecycle.has(id)) throw new Error('Another Thread lifecycle operation is in progress')
+    this.lifecycle.add(id)
+    try { return await mutate() } finally { this.lifecycle.delete(id) }
+  }
+
   private async idleMutation(key: ThreadKey, mutate: () => Promise<unknown>) {
+    // Acquire the same exclusion as launch before the first await; hold it
+    // through all Git, checkpoint and application-store cleanup.
     const id = keyOf(key)
     if (this.running.has(id)) throw new Error('A Turn is already running for this Thread')
     this.running.add(id)
@@ -235,15 +245,26 @@ export class EmbeddedTurnService implements TurnService {
 
   async archiveThread(key: ThreadKey) {
     await this.store.getThread(key.ownerId, key.threadId)
-    await this.idleMutation(key, () => this.repos.archiveThread(key.ownerId, key.threadId))
+    await this.withLifecycle(key, () => this.idleMutation(key, () => this.repos.archiveThread(key.ownerId, key.threadId)))
   }
 
   async deleteThread(key: ThreadKey) {
     await this.store.getThread(key.ownerId, key.threadId)
-    await this.idleMutation(key, () => this.repos.deleteThread(key.ownerId, key.threadId))
+    await this.withLifecycle(key, () => this.idleMutation(key, async () => {
+      // Refuse dirty worktrees before destroying any execution history. Keep
+      // application identity until both other stores have been cleaned so a
+      // partial failure can be retried through the same owner-scoped service.
+      await this.repos.removeThreadWorktree(key.ownerId, key.threadId)
+      await this.engine.deleteThreadCheckpoints(key)
+      await this.store.deleteThread(key.ownerId, key.threadId)
+    }))
   }
 
   async forkThread(input: ForkRequest) {
+    return this.withLifecycle(input, () => this.createFork(input))
+  }
+
+  private async createFork(input: ForkRequest) {
     const source = await this.store.getThread(input.ownerId, input.threadId)
     const { storyRoot, ...target } = await this.repos.prepareFork(input.ownerId, input.threadId, input.title)
     const result = await this.engine.forkThread({

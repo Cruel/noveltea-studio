@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, writeFile, readFile, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -493,6 +493,33 @@ async function hitlFixture(t: import('node:test').TestContext, steps: Step[], ex
     finally { await reader.cancel() }
   }
   return { key, base, steps, inspect, settle, snapshot, request, store, source, gitAt: git,
+    deleteThread: (target = key) => service.deleteThread(target),
+    checkpointIds: async (target = key) => {
+      const ids: string[] = []
+      for await (const tuple of saver.list({ configurable: { thread_id: JSON.stringify([target.ownerId, target.threadId]) } })) ids.push(tuple.checkpoint.id)
+      return ids
+    },
+    pauseNextCheckpointDeletion: () => {
+      let entered!: () => void, release!: () => void
+      const ready = new Promise<void>(resolve => { entered = resolve })
+      const gate = new Promise<void>(resolve => { release = resolve })
+      const original = saver.deleteThread.bind(saver)
+      saver.deleteThread = async id => {
+        saver.deleteThread = original
+        entered()
+        await gate
+        await original(id)
+      }
+      return { ready, release }
+    },
+    failNextMetadataDeletion: () => {
+      const original = store.deleteThread.bind(store)
+      store.deleteThread = async (...args) => { store.deleteThread = original; throw new Error('Simulated metadata deletion failure') }
+    },
+    failNextCheckpointDeletion: () => {
+      const original = saver.deleteThread.bind(saver)
+      saver.deleteThread = async id => { saver.deleteThread = original; throw new Error('Simulated saver deletion failure') }
+    },
     start: async () => { assert.equal((await request('POST', { objective: 'Develop the harbor Story', mode: 'collaborative' })).status, 202); return settle() },
     resume: async (view: ThreadView, response: unknown) => {
       const result = await request('PATCH', { checkpointId: view.inspection!.checkpointId, response })
@@ -756,3 +783,69 @@ test('Milestone 1 API/SSE historical committed and draft forks and alternate Fou
 const pgUrl = process.env.DATABASE_URL ?? process.env.NT_TEST_PG_URL
 test('Milestone 1 API/SSE historical committed and draft forks and alternate Foundation rewind (Postgres)', { timeout: 60_000, skip: !pgUrl },
   t => withDisposablePostgres(pgUrl!, options => checkpointWorkflow(t, options)))
+
+async function deletionWorkflow(t: import('node:test').TestContext, database?: DatabaseOptions) {
+  const f = await hitlFixture(t, [dispatch('standard'),
+    request => tool(request, 'edit', { path: 'characters/mara.md', oldText: 'harbr', newText: 'harbor' }), pass, finish], true, database)
+  const completed = await f.start()
+  assert.equal(completed.inspection?.status, 'completed')
+  assert.ok(completed.inspection?.validationFeedback)
+  assert.deepEqual(completed.inspection?.validationFeedback?.diagnostics, [])
+  assert.equal(completed.inspection?.reviewerFeedback[0]?.verdict, 'pass')
+  const row = await f.store.getThread(f.key.ownerId, f.key.threadId)
+  const sha = completed.inspection!.commitSha
+  const ids = await f.checkpointIds()
+  assert.ok(ids.length > 1)
+  const fork = await f.request('POST', { action: 'fork', title: 'Independent fork', checkpointId: completed.inspection!.checkpointId })
+  assert.equal(fork.status, 201)
+  const forkKey = { ...f.key, threadId: (await fork.json()).threadId as string }
+  const forkBefore = await f.checkpointIds(forkKey)
+  assert.ok(forkBefore.length)
+  await assert.rejects(f.deleteThread({ ...f.key, ownerId: 'other' }))
+  assert.deepEqual(await f.checkpointIds(), ids)
+  await writeFile(join(row.worktreePath, 'uncommitted.md'), 'Do not lose me')
+  await assert.rejects(f.deleteThread())
+  assert.deepEqual(await f.checkpointIds(), ids)
+  assert.equal(await readFile(join(row.worktreePath, 'uncommitted.md'), 'utf8'), 'Do not lose me')
+  await rm(join(row.worktreePath, 'uncommitted.md'))
+  f.failNextCheckpointDeletion()
+  await assert.rejects(f.deleteThread(), /Simulated saver deletion failure/)
+  // Identity remains available for retry even after the linked worktree has gone.
+  assert.equal((await f.store.getThread(f.key.ownerId, f.key.threadId)).id, row.id)
+  assert.deepEqual(await f.checkpointIds(), ids)
+  await assert.rejects(stat(row.worktreePath))
+  f.failNextMetadataDeletion()
+  const deleting = f.pauseNextCheckpointDeletion()
+  const deletion = assert.rejects(f.deleteThread(), /Simulated metadata deletion failure/)
+  await deleting.ready
+  try {
+    const start = await f.request('POST', { objective: 'Must not start', mode: 'collaborative' })
+    assert.equal(start.status, 409)
+    assert.match(await start.text(), /already running/)
+    const forkDuringDelete = await f.request('POST', { action: 'fork', title: 'Must not fork', checkpointId: completed.inspection!.checkpointId })
+    assert.equal(forkDuringDelete.status, 409)
+  } finally { deleting.release() }
+  await deletion
+  assert.deepEqual(await f.checkpointIds(), [])
+  assert.equal((await f.store.getThread(f.key.ownerId, f.key.threadId)).id, row.id)
+  await f.deleteThread()
+  assert.deepEqual(await f.checkpointIds(), [])
+  await assert.rejects(f.store.getThread(f.key.ownerId, f.key.threadId))
+  assert.deepEqual(await f.store.listMessages(f.key.ownerId, f.key.threadId), [])
+  assert.deepEqual(await f.store.listSteering(f.key.ownerId, f.key.threadId), [])
+  assert.equal(f.gitAt(f.source, 'rev-parse', row.branchName), sha)
+  assert.equal(f.gitAt(f.source, 'rev-parse', 'HEAD'), f.base)
+  assert.equal(f.gitAt(f.source, 'status', '--porcelain'), '')
+  assert.deepEqual(await f.checkpointIds(forkKey), forkBefore)
+  f.steps.push(dispatch(), request => tool(request, 'edit', { path: 'characters/mara.md', oldText: 'harbor', newText: 'bay' }), finish)
+  assert.equal((await f.request('POST', { objective: 'Independent edit', mode: 'collaborative' }, '', forkKey)).status, 202)
+  const independent = await f.settle(forkKey)
+  assert.equal(independent.inspection?.status, 'completed')
+  assert.notEqual(independent.inspection?.commitSha, sha)
+  assert.equal(independent.ancestry?.parentThreadId, row.id)
+  assert.equal(f.gitAt(f.source, 'rev-parse', row.branchName), sha)
+}
+
+test('Thread deletion removes execution checkpoints, preserves Git and fork independence, and retries partial failure (SQLite)', { timeout: 30_000 }, t => deletionWorkflow(t))
+test('Thread deletion removes execution checkpoints, preserves Git and fork independence, and retries partial failure (Postgres)', { timeout: 30_000, skip: !pgUrl },
+  t => withDisposablePostgres(pgUrl!, options => deletionWorkflow(t, options)))

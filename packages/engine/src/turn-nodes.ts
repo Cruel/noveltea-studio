@@ -110,7 +110,8 @@ export function createTurnNodes(
       .map((name) => inventory.get(name));
     const decisions: LeadDecision[] = [];
     const stagedContext = state.draftSha ? `\nStaged draftSha: ${state.draftSha}` : "";
-    const lastValidation = state.validationFeedback
+    const lastValidation = state.validationFeedback &&
+      (state.validationFeedback.diagnostics.length || state.validationFeedback.protectionUnverified || state.validationFeedback.milestoneReadiness)
       ? `\nLast Work unit validation: ${JSON.stringify(state.validationFeedback)}`
       : "";
     const completed = await runPi(state, context, {
@@ -335,7 +336,8 @@ export function createTurnNodes(
     const milestoneContext = unit.milestone
       ? `\nMilestone: ${unit.milestone.id} (readiness stage: ${unit.milestone.stage})`
       : "";
-    const validationContext = state.validationFeedback
+    const validationContext = state.validationFeedback &&
+      (state.validationFeedback.diagnostics.length || state.validationFeedback.protectionUnverified || state.validationFeedback.milestoneReadiness)
       ? `\nRepair the staged draft using these native validation findings: ${JSON.stringify(state.validationFeedback)}\n`
       : "";
     const blockers = state.reviewerFeedback.flatMap((review) => review.blockers);
@@ -398,9 +400,12 @@ export function createTurnNodes(
       subcommand: "validate", args: ["--base", state.commitSha, "--summary", "--readiness", ...milestoneArgs],
     }, 16 * 1024 * 1024);
     const { feedback, needsRepair, protectedFindings } = readDraftValidation(validation, state.commitSha, unit.milestone?.id);
+    // Keep successful native results as well as diagnostics in the existing
+    // checkpoint channel, so reconnect can distinguish passed from not run.
+    const validationFeedback = feedback;
+    if (context.activity) context.activity.liveState = { ...state, validationFeedback };
     emit(state, { type: "validation_completed", feedback, needsRepair });
     const needsFoundation = needsFoundationApproval(state);
-    const validationFeedback = needsRepair || feedback.milestoneReadiness ? feedback : null;
     const pause = (pendingAuthorPrompt: AuthorPrompt) =>
       ({ validationFeedback, pendingAuthorPrompt });
 

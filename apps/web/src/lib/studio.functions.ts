@@ -15,7 +15,7 @@ export const getWorkspace = createServerFn({ method: 'GET' }).handler(async () =
   const stories = await store.listStories(user.id)
   const threads = (await Promise.all(stories.map(story => store.listThreads(user.id, story.id)))).flat()
   return { stories: stories.map(({ id, title, sourceKind, storySubdir }) => ({ id, title, sourceKind, storySubdir })),
-    threads: threads.map(({ id, storyId, title, defaultMode }) => ({ id, storyId, title, defaultMode })) }
+    threads: threads.map(({ id, storyId, title, defaultMode, parentThreadId }) => ({ id, storyId, title, defaultMode, parentThreadId })) }
 })
 
 export const getMessages = createServerFn({ method: 'GET' }).validator(id).handler(async ({ data }) => {
@@ -89,6 +89,12 @@ const inspectorRevision = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/).op
 export const getStoryCatalog = createServerFn({ method: 'GET' }).validator(id).handler(async ({ data }) => {
   const { user, inspector } = await studioContext()
   return inspector.catalog({ ownerId: user.id, threadId: data })
+})
+export const getStoryHistory = createServerFn({ method: 'GET' }).validator(z.object({
+  threadId: id, commitSha: z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/), offset: z.int().nonnegative(),
+})).handler(async ({ data }) => {
+  const { user, inspector } = await studioContext()
+  return inspector.history({ ownerId: user.id, threadId: data.threadId }, data.commitSha, data.offset)
 })
 export const getStoryFile = createServerFn({ method: 'GET' }).validator(z.object({
   threadId: id, path: z.string().min(1).max(1024), revision: inspectorRevision,

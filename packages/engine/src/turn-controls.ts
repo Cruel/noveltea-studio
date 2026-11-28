@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { ReviewFeedback, ReviewLens } from "./editorial-review.js";
 import type { RoleProfiles } from "./pi-runtime.js";
 import type { BudgetLimit, TurnUsage } from "./turn-budget.js";
 
@@ -38,6 +39,7 @@ export class TurnActivity<TState = unknown> {
   accepting = true;
   readonly activeNodes = new Set<string>();
   liveState: TState | null = null;
+  liveReviewLenses: Partial<Record<ReviewLens, ReviewFeedback>> = {};
   liveUsage: (() => TurnUsage) | null = null;
 
   constructor(readonly steering: SteeringAccess, readonly resuming = false, readonly roleProfiles?: RoleProfiles) {}

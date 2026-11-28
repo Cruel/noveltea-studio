@@ -28,6 +28,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .navigation { display: flex; align-items: center; width: 100%; gap: 7px; text-align: left; padding: 6px 8px; border-radius: 5px; }
 .navigation span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .navigation svg { flex-shrink: 0; }
+.nav-badge { display: inline-flex; align-items: center; gap: 3px; margin-left: auto; flex-shrink: 0; color: var(--color-muted-foreground); font-size: 10px; }
 .navigation:hover, .navigation[aria-current=true] { background: var(--color-muted); }
 .navigation[aria-current=true] { color: var(--color-primary); }
 .chat { display: flex; flex-direction: column; min-width: 0; }
@@ -67,6 +68,9 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .composer select { background: var(--color-muted); border-radius: 4px; padding: 4px; }
 .composer .connection { margin-left: auto; }
 .turn-activity { display: grid; gap: 4px; padding: 10px 16px; background: var(--color-muted); font-size: 12px; }
+.activity-feedback { font-size: 12px; overflow-wrap: anywhere; }
+.activity-feedback summary { cursor: pointer; font-weight: 500; }
+.activity-feedback p { margin: 4px 0 4px 12px; }
 .author-card { display: grid; gap: 8px; padding: 12px; background: var(--color-muted); border-radius: 6px; overflow-wrap: anywhere; }
 .author-card form, .prompt-fields, .author-card fieldset, .author-card label:not(.prompt-option) { display: grid; gap: 8px; min-width: 0; }
 .author-card h3, .author-card legend { font-weight: 600; }

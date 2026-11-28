@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
 import Markdown from 'react-markdown'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BookOpen, FileText, GitCompare, History } from 'lucide-react'
 import { CheckpointTimeline } from './checkpoint-timeline'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
 import { getStagedDiff, getThreadView, postFork, postResume } from '../lib/turn-client'
-import { getStoryCatalog, getStoryDiff, getStoryFile, getStoryCheckpoints } from '../lib/studio.functions'
+import { getStoryCatalog, getStoryDiff, getStoryFile, getStoryCheckpoints, getStoryHistory } from '../lib/studio.functions'
 import { subscribeThreadEvents } from '../lib/thread-events'
 import { applyInspectorEvent, inspectorEventRefreshesCatalog, recordHighlights, snapshotActivity, type Activity, type Catalog, type InspectorRevision, type Highlight, type StoryDiff, type StoryFile } from '../lib/story-inspector'
 
@@ -137,10 +137,18 @@ function ConnectedInspector({ threadId, selection, onForked }: { threadId: strin
     enabled: tab === 'explorer' && Boolean(catalog && selected && catalog.files.some(f => f.path === selected)) })
   const history = useQuery({ queryKey: ['story-checkpoints', threadId], queryFn: () => getStoryCheckpoints({ data: threadId }), enabled: tab === 'diff' })
   const timeline = useQuery({ queryKey: ['checkpoint-timeline', threadId], queryFn: () => getThreadView(threadId, true), enabled: tab === 'timeline', refetchInterval: busy ? 2500 : false })
+  const commitsQuery = useInfiniteQuery({
+    queryKey: ['story-history', threadId, catalog?.commitSha],
+    queryFn: ({ pageParam }) => getStoryHistory({ data: { threadId, commitSha: catalog!.commitSha, offset: pageParam } }),
+    initialPageParam: 0, getNextPageParam: page => page.nextOffset ?? undefined,
+    enabled: tab === 'diff' && Boolean(catalog),
+    staleTime: Infinity,
+  })
+  const commits = commitsQuery.data?.pages.flatMap(page => page.commits) ?? []
   const historical = new Map<string, string>()
   for (const checkpoint of history.data ?? []) {
     if (checkpoint.draftSha) historical.set(checkpoint.draftSha, 'Checkpoint draft')
-    if (!catalog?.commits.some(c => c.sha === checkpoint.commitSha) && !historical.has(checkpoint.commitSha))
+    if (!commits.some(c => c.sha === checkpoint.commitSha) && !historical.has(checkpoint.commitSha))
       historical.set(checkpoint.commitSha, 'Checkpoint commit')
   }
   const diffRevision = revision ?? catalog?.revision
@@ -193,12 +201,15 @@ function ConnectedInspector({ threadId, selection, onForked }: { threadId: strin
       {tab === 'outline' && <Outline catalog={catalog} highlights={recordHighlights(catalog, activity)} open={path => { select(path); setTab('explorer') }} />}
       {tab === 'explorer' && <Explorer files={catalog.files} selected={catalog.files.some(f => f.path === selected) ? selected : undefined} select={select} markdown={file.data?.markdown} />}
       {tab === 'diff' && <div className="story-inspector-body"><label>Revision <select aria-label="Diff revision" value={revision ?? ''} onChange={e => setRevision(e.target.value || undefined)}>
-        {revision && !catalog.commits.some(c => c.sha === revision) && !historical.has(revision) && <option value={revision}>{revision.slice(0, 8)} · Selected checkpoint</option>}
+        {revision && !commits.some(c => c.sha === revision) && !historical.has(revision) && <option value={revision}>{revision.slice(0, 8)} · Selected checkpoint</option>}
         <option value="">{catalog.draftSha ? 'Active staged draft' : 'Current commit'}</option>
-        {catalog.commits.map(c => <option key={c.sha} value={c.sha}>{c.sha.slice(0, 8)} · {c.subject}</option>)}
-        {[...historical].filter(([sha]) => !catalog.commits.some(c => c.sha === sha)).map(([sha, label]) =>
+        {commits.map(c => <option key={c.sha} value={c.sha}>{c.sha.slice(0, 8)} · {c.subject}</option>)}
+        {[...historical].filter(([sha]) => !commits.some(c => c.sha === sha)).map(([sha, label]) =>
           <option key={sha} value={sha}>{sha.slice(0, 8)} · {label}</option>)}
-      </select></label>{history.error && <p className="error" role="alert">{history.error.message}</p>}{diff.data ? <Diff diff={diff.data} /> : <p className="hint">Loading diff…</p>}</div>}
+      </select></label>
+        {commitsQuery.hasNextPage && <button type="button" className="navigation" disabled={commitsQuery.isFetchingNextPage} onClick={() => void commitsQuery.fetchNextPage()}>{commitsQuery.isFetchingNextPage ? 'Loading older commits…' : 'Load older commits'}</button>}
+        {commitsQuery.error && <div><p className="error" role="alert">{commitsQuery.error.message}</p>
+          <button type="button" className="navigation" onClick={() => { void query.refetch(); void commitsQuery.refetch() }}>Refresh history</button></div>}{history.error && <p className="error" role="alert">{history.error.message}</p>}{diff.data ? <Diff diff={diff.data} /> : <p className="hint">Loading diff…</p>}</div>}
     </>}
   </InspectorTabs>
 }

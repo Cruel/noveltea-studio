@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Archive, BookOpen, FolderGit2, GitBranch, MessageSquare, Pencil, Plus, Settings, Trash2 } from 'lucide-react'
+import { Archive, BookOpen, FolderGit2, Folder, GitBranch, GitFork, MessageSquare, Pencil, Plus, Settings, Trash2 } from 'lucide-react'
 import { ThreadChat } from './thread-chat'
 import { Button } from './ui/button'
 import { SettingsPanel } from './settings-panel'
@@ -85,12 +85,12 @@ export function StudioWorkspace() {
       <section className="conversation" aria-label="Story and Thread workspace">
         <aside className="sidebar">
           <div className="section-heading"><span>Stories</span><Button size="icon-sm" variant="ghost" aria-label="New Story" disabled={busy} onClick={() => openForm('story')}><Plus /></Button></div>
-          {data?.stories.map(s => <button key={s.id} className="navigation" aria-current={story?.id === s.id ? 'true' : undefined}
-            disabled={busy} onClick={() => { setStoryId(s.id); setThreadSettingsId(null); setThreadId(''); setForm(null); setDeleteTarget(null) }}><FolderGit2 size={16} /><span>{s.title}</span></button>)}
+          {data?.stories.map(s => <button key={s.id} className="navigation" aria-description={s.sourceKind === 'local' ? 'Connected local repository' : 'Studio-managed repository'} aria-current={story?.id === s.id ? 'true' : undefined}
+            disabled={busy} onClick={() => { setStoryId(s.id); setThreadSettingsId(null); setThreadId(''); setForm(null); setDeleteTarget(null) }}>{s.sourceKind === 'local' ? <FolderGit2 size={16} aria-hidden="true" /> : <Folder size={16} aria-hidden="true" />}<span>{s.title}</span><small className="nav-badge" title={s.sourceKind === 'local' ? 'Connected local repository' : 'Studio-managed repository'} aria-hidden="true">{s.sourceKind === 'local' ? 'Local' : 'Managed'}</small></button>)}
           {!data?.stories.length && <p className="hint">Create or connect a Story to begin.</p>}
           <div className="section-heading thread-heading"><span>Threads</span><Button size="icon-sm" variant="ghost" aria-label="New Thread" disabled={busy || !story} onClick={() => openForm('thread')}><Plus /></Button></div>
-          {threads.map(t => <button key={t.id} className="navigation" aria-current={thread?.id === t.id ? 'true' : undefined}
-            disabled={busy} onClick={() => { setThreadId(t.id); setThreadSettingsId(null); setForm(null); setDeleteTarget(null) }}><GitBranch size={15} /><span>{t.title}</span></button>)}
+          {threads.map(t => <button key={t.id} className="navigation" aria-description={t.parentThreadId ? 'Forked Thread' : undefined} aria-current={thread?.id === t.id ? 'true' : undefined}
+            disabled={busy} onClick={() => { setThreadId(t.id); setThreadSettingsId(null); setForm(null); setDeleteTarget(null) }}><GitBranch size={15} aria-hidden="true" /><span>{t.title}</span>{t.parentThreadId && <small className="nav-badge" title="Forked Thread" aria-hidden="true"><GitFork size={12} />Fork</small>}</button>)}
         </aside>
         <section className="chat" aria-label="Chat">
           <div className="chat-header"><div><strong>{thread?.title ?? 'No Thread selected'}</strong><div className="muted">{story?.title ?? 'Story workspace'}</div></div>
@@ -118,7 +118,7 @@ export function StudioWorkspace() {
               <Button type="button" variant="ghost" disabled={busy} onClick={() => setForm(null)}>Cancel</Button></div>
           </form>}
           {deleteTarget && <div className="editor" role="alertdialog" aria-label="Delete Thread">
-            <h2>Delete {deleteTarget.title}?</h2><p>Remove this Thread and its linked worktree. Committed Git history is preserved. Uncommitted changes must be resolved first.</p>
+            <h2>Delete {deleteTarget.title}?</h2><p>Remove this Thread, its linked worktree, and execution checkpoints. Committed Git history is preserved. Uncommitted changes must be resolved first.</p>
             <div className="actions"><Button variant="destructive" disabled={busy} onClick={() => mutation.mutate(() => deleteThread({ data: deleteTarget.id }))}>Delete Thread</Button>
             <Button variant="ghost" disabled={busy} onClick={() => setDeleteTarget(null)}>Cancel</Button></div>
           </div>}

@@ -10,7 +10,7 @@ const catalog: Catalog = {
   records: [{ id: 'milestone.one', type: 'milestone', path: 'milestones/one.md', title: 'One', status: 'draft' },
     { id: 'authored-content.text', type: 'authored-content', path: 'authored-content/text.md', title: 'Text', status: 'draft', wordCount: 42 }],
   files: [{ path: 'milestones/one.md', size: 100 }, { path: 'authored-content/text.md', size: 150, wordCount: 42 }], diagnostics: [], readiness: { foundation: 'passed' }, approvedReadiness: {},
-  totalWordCount: 42, routes: [{ id: 'route', wordCount: 42, totalMinutes: 3 }], commits: [], stagedPaths: [], verifiedPaths: [], milestoneIds: [],
+  totalWordCount: 42, routes: [{ id: 'route', wordCount: 42, totalMinutes: 3 }], stagedPaths: [], verifiedPaths: [], milestoneIds: [],
 }
 test('Story inspector has four tabs and Outline groups native records and activity', () => {
   const html = renderToStaticMarkup(<Inspector />)

@@ -128,7 +128,9 @@ test('Live local Pi browser smoke: Discovery, Foundation, authoring, Diff and Th
     const { threadId } = await (await forkResponse).json() as { threadId: string }
     const forkButton = page.getByRole('button', { name: 'Alternate Beacon', exact: true })
     await forkButton.waitFor()
-    await page.waitForFunction(() => Array.from(document.querySelectorAll('button[aria-current="true"]')).some(button => button.textContent?.trim() === 'Alternate Beacon'))
+    await forkButton.and(page.locator('[aria-current="true"]')).waitFor()
+    assert.equal(await forkButton.getAttribute('aria-description'), 'Forked Thread')
+    await forkButton.getByText('Fork', { exact: true }).waitFor()
     const source = endpoint
     endpoint = '/api/threads/' + encodeURIComponent(threadId) + '/turn'
     assert.notEqual(endpoint, source)

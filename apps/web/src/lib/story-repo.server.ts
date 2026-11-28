@@ -183,12 +183,12 @@ export class StoryRepoManager {
 
   }
 
-  async deleteThread(ownerId: string, id: string) {
+  async removeThreadWorktree(ownerId: string, id: string) {
     const thread = await this.store.getThread(ownerId, id)
     const story = await this.store.getStory(ownerId, thread.storyId)
     this.assertThreadPath(ownerId, thread)
     // Never force-delete uncommitted work. Git retains the branch and committed history.
-    // If DB cleanup failed after removing the worktree, retrying can finish it.
+    // If subsequent checkpoint or DB cleanup fails, retrying can finish it.
     const exists = await lstat(thread.worktreePath).then(() => true, error => {
       if (error.code === 'ENOENT') return false
       throw error
@@ -202,6 +202,5 @@ export class StoryRepoManager {
         throw new Error('Thread worktree is missing but still registered with Git; repair it before deleting')
       }
     }
-    await this.store.deleteThread(ownerId, id)
   }
 }

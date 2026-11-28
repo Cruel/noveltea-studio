@@ -143,9 +143,31 @@ test('composer submits both modes and reconnect replaces, rather than appends, t
     await act(async () => { emit('snapshot', snapshot); emit('snapshot', snapshot) })
     await screen.findByText('Turn running')
     assert.equal(screen.getAllByText('Autonomous work').length, 1)
-    snapshot = { ...snapshot, inspection: { ...snapshot.inspection!, reviewRound: 2 } }
-    await act(async () => { emit('progress', { ...key, type: 'review_completed', reviewRound: 2, feedback: [] }) })
+    const validation = { diagnostics: [{ code: 'missing-field', message: 'Motivation is missing', path: 'characters/mara.md' }], protectionUnverified: false, milestoneReadiness: null }
+    const review = { verdict: 'revise', summary: 'Clarify motivation', blockers: ['Explain the stakes'], suggestions: ['Tighten prose'] } as const
+    snapshot = { ...snapshot, inspection: { ...snapshot.inspection!, validationFeedback: validation } }
+    await act(async () => { emit('progress', { ...key, type: 'validation_completed', feedback: validation, needsRepair: true }) })
+    await screen.findByText('Native validation: Needs repair')
+    await screen.findByText(/Motivation is missing/)
+    const lens = { verdict: 'pass', summary: 'Continuity holds', blockers: [], suggestions: [] } as const
+    snapshot = { ...snapshot, inspection: { ...snapshot.inspection!, reviewLensFeedback: { continuity: { ...lens, blockers: [], suggestions: [] } } } }
+    await act(async () => { emit('progress', { ...key, type: 'review_lens_completed', lens: 'continuity', feedback: lens }) })
+    await screen.findByText('Editorial continuity: Pass')
+    await act(async () => { emit('snapshot', snapshot) })
+    await screen.findByText('Editorial continuity: Pass')
+    const feedback = [{ ...review, blockers: [...review.blockers], suggestions: [...review.suggestions] }]
+    snapshot = { ...snapshot, inspection: { ...snapshot.inspection!, reviewRound: 2, reviewerFeedback: feedback, reviewLensFeedback: {} } }
+    await act(async () => { emit('progress', { ...key, type: 'review_completed', reviewRound: 2, feedback }) })
     await screen.findByText('Review round 2')
+    await screen.findByText('Editorial review: Revise')
+    await screen.findByText('Blocker: Explain the stakes')
+    await act(async () => { emit('snapshot', snapshot); emit('snapshot', snapshot) })
+    assert.equal(screen.getAllByText('Editorial review: Revise').length, 1)
+    assert.equal(screen.getAllByText('Native validation: Needs repair').length, 1)
+    const passedValidation = { ...validation, diagnostics: [] }
+    snapshot = { ...snapshot, inspection: { ...snapshot.inspection!, validationFeedback: passedValidation } }
+    await act(async () => { emit('progress', { ...key, type: 'validation_completed', feedback: passedValidation, needsRepair: false }) })
+    await screen.findByText('Native validation: Passed')
     await user.type(screen.getByLabelText('Steering'), 'Keep the harbor quiet')
     await user.click(screen.getByRole('button', { name: 'Send Steering' }))
     await screen.findByText('Keep the harbor quiet')

@@ -7,7 +7,14 @@ import { subscribeThreadEvents } from '../lib/thread-events'
 import { Button } from './ui/button'
 import { AuthorPromptCard, type ResumeResponse, type StagedDiff } from './author-prompt-card'
 
-type Activity = { nodes: string[]; unit?: string; reviewRound?: number }
+type Inspection = NonNullable<ThreadView['inspection']>
+type Review = Inspection['reviewerFeedback'][number]
+type Validation = NonNullable<Inspection['validationFeedback']>
+type Activity = { nodes: string[]; unit?: string; reviewRound?: number;
+  validation?: { feedback: Validation; needsRepair: boolean }; reviews?: readonly Review[];
+  lenses?: NonNullable<Inspection['reviewLensFeedback']> }
+const validationNeedsRepair = (feedback: Validation) => feedback.diagnostics.length > 0 ||
+  feedback.protectionUnverified || feedback.milestoneReadiness?.minimum === 'needs-work'
 const nodeLabel = (node: string) => node.replaceAll('_', ' ').replace(':', ' · ')
 const nodeKey = (event: { node: string; lens?: string }) => event.lens ? event.node + ':' + event.lens : event.node
 
@@ -15,19 +22,51 @@ export function activityFromSnapshot(view: ThreadView): Activity {
   const inspection = view.inspection
   return { nodes: inspection?.status === 'active' ? [...inspection.activeNodes] : [],
     unit: inspection?.activeUnits[0]?.title ?? inspection?.activeUnits[0]?.objective,
-    reviewRound: inspection?.reviewRound }
+    reviewRound: inspection?.reviewRound,
+    validation: inspection?.validationFeedback ? { feedback: inspection.validationFeedback, needsRepair: validationNeedsRepair(inspection.validationFeedback) } : undefined,
+    reviews: inspection?.reviewerFeedback, lenses: inspection?.reviewLensFeedback }
 }
 
 export function applyActivityEvent(previous: Activity, event: ServiceEvent): Activity {
   switch (event.type) {
-    case 'turn_started': return { nodes: [] }
+    case 'turn_started': return event.kind === 'start' ? { nodes: [] } : { ...previous, nodes: [] }
     case 'node_started': return { ...previous, nodes: [...new Set([...previous.nodes, nodeKey(event)])] }
     case 'node_completed': return { ...previous, nodes: previous.nodes.filter(node => node !== nodeKey(event)) }
-    case 'unit_dispatched': return { ...previous, unit: event.unit.title ?? event.unit.objective, reviewRound: 0 }
-    case 'review_completed': return { ...previous, reviewRound: event.reviewRound }
-    case 'turn_settled': return { nodes: [] }
+    case 'unit_dispatched': return { nodes: previous.nodes, unit: event.unit.title ?? event.unit.objective, reviewRound: 0 }
+    case 'validation_completed': return { ...previous, validation: { feedback: event.feedback, needsRepair: event.needsRepair } }
+    case 'review_lens_completed': return { ...previous, lenses: { ...previous.lenses, [event.lens]: event.feedback } }
+    case 'review_completed': return { ...previous, reviewRound: event.reviewRound, reviews: event.feedback, lenses: {} }
+    case 'turn_settled': return { ...previous, nodes: [] }
     default: return previous
   }
+}
+
+function ActivityFeedback({ activity }: { activity: Activity }) {
+  const validation = activity.validation
+  const reviews = activity.reviews ?? []
+  const lenses = Object.entries(activity.lenses ?? {})
+  const reviewDetails = (review: Review) => <>
+    <p>{review.summary}</p>
+    {review.blockers.map((finding, i) => <p key={'blocker-' + i}>Blocker: {finding}</p>)}
+    {review.suggestions.map((finding, i) => <p key={'suggestion-' + i}>Suggestion: {finding}</p>)}
+  </>
+  return <>
+    {validation && <details className="activity-feedback">
+      <summary>Native validation: {validation.needsRepair ? 'Needs repair' : 'Passed'}</summary>
+      {validation.feedback.diagnostics.map((d, i) => <p key={i}>{d.path ? d.path + ': ' : ''}{d.code} — {d.message}</p>)}
+      {validation.feedback.protectionUnverified && <p>Protected canon verification incomplete.</p>}
+      {validation.feedback.milestoneReadiness && <p>Milestone readiness: {validation.feedback.milestoneReadiness.minimum}</p>}
+      {!validation.needsRepair && !validation.feedback.milestoneReadiness && <p>No native validation issues.</p>}
+    </details>}
+    {reviews.length > 0 && <details className="activity-feedback">
+      <summary>Editorial review: {reviews.some(r => r.verdict === 'revise' || r.blockers.length) ? 'Revise' : 'Pass'}</summary>
+      {reviews.map((review, i) => <div key={i}>{reviewDetails(review)}</div>)}
+    </details>}
+    {lenses.map(([lens, review]) => <details key={lens} className="activity-feedback">
+      <summary>Editorial {nodeLabel(lens)}: {review.verdict === 'pass' ? 'Pass' : 'Revise'}</summary>
+      {reviewDetails(review)}
+    </details>)}
+  </>
 }
 
 function MessageSummary({ message }: { message: ThreadView['messages'][number] }) {
@@ -64,6 +103,7 @@ export function ThreadChatView({ view, activity, mode, setMode, prompt, setPromp
       {inspection?.pendingAuthorPrompt && !active && resumable && respond && <AuthorPromptCard
         key={inspection.checkpointId} inspection={inspection} disabled={pending} openDiff={openDiff}
         submit={response => respond(inspection.checkpointId!, response)} />}
+      {!active && !resumable && inspection && <ActivityFeedback activity={activity} />}
       {!view && <p className="hint">Loading Thread…</p>}
     </div>
     {(active || resumable) && <div className="turn-activity" role="status">
@@ -71,6 +111,7 @@ export function ThreadChatView({ view, activity, mode, setMode, prompt, setPromp
       {activity.nodes.length > 0 && <span>{activity.nodes.map(nodeLabel).join(' · ')}</span>}
       {activity.unit && <span>Work unit: {activity.unit}</span>}
       {Boolean(activity.reviewRound) && <span>Review round {activity.reviewRound}</span>}
+      <ActivityFeedback activity={activity} />
       {inspection && <span>{inspection.usage.calls} calls · {inspection.usage.tokens} tokens · ${inspection.usage.costUsd.toFixed(4)}</span>}
       {inspection?.pendingAuthorPrompt && !active && <span>Waiting for author: {nodeLabel(inspection.pendingAuthorPrompt.kind)}</span>}
       {active && inspection?.pauseRequested && <span>Pause requested · waiting for the active node to finish</span>}
@@ -120,7 +161,7 @@ export function ThreadChat({ threadId, openDiff }: { threadId: string; openDiff?
       },
       onProgress: data => {
         setActivity(previous => applyActivityEvent(previous, data))
-        if (['thread_changed', 'steering_changed', 'turn_settled', 'usage_updated', 'checkpoint_committed', 'author_prompt_ready', 'review_completed', 'node_started', 'node_completed'].includes(data.type))
+        if (['thread_changed', 'steering_changed', 'turn_settled', 'usage_updated', 'checkpoint_committed', 'author_prompt_ready', 'validation_completed', 'review_lens_completed', 'review_completed', 'node_started', 'node_completed'].includes(data.type))
           void client.invalidateQueries({ queryKey: ['thread', threadId] })
       },
       onError: () => {

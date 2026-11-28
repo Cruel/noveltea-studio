@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { runNovelteaNarrative, type ThreadKey, type ThreadInspection } from '@noveltea/engine'
 import type { StoryRepoManager } from './story-repo.server'
-import type { Catalog, StoryDiff, StoryRecord, StoryContext, StoryCheckpoint } from './story-inspector'
+import type { Catalog, StoryDiff, StoryRecord, StoryContext, StoryCheckpoint, StoryHistoryPage } from './story-inspector'
 
 const exec = promisify(execFile)
 const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/
@@ -80,15 +80,16 @@ class RevisionReader {
     const [, parent] = (await this.git('rev-list', '--parents', '-n', '1', revision)).trim().split(' ')
     return parent ?? null
   }
-  async history(revision: string) {
-    const result = await this.git('log', '--first-parent', '-n', '100', '--format=%H%x00%s%x00', revision)
+  async history(revision: string, offset: number): Promise<StoryHistoryPage> {
+    const pageSize = 100
+    const result = await this.git('log', '--first-parent', '--skip=' + offset, '-n', String(pageSize + 1), '--format=%H%x00%s%x00', revision)
     const fields = result.split('\0')
-    const commits: Catalog['commits'] = []
+    const commits: StoryHistoryPage['commits'] = []
     for (let i = 0; i + 1 < fields.length; i += 2) {
       const sha = fields[i]!.trim()
       if (SHA.test(sha)) commits.push({ sha, subject: fields[i + 1]! })
     }
-    return commits
+    return { commits: commits.slice(0, pageSize), nextOffset: commits.length > pageSize ? offset + pageSize : null }
   }
   async diff(base: string | null, revision: string): Promise<StoryDiff> {
     const paths = await this.changed(base, revision)
@@ -149,6 +150,14 @@ export class StoryInspectorService {
     if (!commits.split('\n').includes(selected)) throw new Error('Revision is not in this Thread history')
     return { revision: selected, base: await source.reader.parent(selected) }
   }
+  async history(key: ThreadKey, commitSha: string, offset: number): Promise<StoryHistoryPage> {
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid history offset')
+    const source = await this.source(key)
+    // The pagination anchor is the authorized current committed revision,
+    // not an arbitrary Git object. A new head starts a fresh query.
+    if (commitSha !== source.commitSha) throw new Error('Thread revision changed; reload history')
+    return source.reader.history(commitSha, offset)
+  }
   async catalog(key: ThreadKey): Promise<Catalog> {
     const { reader, revision, commitSha, draftSha, inspection } = await this.source(key)
     const cacheKey = JSON.stringify([key.ownerId, key.threadId, commitSha, draftSha])
@@ -163,10 +172,9 @@ export class StoryInspectorService {
   }
   private async readCatalog(reader: RevisionReader, revision: string, commitSha: string, draftSha: string | null): Promise<Omit<Catalog, 'milestoneIds'>> {
     return reader.withSnapshot(revision, async (root, entries) => {
-      const [validation, metrics, commits, stagedPaths, verifiedPaths] = await Promise.all([
+      const [validation, metrics, stagedPaths, verifiedPaths] = await Promise.all([
         native<NativeValidation>(root, 'validate', ['--readiness']),
         native<NativeMetrics>(root, 'metrics'),
-        reader.history(commitSha),
         draftSha ? reader.changed(commitSha, draftSha) : [],
         reader.parent(commitSha).then(parent => reader.changed(parent, commitSha)),
       ])
@@ -181,7 +189,7 @@ export class StoryInspectorService {
         valid: validation.success, readiness: stages(validation.readiness?.design), approvedReadiness: stages(validation.readiness?.approved),
         totalWordCount: metrics.metrics?.contentFootprint?.totalWordCount ?? null,
         routes: (metrics.metrics?.routes ?? []).map(({ id, wordCount, totalMinutes }) => ({ id, wordCount, totalMinutes })),
-        commits, stagedPaths, verifiedPaths }
+        stagedPaths, verifiedPaths }
     })
   }
   async file(key: ThreadKey, path: string, revision?: string) {

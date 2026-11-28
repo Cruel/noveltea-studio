@@ -137,3 +137,40 @@ test('inspector exposes native authored-content and route metrics and related co
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('paginated Git history includes commits predating attachment and rejects foreign revisions', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'studio-inspector-history-'))
+  const connection = await openMigratedDatabase({ backend: 'sqlite', path: ':memory:' })
+  try {
+    const store = new StudioStore(connection.shared)
+    const owner = await store.ensureUser({ id: 'owner', name: 'Owner', email: 'owner@local.invalid', role: 'author' })
+    const repo = join(dir, 'repo')
+    await mkdir(join(repo, 'characters'), { recursive: true })
+    await git(repo, 'init', '-b', 'main')
+    await writeFile(join(repo, 'characters/ada.md'), record('Old Ada'))
+    const first = await commit(repo, 'First')
+    for (let i = 0; i < 105; i++) await git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@local.invalid', 'commit', '--allow-empty', '-m', 'History ' + i)
+    const head = await git(repo, 'rev-parse', 'HEAD')
+    const repos = new StoryRepoManager(store, join(dir, 'data'))
+    const story = await repos.createStory(owner.id, { title: 'History', sourceKind: 'local', repoPath: repo })
+    const [thread] = await store.listThreads(owner.id, story.id)
+    const key = { ownerId: owner.id, threadId: thread!.id }
+    const inspector = new StoryInspectorService(repos, async () => null)
+    const page = await inspector.history(key, head, 0)
+    assert.equal(page.commits.length, 100)
+    assert.equal(page.commits[0]?.sha, head)
+    assert.equal(page.nextOffset, 100)
+    const older = await inspector.history(key, head, page.nextOffset!)
+    assert.equal(older.commits.length, 6)
+    assert.equal(older.commits.at(-1)?.sha, first)
+    assert.equal(older.nextOffset, null)
+    assert.equal(new Set([...page.commits, ...older.commits].map(c => c.sha)).size, 106)
+    assert.match((await inspector.diff(key, first)).files[0]!.patch, /\+title: Old Ada/)
+    await assert.rejects(inspector.history({ ...key, ownerId: 'other' }, head, 0))
+    await assert.rejects(inspector.history(key, first, 0), /revision changed/)
+    await assert.rejects(inspector.history(key, head, -1), /offset/)
+  } finally {
+    await connection.shared.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

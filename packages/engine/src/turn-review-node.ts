@@ -57,7 +57,10 @@ export function createReviewNode({
     }, lens);
     if (!completed) return;
     if (reviews.length !== 1) throw new Error("Reviewer must submit exactly one Editorial verdict.");
-    if (lens) emit(state, { type: "review_lens_completed", lens, feedback: reviews[0]! });
+    if (lens) {
+      if (context.activity) context.activity.liveReviewLenses[lens] = reviews[0]!;
+      emit(state, { type: "review_lens_completed", lens, feedback: reviews[0]! });
+    }
     return reviews[0]!;
   }
 
@@ -96,6 +99,7 @@ export function createReviewNode({
   const beginReview = atBoundary("independent_review", async (state, context) => {
     const targetSha = reviewTargetSha(state);
     if (state.activeUnits[0]?.review === "final") {
+      if (context.activity) context.activity.liveReviewLenses = { ...state.completedLenses };
       const count = unfinishedLenses(state).length;
       const { maxModelCalls, maxTokens } = remainingBudget(state.budget, usageAtBoundary(context));
       if (maxModelCalls !== undefined && maxModelCalls < count) context.stoppedForBudget = "model_calls";
@@ -196,6 +200,10 @@ export function createReviewNode({
       return feedback;
     });
     const finished = { ...update, ...finishReview(state, reviewerFeedback), completedLenses: {} };
+    if (activity) {
+      activity.liveReviewLenses = {};
+      activity.liveState = { ...state, ...finished };
+    }
     const next = reviewDestination({ ...state, ...finished });
     if (activity?.pauseRequested && (next === "author_unit" || next === "commit_checkpoint")) {
       return pauseAt(next, finished);

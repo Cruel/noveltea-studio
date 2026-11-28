@@ -585,6 +585,11 @@ test("a final review budget pause preserves completed lenses and resumes only th
     await passReview(request);
   }, complete) });
   t.after(() => resumed.close());
+  const inspection = await resumed.inspectThread(turn);
+  assert.equal(inspection?.validationFeedback?.diagnostics.length, 0);
+  assert.equal(inspection?.reviewLensFeedback?.continuity?.verdict, "pass");
+  assert.equal(inspection?.reviewLensFeedback?.fairness?.verdict, "pass");
+  assert.equal(inspection?.reviewLensFeedback?.voice, undefined);
   const config = { configurable: { thread_id: JSON.stringify([turn.ownerId, turn.threadId]) } };
   let fanInConfig;
   for await (const checkpoint of resumed.graph.getStateHistory(config)) {
