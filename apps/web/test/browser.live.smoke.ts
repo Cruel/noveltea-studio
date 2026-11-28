@@ -11,6 +11,9 @@ import { chromium } from 'playwright'
 import type { ThreadView } from '../src/lib/turn-service'
 
 test('Live local Pi browser smoke: Discovery, Foundation, authoring, Diff and Thread fork', { timeout: 600_000 }, async () => {
+  // Leave enough time for cleanup before the test runner's deadline. Real
+  // model repair rounds vary; do not impose a separate authoring call cap.
+  const deadline = Date.now() + 570_000
   const dir = await mkdtemp(join(tmpdir(), 'studio-live-web-'))
   const listener = createServer().listen(0, '127.0.0.1')
   await once(listener, 'listening')
@@ -43,7 +46,7 @@ test('Live local Pi browser smoke: Discovery, Foundation, authoring, Diff and Th
     const options = await models.first().locator('option').evaluateAll(items => items.map(item => (item as HTMLOptionElement).value))
     assert.ok(options.includes(model), 'Requested live model unavailable: ' + model)
     for (const select of await models.all()) await select.selectOption(model)
-    await page.getByLabel('Model calls', { exact: true }).fill('30')
+    await page.getByLabel('Model calls', { exact: true }).fill('')
     await page.getByRole('button', { name: 'Save settings' }).click()
     await page.getByRole('button', { name: 'New Story', exact: true }).click()
     await page.getByLabel('Title', { exact: true }).fill('The Silent Beacon')
@@ -58,9 +61,9 @@ test('Live local Pi browser smoke: Discovery, Foundation, authoring, Diff and Th
     let endpoint = await threadPath()
     const inspect = async () => await page.evaluate(async path => (await fetch(path)).json(), endpoint) as ThreadView
     const waitFor = async (predicate: (view: ThreadView) => boolean) => {
-      for (let i = 0; i < 540; i++) {
+      while (Date.now() < deadline) {
         const view = await inspect()
-        if (!view.busy && view.inspection?.status === 'interrupted') throw new Error('Turn interrupted: ' + JSON.stringify(view.messages))
+        if (!view.busy && ['interrupted', 'cancelled'].includes(view.inspection?.status ?? '')) throw new Error('Turn ' + view.inspection?.status + ': ' + JSON.stringify(view.messages))
         if (!view.busy && predicate(view)) return view
         await delay(1000)
       }
@@ -73,7 +76,7 @@ test('Live local Pi browser smoke: Discovery, Foundation, authoring, Diff and Th
     await send('Develop only the Foundation for a tiny interactive mystery, The Silent Beacon: one lighthouse keeper, one stormy evening, investigate why the lamp went out. Begin with a short Baseline discovery question set before drafting, then pause for explicit Foundation approval. Do not develop later records in this Turn.')
     let sawDiscovery = false, sawFoundation = false
     const card = page.getByRole('region', { name: 'Author interaction' })
-    for (let round = 0; round < 6; round++) {
+    for (;;) {
       const view = await waitFor(v => Boolean(v.inspection?.pendingAuthorPrompt) || v.inspection?.status === 'completed')
       const prompt = view.inspection?.pendingAuthorPrompt
       if (!prompt) break
