@@ -1,0 +1,195 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { createHmac } from 'node:crypto'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createServer } from 'node:net'
+import { setTimeout as delay } from 'node:timers/promises'
+import { chromium, type Request as BrowserRequest } from 'playwright'
+import { openMigratedDatabase } from '../src/db/migrations'
+import { createStudioAuth } from '../src/lib/auth.server'
+import { StudioStore } from '../src/db/studio-store'
+import { StoryRepoManager } from '../src/lib/story-repo.server'
+
+async function freePort() {
+  const server = createServer()
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  await new Promise<void>(resolve => server.close(() => resolve()))
+  return address.port
+}
+
+test('production OAuth HTTP boundary rejects invalid boot configuration before listening', async () => {
+  for (const config of [{ STUDIO_AUTH_MODE: 'local', HOST: '0.0.0.0' },
+    { STUDIO_AUTH_MODE: 'oauth', HOST: '127.0.0.1', BETTER_AUTH_URL: 'https://studio.example', BETTER_AUTH_SECRET: 'weak' }]) {
+    const port = await freePort()
+    const child = spawn(process.execPath, ['.output/server/index.mjs'], {
+      env: { PATH: process.env.PATH, PORT: String(port), ...config }, stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let logs = ''
+    child.stdout.on('data', chunk => { logs += chunk })
+    child.stderr.on('data', chunk => { logs += chunk })
+    try {
+      const [code] = await Promise.race([once(child, 'exit'), delay(8000).then(() => { throw new Error('Invalid configuration did not exit') })])
+      assert.notEqual(code, 0)
+      assert.doesNotMatch(logs, /Listening on/)
+      assert.match(logs, /loopback listener|BETTER_AUTH_SECRET/)
+    } finally { if (child.exitCode === null) child.kill() }
+  }
+})
+
+test('production OAuth pages, API/SSE, and server functions isolate tenants', { timeout: 60_000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'studio-auth-http-'))
+  const dataDir = join(dir, 'data')
+  await mkdir(dataDir)
+  const port = await freePort()
+  const base = 'http://127.0.0.1:' + port
+  const config = { mode: 'oauth' as const, baseURL: base, secret: 'test-secret-for-studio-0123456789-abcdef',
+    providers: { github: { clientId: 'test-id', clientSecret: 'test-secret' } } }
+  const connection = await openMigratedDatabase({ backend: 'sqlite', path: join(dataDir, 'studio.sqlite') })
+  const auth = createStudioAuth(connection.db, config)
+  const ctx = await auth.$context
+  const store = new StudioStore(connection.shared)
+  async function user(name: string) {
+    const user = await ctx.internalAdapter.createUser({ name, email: name + '@example.test', emailVerified: true }, { method: 'test' })
+    const session = await ctx.internalAdapter.createSession(user.id, false)
+    assert.ok(session)
+    const signature = createHmac('sha256', config.secret).update(session.token).digest('base64')
+    const value = encodeURIComponent(session.token + '.' + signature)
+    return { id: user.id, value, cookie: ctx.authCookies.sessionToken.name + '=' + value }
+  }
+  const a = await user('author-a')
+  const b = await user('author-b')
+  const repos = new StoryRepoManager(store, dataDir, 'oauth')
+  const story = await repos.createStory(a.id, { sourceKind: 'managed', title: 'Private Story A' })
+  const [thread] = await store.listThreads(a.id, story.id)
+  assert.ok(thread)
+  await connection.shared.close()
+  const server = spawn(process.execPath, ['.output/server/index.mjs'], { env: {
+    PATH: process.env.PATH, HOME: dir, PORT: String(port), HOST: '127.0.0.1', STUDIO_DATA_DIR: dataDir,
+    STUDIO_AUTH_MODE: 'oauth', BETTER_AUTH_URL: base, BETTER_AUTH_SECRET: config.secret,
+    GITHUB_CLIENT_ID: 'test-id', GITHUB_CLIENT_SECRET: 'test-secret', NT_PI_CREDENTIAL_KEY: Buffer.alloc(32, 1).toString('base64'),
+  }, stdio: ['ignore', 'pipe', 'pipe'] })
+  let logs = ''
+  server.stdout.on('data', chunk => { logs += chunk })
+  server.stderr.on('data', chunk => { logs += chunk })
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
+  const request = (path: string, cookie?: string, options: RequestInit = {}) => fetch(base + path, {
+    redirect: 'manual', ...options, headers: { ...(cookie ? { cookie } : {}), ...options.headers },
+  })
+  try {
+    for (let i = 0; i < 100; i++) {
+      try { if ((await request('/login')).ok) break } catch {}
+      if (i === 99) throw new Error('Studio did not start')
+      await delay(100)
+    }
+    assert.equal((await request('/')).headers.get('location'), '/login')
+    assert.equal((await request('/accounts')).headers.get('location'), '/login')
+    for (const path of ['/api/auth/get-access-token', '/api/auth/refresh-token']) {
+      assert.equal((await request(path, a.cookie, { method: 'POST',
+        headers: { origin: base, 'content-type': 'application/json' }, body: '{}' })).status, 404)
+    }
+    assert.equal((await request('/api/auth/callback/gitlab?code=test&state=test')).status, 404)
+    const turn = '/api/threads/' + thread.id + '/turn'
+    const events = '/api/threads/' + thread.id + '/events'
+    for (const path of [turn, events]) {
+      const anonymous = await request(path)
+      assert.equal(anonymous.status, 401)
+      assert.equal((await anonymous.json()).error, 'Authentication required')
+      assert.equal((await request(path, b.cookie)).status, 404)
+    }
+    for (const action of [{ objective: 'Steal', mode: 'collaborative' }, { action: 'fork', checkpointId: 'wrong', title: 'Steal' }]) {
+      assert.equal((await request(turn, b.cookie, { method: 'POST',
+        headers: { origin: base, 'content-type': 'application/json' }, body: JSON.stringify(action) })).status, 404)
+      assert.equal((await request(turn, a.cookie, { method: 'POST',
+        headers: { origin: 'https://evil.example', 'content-type': 'application/json' }, body: JSON.stringify(action) })).status, 403)
+    }
+    assert.equal((await request(turn, a.cookie)).status, 200)
+    const stream = await request(events, a.cookie)
+    assert.equal(stream.status, 200)
+    await stream.body?.cancel()
+    const disabled = await request('/api/auth/sign-in/social', undefined, { method: 'POST',
+      headers: { origin: base, 'content-type': 'application/json' }, body: JSON.stringify({ provider: 'gitlab' }) })
+    assert.equal(disabled.status, 404)
+    assert.equal((await request('/api/auth/link-social', a.cookie, { method: 'POST',
+      headers: { origin: base, 'content-type': 'application/json' }, body: JSON.stringify({ provider: 'gitlab' }) })).status, 404)
+    const login = await request('/api/auth/sign-in/social', undefined, { method: 'POST',
+      headers: { origin: base, 'content-type': 'application/json' }, body: JSON.stringify({ provider: 'github', disableRedirect: true }) })
+    assert.equal(login.status, 200)
+    const oauthURL = new URL((await login.json()).url)
+    assert.equal(oauthURL.searchParams.get('scope'), 'offline_access')
+    browser = await chromium.launch({ headless: true })
+    const anonymousPage = await browser.newPage()
+    await anonymousPage.goto(base)
+    await anonymousPage.getByRole('button', { name: 'Continue with GitHub' }).waitFor()
+    assert.equal(await anonymousPage.getByRole('button', { name: 'Continue with GitLab' }).count(), 0)
+    await anonymousPage.close()
+    const context = await browser.newContext()
+    await context.addCookies([{ name: ctx.authCookies.sessionToken.name, value: a.value, url: base }])
+    const page = await context.newPage()
+    const rpc: BrowserRequest[] = []
+    page.on('request', req => { if (new URL(req.url()).pathname.startsWith('/_serverFn/')) rpc.push(req) })
+    await page.goto(base)
+    await page.getByRole('button', { name: 'Private Story A' }).waitFor()
+    await page.getByRole('button', { name: 'Thread settings', exact: true }).click()
+    await page.getByRole('button', { name: 'Save Thread settings' }).waitFor()
+    await page.getByRole('button', { name: 'Save Thread settings' }).click()
+    await page.getByRole('button', { name: 'Rename Thread' }).click()
+    await page.getByLabel('Title', { exact: true }).fill('Renamed Thread')
+    await page.getByRole('button', { name: 'Save', exact: true }).click()
+    await page.getByRole('button', { name: 'Renamed Thread' }).waitFor()
+    await page.getByRole('button', { name: 'New Thread', exact: true }).click()
+    await page.getByLabel('Title', { exact: true }).fill('Second Thread')
+    await page.getByRole('button', { name: 'Create', exact: true }).click()
+    await page.getByRole('button', { name: 'Second Thread', exact: true }).waitFor()
+    const threadCalls = rpc.filter(req => decodeURIComponent(req.url()).includes(thread.id) || req.postData()?.includes(thread.id))
+    assert.ok(threadCalls.some(req => req.method() === 'GET'), 'Expected real Thread read RPC')
+    assert.ok(threadCalls.some(req => req.method() === 'POST'), 'Expected real Thread mutation RPC')
+    const storyCalls = rpc.filter(req => req.method() === 'POST' && req.postData()?.includes(story.id))
+    assert.ok(storyCalls.length, 'Expected real Story mutation RPC')
+    for (const req of [...threadCalls, ...storyCalls]) {
+      const response = await request(req.url().slice(base.length), b.cookie, {
+        method: req.method(), headers: { 'x-tsr-serverFn': 'true', origin: base, 'content-type': 'application/json' },
+        body: req.postData() ?? undefined,
+      })
+      const anonymous = await request(req.url().slice(base.length), undefined, {
+        method: req.method(), headers: { 'x-tsr-serverFn': 'true', origin: base, 'content-type': 'application/json' },
+        body: req.postData() ?? undefined,
+      })
+      assert.equal(anonymous.status, 401)
+      if (req.method() === 'POST') {
+        const csrf = await request(req.url().slice(base.length), a.cookie, {
+          method: 'POST', headers: { 'x-tsr-serverFn': 'true', origin: 'https://evil.example', 'content-type': 'application/json' },
+          body: req.postData() ?? undefined,
+        })
+        assert.equal(csrf.status, 403)
+      }
+      assert.ok([403, 404].includes(response.status), 'Cross-tenant RPC returned ' + response.status + ': ' + req.method() + ' ' + req.url() + ' ' + (await response.text()).slice(0, 1200))
+    }
+    await page.getByRole('link', { name: 'Connected Git Accounts' }).click()
+    await page.getByText('Connected Git Accounts', { exact: true }).waitFor()
+    assert.equal(await page.getByRole('button', { name: 'Connect GitLab' }).count(), 0)
+    await context.close()
+    const bContext = await browser.newContext()
+    await bContext.addCookies([{ name: ctx.authCookies.sessionToken.name, value: b.value, url: base }])
+    const bPage = await bContext.newPage()
+    await bPage.goto(base)
+    await bPage.getByText('Create or connect a Story to begin.').waitFor()
+    assert.equal(await bPage.getByRole('button', { name: 'Private Story A' }).count(), 0)
+    await bPage.getByRole('button', { name: 'New Story', exact: true }).click()
+    assert.equal(await bPage.getByRole('option', { name: 'Connect local Git repository' }).count(), 0)
+    await bPage.getByLabel('Title', { exact: true }).fill('Private Story B')
+    await bPage.getByRole('button', { name: 'Create', exact: true }).click()
+    await bPage.getByRole('button', { name: 'Private Story B' }).waitFor()
+  } catch (error) { throw new Error('OAuth HTTP smoke failed: ' + String(error) + '\nServer logs:\n' + logs, { cause: error }) }
+  finally {
+    await browser?.close()
+    if (server.exitCode === null) { server.kill(); await once(server, 'exit') }
+    await rm(dir, { recursive: true, force: true })
+  }
+})

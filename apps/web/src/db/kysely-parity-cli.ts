@@ -5,12 +5,12 @@ import { withDisposablePostgres } from './disposable-postgres'
 import type { DatabaseOptions } from './kysely-connection'
 import { studioBoolean, storedStudioBoolean, studioJson, storedStudioJson, studioSafeInteger, studioTimestamp } from './kysely-values'
 
-const expected = ['owner_settings', 'stories', 'thread_messages', 'thread_steering', 'threads', 'users']
+const expected = ['accounts', 'owner_settings', 'pi_credentials', 'publications', 'rate_limits', 'sessions', 'stories', 'thread_messages', 'thread_steering', 'threads', 'users', 'verifications']
 async function profile(db: Kysely<any>) {
   const tables = (await db.introspection.getTables()).filter(t => !t.name.startsWith('kysely_'))
   assert.deepEqual(tables.map(t => t.name).sort(), expected)
   return tables.map(t => ({ table: t.name, columns: t.columns.map(c => ({
-    name: c.name, type: c.dataType.toLowerCase(), nullable: c.isNullable,
+    name: c.name, type: c.dataType.toLowerCase().replace(/^int4$/, 'integer').replace(/^int8$/, 'bigint'), nullable: c.isNullable,
     defaulted: c.hasDefaultValue, generated: c.isAutoIncrementing,
   })).sort((a, b) => a.name.localeCompare(b.name)) })).sort((a, b) => a.table.localeCompare(b.table))
 }

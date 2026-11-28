@@ -1,4 +1,26 @@
 // Generated from Studio migrations by kysely-codegen. Do not edit.
+import type { ColumnType } from "kysely";
+
+export type Generated<T> = T extends ColumnType<infer S, infer I, infer U>
+  ? ColumnType<S, I | undefined, U>
+  : ColumnType<T, T | undefined, T>;
+
+export interface Accounts {
+  accessToken: string | null;
+  accessTokenExpiresAt: string | null;
+  accountId: string;
+  createdAt: string;
+  id: string;
+  idToken: string | null;
+  password: string | null;
+  providerId: string;
+  refreshToken: string | null;
+  refreshTokenExpiresAt: string | null;
+  scope: string | null;
+  updatedAt: string;
+  userId: string;
+}
+
 export interface OwnerSettings {
   defaultBudgetJson: string;
   ownerId: string;
@@ -6,12 +28,56 @@ export interface OwnerSettings {
   updatedAt: string;
 }
 
+export interface PiCredentials {
+  ciphertext: string;
+  ownerId: string;
+  provider: string;
+  revision: Generated<number>;
+  updatedAt: string;
+}
+
+export interface Publications {
+  createdAt: string;
+  headSha: string;
+  id: string;
+  number: number | null;
+  ownerId: string;
+  phase: string;
+  provider: string;
+  remoteBranch: string;
+  targetBranch: string;
+  threadId: string;
+  updatedAt: string;
+  url: string | null;
+}
+
+export interface RateLimits {
+  count: number;
+  id: string;
+  key: string;
+  lastRequest: string;
+}
+
+export interface Sessions {
+  createdAt: string;
+  expiresAt: string;
+  id: string;
+  ipAddress: string | null;
+  token: string;
+  updatedAt: string;
+  userAgent: string | null;
+  userId: string;
+}
+
 export interface Stories {
   createdAt: string;
+  defaultBranch: string | null;
   id: string;
   ownerId: string;
+  remoteFullName: string | null;
+  remoteRepoId: string | null;
   repoPath: string;
-  sourceKind: string;
+  sourceKind: Generated<string>;
   storySubdir: string;
   title: string;
   updatedAt: string;
@@ -30,6 +96,7 @@ export interface ThreadMessages {
 
 export interface Threads {
   archivedAt: string | null;
+  baseSha: string | null;
   branchName: string;
   budgetOverridesJson: string;
   createdAt: string;
@@ -60,17 +127,34 @@ export interface ThreadSteering {
 export interface Users {
   createdAt: string;
   email: string;
+  emailVerified: Generated<number>;
   id: string;
+  image: string | null;
   name: string;
   role: string;
   updatedAt: string;
 }
 
+export interface Verifications {
+  createdAt: string;
+  expiresAt: string;
+  id: string;
+  identifier: string;
+  updatedAt: string;
+  value: string;
+}
+
 export interface StudioDb {
+  accounts: Accounts;
   ownerSettings: OwnerSettings;
+  piCredentials: PiCredentials;
+  publications: Publications;
+  rateLimits: RateLimits;
+  sessions: Sessions;
   stories: Stories;
   threadMessages: ThreadMessages;
   threads: Threads;
   threadSteering: ThreadSteering;
   users: Users;
+  verifications: Verifications;
 }

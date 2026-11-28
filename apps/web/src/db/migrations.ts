@@ -84,9 +84,76 @@ const steeringDelivery: Migration = {
   },
 }
 
-export async function migrateDatabase(db: Kysely<any>) {
-  const migrator = new Migrator({ db, provider: { async getMigrations() { return { '0001_initial': initial, '0002_steering_delivery': steeringDelivery } } } })
-  const result = await migrator.migrateToLatest()
+// Replace only the constrained column, not the parent table: SQLite would
+// cascade-delete dependent Threads if the Stories table were dropped.
+const multiUser: Migration = {
+  async up(db) {
+    await db.schema.alterTable('stories').addColumn('nextSourceKind', 'text', c => c.notNull().defaultTo('managed')
+      .check(sql`next_source_kind in ('managed', 'local', 'github', 'gitlab')`)).execute()
+    await sql`update stories set next_source_kind = source_kind`.execute(db)
+    await db.schema.alterTable('stories').dropColumn('sourceKind').execute()
+    await db.schema.alterTable('stories').renameColumn('nextSourceKind', 'sourceKind').execute()
+    for (const column of ['remoteRepoId', 'remoteFullName', 'defaultBranch'])
+      await db.schema.alterTable('stories').addColumn(column, 'text').execute()
+    await db.schema.alterTable('threads').addColumn('baseSha', 'text').execute()
+    await db.schema.alterTable('users').addColumn('emailVerified', 'integer', c => c.notNull().defaultTo(0)).execute()
+    await db.schema.alterTable('users').addColumn('image', 'text').execute()
+    await db.schema.createTable('sessions')
+      .addColumn('id', 'text', c => c.primaryKey().notNull())
+      .addColumn('userId', 'text', c => c.notNull().references('users.id').onDelete('cascade'))
+      .addColumn('token', 'text', c => c.notNull().unique())
+      .addColumn('expiresAt', 'text', c => c.notNull())
+      .addColumn('createdAt', 'text', c => c.notNull())
+      .addColumn('updatedAt', 'text', c => c.notNull())
+      .addColumn('ipAddress', 'text').addColumn('userAgent', 'text').execute()
+    await db.schema.createTable('accounts')
+      .addColumn('id', 'text', c => c.primaryKey().notNull())
+      .addColumn('userId', 'text', c => c.notNull().references('users.id').onDelete('cascade'))
+      .addColumn('accountId', 'text', c => c.notNull())
+      .addColumn('providerId', 'text', c => c.notNull())
+      .addColumn('accessToken', 'text').addColumn('refreshToken', 'text').addColumn('idToken', 'text')
+      .addColumn('accessTokenExpiresAt', 'text').addColumn('refreshTokenExpiresAt', 'text')
+      .addColumn('scope', 'text').addColumn('password', 'text')
+      .addColumn('createdAt', 'text', c => c.notNull()).addColumn('updatedAt', 'text', c => c.notNull())
+      .addUniqueConstraint('accounts_provider_account', ['providerId', 'accountId']).execute()
+    await db.schema.createTable('verifications')
+      .addColumn('id', 'text', c => c.primaryKey().notNull())
+      .addColumn('identifier', 'text', c => c.notNull()).addColumn('value', 'text', c => c.notNull())
+      .addColumn('expiresAt', 'text', c => c.notNull())
+      .addColumn('createdAt', 'text', c => c.notNull()).addColumn('updatedAt', 'text', c => c.notNull()).execute()
+    await db.schema.createTable('rateLimits')
+      .addColumn('id', 'text', c => c.primaryKey().notNull())
+      .addColumn('key', 'text', c => c.notNull().unique())
+      .addColumn('count', 'integer', c => c.notNull())
+      .addColumn('lastRequest', 'bigint', c => c.notNull()).execute()
+    await db.schema.createIndex('sessions_user').on('sessions').column('userId').execute()
+    await db.schema.createIndex('accounts_user').on('accounts').column('userId').execute()
+    await db.schema.createIndex('verifications_identifier').on('verifications').column('identifier').execute()
+    await db.schema.createTable('piCredentials')
+      .addColumn('ownerId', 'text', c => c.notNull().references('users.id').onDelete('cascade'))
+      .addColumn('provider', 'text', c => c.notNull())
+      .addColumn('ciphertext', 'text', c => c.notNull())
+      .addColumn('revision', 'integer', c => c.notNull().defaultTo(0))
+      .addColumn('updatedAt', 'text', c => c.notNull())
+      .addPrimaryKeyConstraint('pi_credentials_pk', ['ownerId', 'provider']).execute()
+    await db.schema.createTable('publications')
+      .addColumn('id', 'text', c => c.primaryKey().notNull())
+      .addColumn('ownerId', 'text', c => c.notNull())
+      .addColumn('threadId', 'text', c => c.notNull())
+      .addColumn('provider', 'text', c => c.notNull().check(sql`provider in ('github', 'gitlab')`))
+      .addColumn('remoteBranch', 'text', c => c.notNull()).addColumn('targetBranch', 'text', c => c.notNull())
+      .addColumn('headSha', 'text', c => c.notNull())
+      .addColumn('phase', 'text', c => c.notNull().check(sql`phase in ('pending', 'linked')`))
+      .addColumn('number', 'integer').addColumn('url', 'text')
+      .addColumn('createdAt', 'text', c => c.notNull()).addColumn('updatedAt', 'text', c => c.notNull())
+      .addUniqueConstraint('publications_owner_thread', ['ownerId', 'threadId'])
+      .addForeignKeyConstraint('publications_thread', ['ownerId', 'threadId'], 'threads', ['ownerId', 'id'], c => c.onDelete('cascade')).execute()
+  },
+}
+
+export async function migrateDatabase(db: Kysely<any>, target?: string) {
+  const migrator = new Migrator({ db, provider: { async getMigrations() { return { '0001_initial': initial, '0002_steering_delivery': steeringDelivery, '0003_multi_user': multiUser } } } })
+  const result = await (target ? migrator.migrateTo(target) : migrator.migrateToLatest())
   if (result.error) throw result.error
 }
 

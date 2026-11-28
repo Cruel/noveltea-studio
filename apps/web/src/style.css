@@ -1,6 +1,12 @@
 @import "tailwindcss";
 
 @theme {
+  --color-card: #1d2025;
+  --color-card-foreground: #e9eaf0;
+  --color-popover: #252830;
+  --color-popover-foreground: #e9eaf0;
+  --color-accent: #303440;
+  --color-accent-foreground: #e9eaf0;
   --color-background: #17191d;
   --color-foreground: #e9eaf0;
   --color-muted: #252830;

@@ -10,12 +10,30 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as AccountsRouteImport } from './routes/accounts'
+import { Route as LoginRouteImport } from './routes/login'
+import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
 import { Route as ApiThreadsThreadIdEventsRouteImport } from './routes/api/threads/$threadId.events'
 import { Route as ApiThreadsThreadIdTurnRouteImport } from './routes/api/threads/$threadId.turn'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AccountsRoute = AccountsRouteImport.update({
+  id: '/accounts',
+  path: '/accounts',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LoginRoute = LoginRouteImport.update({
+  id: '/login',
+  path: '/login',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
+  id: '/api/auth/$',
+  path: '/api/auth/$',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiThreadsThreadIdEventsRoute =
@@ -32,35 +50,61 @@ const ApiThreadsThreadIdTurnRoute = ApiThreadsThreadIdTurnRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/accounts': typeof AccountsRoute
+  '/login': typeof LoginRoute
+  '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/threads/$threadId/events': typeof ApiThreadsThreadIdEventsRoute
   '/api/threads/$threadId/turn': typeof ApiThreadsThreadIdTurnRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/accounts': typeof AccountsRoute
+  '/login': typeof LoginRoute
+  '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/threads/$threadId/events': typeof ApiThreadsThreadIdEventsRoute
   '/api/threads/$threadId/turn': typeof ApiThreadsThreadIdTurnRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/accounts': typeof AccountsRoute
+  '/login': typeof LoginRoute
+  '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/threads/$threadId/events': typeof ApiThreadsThreadIdEventsRoute
   '/api/threads/$threadId/turn': typeof ApiThreadsThreadIdTurnRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
-    '/' | '/api/threads/$threadId/events' | '/api/threads/$threadId/turn'
+    | '/'
+    | '/accounts'
+    | '/login'
+    | '/api/auth/$'
+    | '/api/threads/$threadId/events'
+    | '/api/threads/$threadId/turn'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/api/threads/$threadId/events' | '/api/threads/$threadId/turn'
+  to:
+    | '/'
+    | '/accounts'
+    | '/login'
+    | '/api/auth/$'
+    | '/api/threads/$threadId/events'
+    | '/api/threads/$threadId/turn'
   id:
     | '__root__'
     | '/'
+    | '/accounts'
+    | '/login'
+    | '/api/auth/$'
     | '/api/threads/$threadId/events'
     | '/api/threads/$threadId/turn'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  AccountsRoute: typeof AccountsRoute
+  LoginRoute: typeof LoginRoute
+  ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiThreadsThreadIdEventsRoute: typeof ApiThreadsThreadIdEventsRoute
   ApiThreadsThreadIdTurnRoute: typeof ApiThreadsThreadIdTurnRoute
 }
@@ -72,6 +116,27 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/accounts': {
+      id: '/accounts'
+      path: '/accounts'
+      fullPath: '/accounts'
+      preLoaderRoute: typeof AccountsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/login': {
+      id: '/login'
+      path: '/login'
+      fullPath: '/login'
+      preLoaderRoute: typeof LoginRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/auth/$': {
+      id: '/api/auth/$'
+      path: '/api/auth/$'
+      fullPath: '/api/auth/$'
+      preLoaderRoute: typeof ApiAuthSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/threads/$threadId/events': {
@@ -93,6 +158,9 @@ declare module '@tanstack/react-router' {
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  AccountsRoute: AccountsRoute,
+  LoginRoute: LoginRoute,
+  ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiThreadsThreadIdEventsRoute: ApiThreadsThreadIdEventsRoute,
   ApiThreadsThreadIdTurnRoute: ApiThreadsThreadIdTurnRoute,
 }

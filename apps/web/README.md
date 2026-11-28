@@ -7,7 +7,18 @@ pnpm install
 pnpm dev
 ```
 
-Open http://127.0.0.1:3000. The Milestone 1 shell uses a seeded local admin, with no OAuth configuration. This is a **trusted local-only** application; do not expose it on the network until real authentication is added. Production builds use `pnpm build` and `pnpm --filter @noveltea/studio start` (loopback binding).
+Open http://127.0.0.1:3000. By default, `STUDIO_AUTH_MODE=local` seeds a local admin and needs no OAuth configuration. Local mode rejects non-loopback listeners; do not expose it through a public reverse proxy. Production builds use `pnpm build` and `pnpm --filter @noveltea/studio start` (loopback binding by default).
+
+## Authentication
+
+Set `STUDIO_AUTH_MODE=oauth` in the root environment to test multi-user authentication. Configure `BETTER_AUTH_URL` to the browser-visible origin (HTTPS, or loopback HTTP for local testing), a random `BETTER_AUTH_SECRET` of at least 32 characters, and a canonical base64 32-byte `NT_PI_CREDENTIAL_KEY` for embedded mode. Configure at least one complete provider pair; omit both variables for an unused provider.
+
+- GitHub: `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` from a GitHub App with repository and pull-request permissions, not a classic OAuth App. Register the callback `<origin>/api/auth/callback/github`.
+- GitLab: `GITLAB_CLIENT_ID` and `GITLAB_CLIENT_SECRET` from an OAuth application with `api` and `write_repository` permissions. Register `<origin>/api/auth/callback/gitlab`.
+
+Use Connected Git Accounts to explicitly link the second provider, even when its email differs. OAuth mode disallows host-path repositories and does not use local Pi credentials. Model execution is unavailable until the per-user vault is implemented (#25); remote worker and deployment configuration are separate tickets. Better Auth's state and rate limits are stored in the shared Kysely database; raw Git provider tokens are not available through browser auth endpoints.
+
+After building, run `pnpm --filter @noveltea/studio test:auth:http` to verify the production authentication boundary without live provider credentials.
 
 ## Persistence
 

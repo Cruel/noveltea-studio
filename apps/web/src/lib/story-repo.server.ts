@@ -3,9 +3,11 @@ import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, realpath, rm } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
-import type { Stories, Threads } from '../db/studio-db'
+import type { Selectable } from 'kysely'
+import type { Stories as StoriesTable, Threads } from '../db/studio-db'
 import type { StudioStore, StoryInput, ThreadInput } from '../db/studio-store'
 
+type Stories = Selectable<StoriesTable>
 const exec = promisify(execFile)
 async function git(cwd: string, ...args: string[]) {
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
@@ -33,7 +35,7 @@ type CreateStory = { title: string } & (
 
 export class StoryRepoManager {
   private readonly dataDir: string
-  constructor(private readonly store: StudioStore, dataDir: string) {
+  constructor(private readonly store: StudioStore, dataDir: string, private readonly authMode: 'local' | 'oauth' = 'local') {
     this.dataDir = resolve(dataDir)
   }
 
@@ -56,6 +58,7 @@ export class StoryRepoManager {
   }
 
   async createStory(ownerId: string, input: CreateStory) {
+    if (this.authMode === 'oauth' && input.sourceKind === 'local') throw new Response('Local repositories are disabled in OAuth mode', { status: 403 })
     const id = randomUUID()
     const storyTitle = title(input.title)
     const repoPath = input.sourceKind === 'managed'
@@ -119,7 +122,7 @@ export class StoryRepoManager {
       throw new Error('Story subdirectory does not exist at the repository HEAD')
     }
     await git(story.repoPath, 'worktree', 'add', '-b', branchName, worktreePath, commit)
-    return { id, storyId: story.id, title: title(name), branchName, worktreePath }
+    return { id, storyId: story.id, title: title(name), branchName, worktreePath, baseSha: commit }
   }
 
   private async rollbackAttachment(story: StoryInput | Stories, thread: ThreadInput) {
@@ -129,6 +132,7 @@ export class StoryRepoManager {
 
   async createThread(ownerId: string, storyId: string, name: string) {
     const story = await this.store.getStory(ownerId, storyId)
+    this.assertStoryAllowed(story)
     const thread = await this.attach(ownerId, story, title(name))
     try {
       return await this.store.createThread(ownerId, thread)
@@ -158,12 +162,17 @@ export class StoryRepoManager {
   async resolveThread(ownerId: string, id: string) {
     const thread = await this.store.getThread(ownerId, id)
     const story = await this.store.getStory(ownerId, thread.storyId)
+    this.assertStoryAllowed(story)
     this.assertThreadPath(ownerId, thread)
     await this.assertAttached(story, thread)
     const root = await realpath(thread.worktreePath)
     const storyRoot = join(root, story.storySubdir)
     if (await realpath(storyRoot) !== storyRoot || !(await lstat(storyRoot)).isDirectory()) throw new Error('Thread Story root mismatch')
     return { thread, story, storyRoot }
+  }
+
+  private assertStoryAllowed(story: Stories) {
+    if (this.authMode === 'oauth' && story.sourceKind === 'local') throw new Response('Local repositories are disabled in OAuth mode', { status: 403 })
   }
 
   private assertThreadPath(ownerId: string, thread: Threads) {
@@ -186,6 +195,7 @@ export class StoryRepoManager {
   async removeThreadWorktree(ownerId: string, id: string) {
     const thread = await this.store.getThread(ownerId, id)
     const story = await this.store.getStory(ownerId, thread.storyId)
+    this.assertStoryAllowed(story)
     this.assertThreadPath(ownerId, thread)
     // Never force-delete uncommitted work. Git retains the branch and committed history.
     // If subsequent checkpoint or DB cleanup fails, retrying can finish it.

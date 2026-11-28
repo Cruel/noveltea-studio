@@ -272,7 +272,7 @@ export class EmbeddedTurnService implements TurnService {
       targetStoryRoot: storyRoot, targetBranch: target.branchName, checkpointId: input.checkpointId,
     })
     await this.store.createThread(input.ownerId, { ...target, parentThreadId: source.id,
-      forkedFromCheckpointId: result.sourceCheckpointId, forkedFromCommitSha: result.commitSha,
+      baseSha: source.baseSha, forkedFromCheckpointId: result.sourceCheckpointId, forkedFromCommitSha: result.commitSha,
       defaultMode: source.defaultMode, roleOverridesJson: source.roleOverridesJson, budgetOverridesJson: source.budgetOverridesJson })
     return { threadId: target.id }
   }

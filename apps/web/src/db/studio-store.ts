@@ -7,7 +7,7 @@ const now = () => studioTimestamp(new Date())
 const guard = (ownerId: string, kind: WriteGuard['kind'], id: string): WriteGuard => ({ ownerId, kind, id })
 
 export type StoryInput = Pick<Stories, 'id' | 'title' | 'repoPath' | 'storySubdir'> & { sourceKind: 'managed' | 'local' }
-export type ThreadInput = Pick<Threads, 'id' | 'storyId' | 'title' | 'branchName' | 'worktreePath'> & Partial<Pick<Threads, 'parentThreadId' | 'forkedFromCheckpointId' | 'forkedFromCommitSha' | 'defaultMode' | 'roleOverridesJson' | 'budgetOverridesJson'>>
+export type ThreadInput = Pick<Threads, 'id' | 'storyId' | 'title' | 'branchName' | 'worktreePath'> & Partial<Pick<Threads, 'parentThreadId' | 'forkedFromCheckpointId' | 'forkedFromCommitSha' | 'defaultMode' | 'roleOverridesJson' | 'budgetOverridesJson' | 'baseSha'>>
 
 export class StudioStore {
   constructor(private readonly db: SharedDatabase<StudioDb>) {}
@@ -147,7 +147,7 @@ export class StudioStore {
 function threadValues(ownerId: string, input: ThreadInput): Threads {
   const timestamp = now()
   return {
-    ownerId, createdAt: timestamp, updatedAt: timestamp, archivedAt: null,
+    ownerId, createdAt: timestamp, updatedAt: timestamp, archivedAt: null, baseSha: null,
     parentThreadId: null, forkedFromCheckpointId: null, forkedFromCommitSha: null,
     defaultMode: 'collaborative', roleOverridesJson: storedStudioJson({}), budgetOverridesJson: storedStudioJson({}), ...input,
   }

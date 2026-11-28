@@ -80,7 +80,7 @@ export function StudioWorkspace() {
   }
 
   return <main className="workspace">
-    <header className="topbar"><BookOpen size={19} /><strong>NovelTea Studio</strong><span className="muted">Local workspace</span><Button variant="ghost" aria-label="Settings" onClick={() => { setSettingsOpen(v => !v); setThreadSettingsId(null) }}><Settings />Settings</Button></header>
+    <header className="topbar"><BookOpen size={19} /><strong>NovelTea Studio</strong><span className="muted">{data?.authMode === 'oauth' ? 'Authenticated workspace' : 'Local workspace'}</span>{data?.authMode === 'oauth' && <a href="/accounts" className="text-primary">Connected Git Accounts</a>}<Button variant="ghost" aria-label="Settings" onClick={() => { setSettingsOpen(v => !v); setThreadSettingsId(null) }}><Settings />Settings</Button></header>
     {settingsOpen ? <SettingsPanel onClose={() => setSettingsOpen(false)} /> : <div className="panes">
       <section className="conversation" aria-label="Story and Thread workspace">
         <aside className="sidebar">
@@ -108,7 +108,7 @@ export function StudioWorkspace() {
           {form && <form className="editor" onSubmit={submit}>
             <h2>{form === 'story' ? 'New Story' : form === 'thread' ? 'New Thread' : 'Rename Thread'}</h2>
             {form === 'story' && <label>Source<select aria-label="Source" value={sourceKind} onChange={e => setSourceKind(e.target.value === 'local' ? 'local' : 'managed')}>
-              <option value="managed">Studio-managed repository</option><option value="local">Connect local Git repository</option></select></label>}
+              <option value="managed">Studio-managed repository</option>{data?.authMode !== 'oauth' && <option value="local">Connect local Git repository</option>}</select></label>}
             <label>Title<input autoFocus required maxLength={200} value={name} onChange={e => setName(e.target.value)} /></label>
             {form === 'story' && sourceKind === 'local' && <>
               <label>Absolute repository path<input required value={repoPath} onChange={e => setRepoPath(e.target.value)} placeholder="/home/author/my-story" /></label>
