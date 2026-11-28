@@ -22,6 +22,7 @@ export class EmbeddedTurnService implements TurnService {
   constructor(private readonly store: StudioStore, private readonly repos: StoryRepoManager,
     private readonly settingsService: Pick<SettingsService, 'resolve'>,
     options: StoryEngineOptions<KyselySteeringStore> & { steeringStore: KyselySteeringStore }) {
+    options.steeringStore.observeChanges(key => this.emit({ ...key, type: 'steering_changed' }))
     this.engine = new StoryEngine<KyselySteeringStore>({
       ...options,
       resolveRoleProfiles: async key => (await this.settings(key)).roleProfiles,
@@ -53,7 +54,7 @@ export class EmbeddedTurnService implements TurnService {
     }
   }
 
-  private async append(key: ThreadKey, kind: 'author_prompt' | 'author_response' | 'steering' | 'system_notice', body: string, payload?: unknown) {
+  private async append(key: ThreadKey, kind: 'author_prompt' | 'author_response' | 'system_notice', body: string, payload?: unknown) {
     await this.store.appendMessage(key.ownerId, {
       id: randomUUID(), threadId: key.threadId, kind, body,
       payloadJson: payload === undefined ? null : JSON.stringify(payload), commitSha: null,
@@ -67,7 +68,7 @@ export class EmbeddedTurnService implements TurnService {
     await this.store.appendSummary(key.ownerId, {
       id: messageId(key, checkpointId, status), threadId: key.threadId, kind: 'turn_summary',
       body: 'Turn ' + status + (status === 'completed' ? ' · ' + commitSha.slice(0, 8) : ''),
-      payloadJson: JSON.stringify({ status, usage }), commitSha,
+      payloadJson: JSON.stringify({ status, usage, rescueRef: inspection.rescueRef }), commitSha,
     })
   }
 
@@ -153,9 +154,7 @@ export class EmbeddedTurnService implements TurnService {
   async queueSteering(input: ThreadKey & { message: string }) {
     await this.store.getThread(input.ownerId, input.threadId)
     // The engine's accepting activity is authoritative; it rejects late or idle Steering.
-    const entry = await this.engine.queueSteering(input)
-    await this.append(input, 'steering', entry.message)
-    return entry
+    return this.engine.queueSteering(input)
   }
 
   async requestPause(key: ThreadKey) {
@@ -167,7 +166,11 @@ export class EmbeddedTurnService implements TurnService {
 
   async cancelTurn(key: ThreadKey) {
     await this.store.getThread(key.ownerId, key.threadId)
-    if (this.running.has(keyOf(key))) return this.engine.cancelTurn(key)
+    if (this.running.has(keyOf(key))) {
+      const accepted = await this.engine.cancelTurn(key)
+      if (accepted) this.changed(key)
+      return accepted
+    }
     const view = await this.engine.inspectThread({ ...key, historyLimit: 1 })
     if (!view || !['paused', 'interrupted'].includes(view.status)) return false
     await this.launch(key, async () => () => this.engine.cancelTurn(key))
@@ -184,7 +187,19 @@ export class EmbeddedTurnService implements TurnService {
         await this.summarize(key, inspection)
       }
     }
-    return { inspection, messages: await this.store.listMessages(key.ownerId, key.threadId),
+    // Steering rows are themselves durable chat entries. Do not dual-write a message
+    // that could be lost between enqueue and append, or become stale after delivery.
+    const [messages, steering] = await Promise.all([
+      this.store.listMessages(key.ownerId, key.threadId),
+      this.store.listSteering(key.ownerId, key.threadId),
+    ])
+    const transcript = [...messages.filter(message => message.kind !== 'steering'),
+      ...steering.map(row => ({
+        id: row.id, ownerId: row.ownerId, threadId: row.threadId, createdAt: row.createdAt,
+        kind: 'steering', body: row.message, commitSha: null,
+        payloadJson: JSON.stringify({ status: row.status, awaitingSettlement: row.deliveryId !== null }),
+      }))].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+    return { inspection, messages: transcript,
       defaultMode: z.enum(['collaborative', 'autonomous']).parse(thread.defaultMode), busy }
   }
 

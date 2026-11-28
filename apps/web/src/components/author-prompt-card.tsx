@@ -132,7 +132,9 @@ function PauseCard({ inspection, submit, disabled }: { inspection: ThreadInspect
   const valid = !limit || isBudgetIncrease(inspection, budget, limit)
   return <form onSubmit={e => { e.preventDefault(); if (valid && !disabled) submit({ kind: 'continue', ...(Object.keys(budget).length ? { budget } : {}) }) }}>
     <h3>{limit ? 'Budget pause' : 'Turn pause'}</h3>
+    {!limit && <p>Paused at a safe boundary</p>}
     <p>Committed progress: <code>{inspection.commitSha}</code></p>
+    {inspection.draftSha && <p>Staged draft preserved: <code>{inspection.draftSha}</code></p>}
     <p>Usage: {inspection.usage.calls} calls · {inspection.usage.tokens} tokens · ${inspection.usage.costUsd.toFixed(4)} · {inspection.usage.elapsedMs} ms</p>
     {limit && <p>Reached limit: {limits[limit][1]}. Enter a higher total limit to continue.</p>}
     {limit && Object.values(limits).map(([key, label, usageKey]) => <label key={key}>{label}

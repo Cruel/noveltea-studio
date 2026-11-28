@@ -59,6 +59,13 @@ const startInput = z.strictObject({
   objective: z.string().trim().min(1).max(100_000), mode: z.enum(['collaborative', 'autonomous']),
 })
 
+const controlInput = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('steer'), message: z.string().trim().min(1).max(100_000) }),
+  z.strictObject({ action: z.literal('pause') }),
+  z.strictObject({ action: z.literal('cancel') }),
+])
+const turnInput = z.union([startInput, controlInput])
+
 export async function threadTurnResponse(service: TurnService, key: ThreadKey, request: Request) {
   if (request.method === 'GET') {
     const checkpointId = new URL(request.url).searchParams.get('stagedDiff')
@@ -69,19 +76,25 @@ export async function threadTurnResponse(service: TurnService, key: ThreadKey, r
     return Response.json(await service.inspectThread(key), { headers: { 'Cache-Control': 'no-store' } })
   }
   if (request.method === 'PATCH') {
-    const parsed = z.strictObject({ checkpointId: z.string().min(1), response: z.unknown() }).safeParse(await request.json().catch(() => null))
+    const parsed = z.strictObject({ checkpointId: z.string().min(1), response: z.unknown().optional() }).safeParse(await request.json().catch(() => null))
     if (!parsed.success) return new Response('Invalid author response', { status: 400 })
     try {
       await service.resumeTurn({ ...key, checkpointId: parsed.data.checkpointId, response: parsed.data.response as ResumeTurnInput['response'] })
       return new Response(null, { status: 202 })
     } catch (error) { return new Response(error instanceof Error ? error.message : 'Could not resume Turn', { status: 409 }) }
   }
-  const parsed = startInput.safeParse(await request.json().catch(() => null))
+  const parsed = turnInput.safeParse(await request.json().catch(() => null))
   if (!parsed.success) return new Response('Invalid Turn request', { status: 400 })
   try {
-    await service.startTurn({ ...key, ...parsed.data })
+    const input = parsed.data
+    if (!('action' in input)) await service.startTurn({ ...key, ...input })
+    else switch (input.action) {
+      case 'steer': await service.queueSteering({ ...key, message: input.message }); break
+      case 'pause': if (!await service.requestPause(key)) throw new Error('No active Turn to pause'); break
+      case 'cancel': if (!await service.cancelTurn(key)) throw new Error('No Turn to cancel'); break
+    }
     return new Response(null, { status: 202 })
   } catch (error) {
-    return new Response(error instanceof Error ? error.message : 'Could not start Turn', { status: 409 })
+    return new Response(error instanceof Error ? error.message : 'Turn request failed', { status: 409 })
   }
 }

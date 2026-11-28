@@ -10,7 +10,7 @@ export type ThreadView = {
   defaultMode: CreativeMode
   busy: boolean
 }
-export type ServiceEvent = TurnEvent | (ThreadKey & { type: 'thread_changed' })
+export type ServiceEvent = TurnEvent | (ThreadKey & { type: 'thread_changed' | 'steering_changed' })
 
 /** Transport-neutral boundary; no graph, Git path or checkpoint saver leaks to routes. */
 export interface TurnService {

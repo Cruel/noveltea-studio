@@ -9,11 +9,15 @@ async function check(response: Response) {
 export async function getThreadView(threadId: string): Promise<ThreadView> {
   return (await check(await fetch(url(threadId)))).json()
 }
-export async function postTurn(threadId: string, input: { objective: string; mode: CreativeMode }) {
+export type TurnRequest = { objective: string; mode: CreativeMode }
+  | { action: 'steer'; message: string }
+  | { action: 'pause' | 'cancel' }
+
+export async function postTurn(threadId: string, input: TurnRequest) {
   await check(await fetch(url(threadId), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }))
 }
 
-export async function postResume(threadId: string, input: { checkpointId: string; response: import('@noveltea/engine').ResumeTurnInput['response'] }) {
+export async function postResume(threadId: string, input: { checkpointId: string; response?: import('@noveltea/engine').ResumeTurnInput['response'] }) {
   await check(await fetch(url(threadId), { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }))
 }
 export async function getStagedDiff(threadId: string, checkpointId: string): Promise<{ commitSha: string; draftSha: string; patch: string }> {

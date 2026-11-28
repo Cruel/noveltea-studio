@@ -19,9 +19,8 @@ export const getWorkspace = createServerFn({ method: 'GET' }).handler(async () =
 })
 
 export const getMessages = createServerFn({ method: 'GET' }).validator(id).handler(async ({ data }) => {
-  const { user, store } = await studioContext()
-  await store.getThread(user.id, data)
-  return store.listMessages(user.id, data)
+  const { user, turns } = await studioContext()
+  return (await turns.inspectThread({ ownerId: user.id, threadId: data })).messages
 })
 
 export const createStory = createServerFn({ method: 'POST' }).validator(storyInput).handler(async ({ data }) => {
@@ -57,23 +56,6 @@ export const resumeTurn = createServerFn({ method: 'POST' }).validator(z.object(
   const { user, turns } = await studioContext()
   await turns.resumeTurn({ ownerId: user.id, threadId: data.threadId, checkpointId: data.checkpointId,
     response: data.response as import('@noveltea/engine').ResumeTurnInput['response'] })
-})
-
-export const queueSteering = createServerFn({ method: 'POST' }).validator(z.object({
-  threadId: id, message: z.string().trim().min(1).max(100_000),
-})).handler(async ({ data }) => {
-  const { user, turns } = await studioContext()
-  return turns.queueSteering({ ownerId: user.id, ...data })
-})
-
-export const requestPause = createServerFn({ method: 'POST' }).validator(id).handler(async ({ data }) => {
-  const { user, turns } = await studioContext()
-  return turns.requestPause({ ownerId: user.id, threadId: data })
-})
-
-export const cancelTurn = createServerFn({ method: 'POST' }).validator(id).handler(async ({ data }) => {
-  const { user, turns } = await studioContext()
-  return turns.cancelTurn({ ownerId: user.id, threadId: data })
 })
 
 export const forkThread = createServerFn({ method: 'POST' }).validator(z.object({

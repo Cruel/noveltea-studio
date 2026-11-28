@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -41,6 +41,18 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
   const readers: ReadableStreamDefaultReader<Uint8Array>[] = []
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
+  let plannerStarted!: () => void
+  const plannerReady = new Promise<void>(resolve => { plannerStarted = resolve })
+  let steeringPlannerStarted!: () => void
+  const steeringPlannerReady = new Promise<void>(resolve => { steeringPlannerStarted = resolve })
+  let releaseSteeringPlanner!: () => void
+  const steeringPlannerGate = new Promise<void>(resolve => { releaseSteeringPlanner = resolve })
+  let pauseWriterStarted!: (signal: AbortSignal) => void
+  const pauseWriterReady = new Promise<AbortSignal>(resolve => { pauseWriterStarted = resolve })
+  let releasePauseWriter!: () => void
+  const pauseWriterGate = new Promise<void>(resolve => { releasePauseWriter = resolve })
+  let cancelWriterStarted!: (signal: AbortSignal) => void
+  const cancelWriterReady = new Promise<AbortSignal>(resolve => { cancelWriterStarted = resolve })
   try {
     await mkdir(join(source, 'characters'), { recursive: true })
     await mkdir(join(source, 'creative-direction'))
@@ -76,25 +88,49 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
         budgetOverridesJson: JSON.stringify({ maxTokens: 300 }) }).where('id', '=', key.threadId).execute()
     })
     let calls = 0
-    const runtime: PiRuntimeProvider = { async run(request) {
+    let runtime: PiRuntimeProvider = { async run(request) {
       calls++
       if (calls === 1) {
         assert.deepEqual(request.roleConfig, { model: 'test/override', thinking: 'medium' })
         assert.equal(request.remainingBudget.maxTokens, 300)
+        plannerStarted()
         await gate
         await tool(request, 'dispatch_units', { units: [{ objective: 'Fix typo', skills: ['nt-narrative-composition'], review: 'trivial' }] })
       } else if (calls === 2) {
         assert.deepEqual(request.roleConfig, { model: 'test/author', thinking: 'high' })
         await tool(request, 'edit', { path: '/story/characters/mara.md', oldText: 'harbr', newText: 'harbor' })
-      } else if (calls === 5) {
+      } else if (calls === 3) {
+        assert.match(request.prompt, /Keep the harbor quiet/)
+        const row = (await store.listSteering(ownerId, thread.id))[0]!
+        assert.equal(row.status, 'delivered')
+        assert.ok(row.deliveryId)
+        steeringPlannerStarted()
+        await steeringPlannerGate
+        await tool(request, 'dispatch_units', { units: [{ objective: 'Quiet the harbor', skills: ['nt-narrative-composition'], review: 'trivial' }] })
+      } else if (calls === 4) {
+        assert.match(request.prompt, /Quiet the harbor/)
+        await tool(request, 'edit', { path: '/story/characters/mara.md', oldText: 'the harbor', newText: 'the quiet harbor' })
+      } else if (calls === 7) {
         await tool(request, 'ask_author', { summary: 'Choose a name', questions: [
           { id: 'name', prompt: 'What is the harbor called?', allowFreeText: true },
         ] })
-      } else if (calls === 7) {
+      } else if (calls === 9) {
         throw new Error('Simulated Pi interruption')
+      } else if (calls === 11 || calls === 14) {
+        await tool(request, 'dispatch_units', { units: [{ objective: 'Polish description', skills: ['nt-narrative-composition'], review: 'trivial' }] })
+      } else if (calls === 12) {
+        await tool(request, 'edit', { path: '/story/characters/mara.md', oldText: 'watches', newText: 'scans' })
+        pauseWriterStarted(request.signal)
+        await pauseWriterGate
+      } else if (calls === 15) {
+        await tool(request, 'edit', { path: '/story/characters/mara.md', oldText: 'scans', newText: 'unfinished' })
+        cancelWriterStarted(request.signal)
+        if (!request.signal.aborted) await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+        request.signal.throwIfAborted()
       } else {
-        if (calls === 4) assert.equal(request.remainingBudget.maxTokens, 250)
-        assert.equal(request.roleConfig.model, calls === 3 ? 'test/override' : 'test/second')
+        if (calls === 6) assert.equal(request.remainingBudget.maxTokens, 250)
+        if (calls === 5) assert.doesNotMatch(request.prompt, /Keep the harbor quiet/)
+        assert.equal(request.roleConfig.model, calls === 5 ? 'test/override' : 'test/second')
         await tool(request, 'complete_turn')
       }
       return { tokens: 7, costUsd: 0.01 }
@@ -114,6 +150,8 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     const post = (objective: string, mode: 'collaborative' | 'autonomous') => threadTurnResponse(service, key,
       new Request('http://localhost/turn', { method: 'POST', body: JSON.stringify({ objective, mode }) }))
     const inspect = async () => (await (await threadTurnResponse(service, key, new Request('http://localhost/turn'))).json()) as ThreadView
+    const control = (action: object) => threadTurnResponse(service, key, new Request('http://localhost/turn', { method: 'POST', body: JSON.stringify(action) }))
+    const resume = (checkpointId: string, response?: { kind: 'continue' }) => threadTurnResponse(service, key, new Request('http://localhost/turn', { method: 'PATCH', body: JSON.stringify({ checkpointId, response }) }))
     const first = await connect()
     assert.deepEqual(first.view.messages, [])
     assert.equal((await post('Fix the harbor typo', 'collaborative')).status, 202)
@@ -128,7 +166,22 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     assert.equal(mid.view.inspection?.status, 'active')
     assert.deepEqual(mid.view.messages.map(m => m.body), ['Fix the harbor typo'])
     await mid.reader.cancel()
+    await plannerReady
+    assert.equal((await control({ action: 'steer', message: 'Keep the harbor quiet' })).status, 202)
+    const queued = await store.listSteering(ownerId, thread.id)
+    assert.equal(queued.length, 1)
+    assert.equal(queued[0]?.status, 'pending')
+    assert.deepEqual((await inspect()).messages.filter(m => m.kind === 'steering').map(m => [m.id, JSON.parse(m.payloadJson!).status]), [[queued[0]?.id, 'pending']])
     release()
+    await steeringPlannerReady
+    const liveDelivery = await connect()
+    assert.equal(liveDelivery.view.busy, true)
+    assert.equal(JSON.parse(liveDelivery.view.messages.find(m => m.id === queued[0]!.id)!.payloadJson!).status, 'delivered')
+    await liveDelivery.reader.cancel()
+    while (events.filter(event => event.type === 'steering_changed').length < 2) {
+      events.push((await readFrame(first.reader)).data)
+    }
+    releaseSteeringPlanner()
     while (!events.some(event => event.type === 'turn_settled')) {
       events.push((await readFrame(first.reader)).data)
     }
@@ -136,14 +189,17 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     while (view.busy) { await delay(10); view = await inspect() }
     assert.equal(view.inspection?.status, 'completed', JSON.stringify(view.messages))
     assert.equal(view.inspection?.mode, 'collaborative')
-    assert.equal(view.inspection?.usage.tokens, 21)
-    assert.deepEqual(view.messages.map(m => m.kind), ['author_prompt', 'turn_summary'])
-    assert.equal(view.messages[1]?.commitSha, git(thread.worktreePath, 'rev-parse', 'HEAD'))
+    assert.equal(view.inspection?.usage.tokens, 35)
+    assert.deepEqual(view.messages.map(m => m.kind), ['author_prompt', 'steering', 'turn_summary'])
+    assert.equal(view.messages[2]?.commitSha, git(thread.worktreePath, 'rev-parse', 'HEAD'))
     assert.equal(git(thread.worktreePath, 'status', '--porcelain'), '')
     assert.equal(git(source, 'rev-parse', 'HEAD'), base)
-    assert.match(await readFile(join(thread.worktreePath, 'characters/mara.md'), 'utf8'), /watches the harbor/)
+    assert.match(await readFile(join(thread.worktreePath, 'characters/mara.md'), 'utf8'), /watches the quiet harbor/)
+    assert.deepEqual((await store.listSteering(ownerId, thread.id)).map(s => [s.status, s.deliveryId]), [['delivered', null]])
+    assert.equal(JSON.parse(view.messages[1]!.payloadJson!).status, 'delivered')
     const types = events.map(e => e.type)
     for (const type of ['turn_started', 'unit_dispatched', 'draft_snapshotted', 'validation_completed', 'usage_updated', 'checkpoint_committed', 'turn_settled']) assert.ok(types.includes(type as ServiceEvent['type']), type)
+    assert.ok(types.filter(type => type === 'steering_changed').length >= 3)
     assert.ok(types.indexOf('draft_snapshotted') < types.indexOf('checkpoint_committed'))
     assert.ok(types.indexOf('checkpoint_committed') < types.indexOf('turn_settled'))
     const reconnected = await connect()
@@ -158,8 +214,8 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     assert.equal((await post('Check the harbor', 'autonomous')).status, 202)
     do { await delay(10); view = await inspect() } while (view.busy)
     assert.equal(view.inspection?.mode, 'autonomous')
-    assert.deepEqual(view.messages.map(m => m.kind), ['author_prompt', 'turn_summary', 'author_prompt', 'turn_summary'])
-    assert.equal(calls, 4)
+    assert.deepEqual(view.messages.map(m => m.kind), ['author_prompt', 'steering', 'turn_summary', 'author_prompt', 'turn_summary'])
+    assert.equal(calls, 6)
     assert.equal(view.inspection?.status, 'completed')
     assert.deepEqual((await inspect()).messages, view.messages)
     const fork = await service.forkThread({ ...key, title: 'Alternate', checkpointId: view.inspection!.checkpointId! })
@@ -186,7 +242,7 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     } })
     do { await delay(10); view = await inspect() } while (view.busy)
     assert.equal(view.inspection?.status, 'completed')
-    assert.equal(calls, 6)
+    assert.equal(calls, 8)
     assert.deepEqual(view.messages.slice(-3).map(m => m.kind), ['turn_summary', 'author_response', 'turn_summary'])
     assert.equal((await post('Continue after interruption', 'autonomous')).status, 202)
     do { await delay(10); view = await inspect() } while (view.busy)
@@ -204,11 +260,155 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     await service.resumeTurn(key)
     do { await delay(10); view = await inspect() } while (view.busy)
     assert.equal(view.inspection?.status, 'completed')
-    assert.equal(calls, 8)
+    assert.equal(calls, 10)
     assert.equal(view.messages.filter(m => m.body === 'Continue after interruption').length, 1)
 
+    const controls = await connect()
+    const untilEvent = async (predicate: (event: ServiceEvent) => boolean) => {
+      for (;;) {
+        const frame = await readFrame(controls.reader)
+        if (predicate(frame.data as ServiceEvent)) return frame.data
+      }
+    }
+    const beforePause = view.inspection!.commitSha
+    assert.equal((await post('Pause during writing', 'autonomous')).status, 202)
+    const pauseSignal = await pauseWriterReady
+    assert.equal((await control({ action: 'pause' })).status, 202)
+    assert.equal((await inspect()).inspection?.pauseRequested, true)
+    assert.equal(pauseSignal.aborted, false)
+    releasePauseWriter()
+    await untilEvent(event => event.type === 'author_prompt_ready' && event.prompt.kind === 'turn_pause')
+    await untilEvent(event => event.type === 'turn_settled' && event.status === 'paused')
+    do { await delay(10); view = await inspect() } while (view.busy)
+    assert.deepEqual(view.inspection?.pendingAuthorPrompt, { kind: 'turn_pause', reason: 'requested' })
+    assert.deepEqual(view.inspection?.next, ['await_author'])
+    assert.equal(view.inspection?.commitSha, beforePause)
+    const draft = view.inspection?.draftSha
+    assert.ok(draft)
+    assert.match(git(thread.worktreePath, 'show', draft + ':characters/mara.md'), /scans the quiet harbor/)
+    assert.equal(git(thread.worktreePath, 'rev-parse', 'HEAD'), beforePause)
+    assert.equal((await resume(view.inspection!.checkpointId!, { kind: 'continue' })).status, 202)
+    await untilEvent(event => event.type === 'turn_settled' && event.status === 'completed')
+    do { await delay(10); view = await inspect() } while (view.busy)
+    assert.equal(view.inspection?.commitSha, draft)
+    assert.equal(view.inspection?.draftSha, null)
+
+    assert.equal((await post('Cancel during writing', 'autonomous')).status, 202)
+    const cancelSignal = await cancelWriterReady
+    assert.equal((await control({ action: 'cancel' })).status, 202)
+    assert.equal(cancelSignal.aborted, true)
+    await untilEvent(event => event.type === 'turn_settled' && event.status === 'cancelled')
+    do { await delay(10); view = await inspect() } while (view.busy)
+    assert.equal(view.inspection?.status, 'cancelled')
+    assert.equal(view.inspection?.commitSha, draft)
+    assert.equal(git(thread.worktreePath, 'rev-parse', 'HEAD'), draft)
+    assert.equal(git(thread.worktreePath, 'status', '--porcelain'), '')
+    const rescueRef = view.inspection?.rescueRef
+    assert.match(rescueRef ?? '', /^refs\/noveltea\/rescue\//)
+    assert.match(git(thread.worktreePath, 'show', rescueRef + ':characters/mara.md'), /unfinished the quiet harbor/)
+    assert.equal(JSON.parse(view.messages.at(-1)!.payloadJson!).rescueRef, rescueRef)
+    assert.equal(view.messages.at(-1)?.commitSha, draft)
+    assert.equal((await control({ action: 'cancel' })).status, 409)
+    await controls.reader.cancel()
+
+    // An actual process death, rather than a thrown planner error, leaves the
+    // Kysely delivery batch unacknowledged. Resume with a new service and saver.
+    for (const crashAt of ['queued', 'drained'] as const) {
+      const message = 'Steer after restart: ' + crashAt
+      const oldText = crashAt === 'queued' ? 'scans' : 'observes'
+      const newText = crashAt === 'queued' ? 'observes' : 'surveys'
+      saver.db.close()
+      const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+        import assert from 'node:assert/strict'
+        import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite'
+        import { openMigratedDatabase } from './src/db/migrations.ts'
+        import { StudioStore } from './src/db/studio-store.ts'
+        import { KyselySteeringStore } from './src/db/steering-store.ts'
+        import { StoryRepoManager } from './src/lib/story-repo.server.ts'
+        import { SettingsService } from './src/lib/settings.server.ts'
+        import { EmbeddedTurnService } from './src/lib/embedded-turn-service.server.ts'
+        import { threadTurnResponse } from './src/lib/turn-http.server.ts'
+        import { join } from 'node:path'
+        const { root, skillsDir, key, crashAt, message, oldText, newText } = JSON.parse(process.argv[1])
+        const db = await openMigratedDatabase({ backend: 'sqlite', path: join(root, 'app.sqlite') })
+        const store = new StudioStore(db.shared)
+        const settings = new SettingsService(store, async () => ({ models: ['second', 'author'].map(id => ({ provider: 'test', id, thinkingLevels: ['medium', 'high'] })), message: null }))
+        const saver = SqliteSaver.fromConnString(join(root, 'checkpoints.sqlite'))
+        const post = (body) => threadTurnResponse(service, key, new Request('http://localhost/turn', { method: 'POST', body: JSON.stringify(body) }))
+        const tool = async (request, name, args = {}) => {
+          const match = request.tools.find(candidate => candidate.name === name)
+          assert.ok(match, name)
+          await match.execute('scripted', args, undefined, undefined, {})
+        }
+        let planner = 0
+        const service = new EmbeddedTurnService(store, new StoryRepoManager(store, join(root, 'data')), settings, {
+          skillsDir, checkpointer: saver, steeringStore: new KyselySteeringStore(db.shared),
+          runtime: { async run(request) {
+            if (request.role === 'planner') {
+              if (planner++ === 0) {
+                await tool(request, 'dispatch_units', { units: [{ objective: 'Edit after restart', skills: ['nt-narrative-composition'], review: 'trivial' }] })
+              } else {
+                assert.ok(request.prompt.includes(message))
+                const row = (await store.listSteering(key.ownerId, key.threadId)).find(row => row.message === message)
+                assert.equal(row.status, 'delivered')
+                assert.ok(row.deliveryId)
+                process.kill(process.pid, 'SIGKILL')
+              }
+            } else {
+              assert.equal((await post({ action: 'steer', message })).status, 202)
+              if (crashAt === 'queued') process.kill(process.pid, 'SIGKILL')
+              await tool(request, 'edit', { path: '/story/characters/mara.md', oldText, newText })
+            }
+            return { tokens: 7, costUsd: 0.01 }
+          } },
+        })
+        assert.equal((await post({ objective: 'Crash recovery ' + crashAt, mode: 'autonomous' })).status, 202)
+        for (;;) {
+          const view = await service.inspectThread(key)
+          if (!view.busy) throw new Error(JSON.stringify(view.messages))
+          await new Promise(resolve => setTimeout(resolve, 10))
+        }
+      `, JSON.stringify({ root, skillsDir, key, crashAt, message, oldText, newText })],
+        { cwd: process.cwd(), encoding: 'utf8', timeout: 15_000 })
+      saver = SqliteSaver.fromConnString(join(root, 'checkpoints.sqlite'))
+      assert.equal(child.signal, 'SIGKILL', child.stderr + child.stdout)
+      const before: import('../src/db/studio-db').ThreadSteering = (await store.listSteering(ownerId, thread.id)).find(row => row.message === message)!
+      assert.equal(before.status, crashAt === 'queued' ? 'pending' : 'delivered')
+      assert.equal(Boolean(before.deliveryId), crashAt === 'drained')
+      let deliveries = 0
+      runtime = { async run(request) {
+        if (request.role === 'author') {
+          assert.equal(crashAt, 'queued')
+          await tool(request, 'edit', { path: '/story/characters/mara.md', oldText, newText })
+        } else {
+          assert.ok(request.prompt.includes(message))
+          deliveries++
+          const row = (await store.listSteering(ownerId, thread.id)).find(row => row.id === before.id)!
+          assert.ok(row.deliveryId)
+          assert.notEqual(row.deliveryId, before.deliveryId)
+          await tool(request, 'complete_turn')
+        }
+        return { tokens: 7, costUsd: 0.01 }
+      } }
+      service = createService()
+      const restored = await connect()
+      assert.equal(restored.view.inspection?.status, 'interrupted')
+      assert.equal(restored.view.messages.filter(m => m.id === before.id).length, 1)
+      assert.equal((await resume(restored.view.inspection!.checkpointId!)).status, 202)
+      do { await delay(10); view = await inspect() } while (view.busy)
+      assert.equal(view.inspection?.status, 'completed', JSON.stringify(view.messages))
+      assert.equal(deliveries, 1)
+      assert.equal(view.messages.filter(m => m.id === before.id).length, 1)
+      assert.equal(JSON.parse(view.messages.find(m => m.id === before.id)!.payloadJson!).status, 'delivered')
+      const after: import('../src/db/studio-db').ThreadSteering = (await store.listSteering(ownerId, thread.id)).find(row => row.id === before.id)!
+      assert.equal(after.deliveryId, null)
+      assert.match(git(thread.worktreePath, 'show', view.inspection!.commitSha + ':characters/mara.md'), new RegExp(newText + ' the quiet harbor'))
+      await restored.reader.cancel()
+    }
+
+
   } finally {
-    release()
+    release(); releasePauseWriter(); releaseSteeringPlanner()
     for (const reader of readers) await reader.cancel().catch(() => {})
     saver.db.close()
     await db.shared.close()

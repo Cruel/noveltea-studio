@@ -2,7 +2,6 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { MessageSquare } from 'lucide-react'
 import type { ServiceEvent, ThreadView, CreativeMode } from '../lib/turn-service'
-import { cancelTurn, requestPause, resumeTurn, queueSteering } from '../lib/studio.functions'
 import { getThreadView, postTurn, postResume } from '../lib/turn-client'
 import { Button } from './ui/button'
 import { AuthorPromptCard, type ResumeResponse, type StagedDiff } from './author-prompt-card'
@@ -31,11 +30,16 @@ export function applyActivityEvent(previous: Activity, event: ServiceEvent): Act
 }
 
 function MessageSummary({ message }: { message: ThreadView['messages'][number] }) {
-  if (message.kind !== 'turn_summary' || !message.payloadJson) return null
+  if (!message.payloadJson) return null
   try {
-    const { usage } = JSON.parse(message.payloadJson)
-    if (!usage || typeof usage.costUsd !== 'number') return null
-    return <small className="muted">{usage.calls} calls · {usage.tokens} tokens · ${usage.costUsd.toFixed(4)}</small>
+    const { usage, status, rescueRef, awaitingSettlement } = JSON.parse(message.payloadJson)
+    if (message.kind === 'steering') return <small className="muted" role="status">{status === 'delivered' ? (awaitingSettlement ? 'Delivered · awaiting checkpoint settlement' : 'Delivered') : 'Pending'}</small>
+    if (message.kind !== 'turn_summary') return null
+    return <>
+      {usage && typeof usage.costUsd === 'number' && <small className="muted">{usage.calls} calls · {usage.tokens} tokens · ${usage.costUsd.toFixed(4)}</small>}
+      {status === 'cancelled' && <div className="muted">Thread retained at <code>{message.commitSha}</code>
+        {rescueRef && <p>Rescue ref: <code>{rescueRef}</code></p>}</div>}
+    </>
   } catch { return null }
 }
 
@@ -44,10 +48,12 @@ export function ThreadChatView({ view, activity, mode, setMode, prompt, setPromp
     prompt: string; setPrompt: (prompt: string) => void; submit: () => void; pending: boolean; error?: string
     connection: string; respond?: (checkpointId: string, response: ResumeResponse) => void; openDiff?: (diff: StagedDiff) => void; control: (action: 'pause' | 'cancel' | 'resume') => void }) {
   const inspection = view?.inspection
+  const [confirmCancel, setConfirmCancel] = useState(false)
   const active = view?.busy || inspection?.status === 'active'
   const resumable = inspection?.status === 'paused' || inspection?.status === 'interrupted'
   const canContinue = resumable && !inspection?.pendingAuthorPrompt
   const canCompose = Boolean(view) && !resumable
+  useEffect(() => { if (!active && !resumable) setConfirmCancel(false) }, [active, resumable])
   function onSubmit(event: FormEvent) { event.preventDefault(); if (prompt.trim() && canCompose && !pending) submit() }
   return <>
     <div className="transcript" aria-live="polite">
@@ -66,10 +72,16 @@ export function ThreadChatView({ view, activity, mode, setMode, prompt, setPromp
       {Boolean(activity.reviewRound) && <span>Review round {activity.reviewRound}</span>}
       {inspection && <span>{inspection.usage.calls} calls · {inspection.usage.tokens} tokens · ${inspection.usage.costUsd.toFixed(4)}</span>}
       {inspection?.pendingAuthorPrompt && !active && <span>Waiting for author: {nodeLabel(inspection.pendingAuthorPrompt.kind)}</span>}
+      {active && inspection?.pauseRequested && <span>Pause requested · waiting for the active node to finish</span>}
       <div className="actions">
-        {active && <Button size="sm" variant="secondary" disabled={pending || inspection?.pauseRequested} onClick={() => control('pause')}>Pause</Button>}
+        {active && <Button size="sm" variant="secondary" disabled={pending || inspection?.pauseRequested} onClick={() => control('pause')}>{inspection?.pauseRequested ? 'Pausing…' : 'Pause'}</Button>}
         {canContinue && !active && <Button size="sm" disabled={pending} onClick={() => control('resume')}>Resume</Button>}
-        <Button size="sm" variant="ghost" disabled={pending} onClick={() => control('cancel')}>Cancel Turn</Button>
+        <Button size="sm" variant="ghost" disabled={pending || confirmCancel} onClick={() => setConfirmCancel(true)}>Cancel Turn</Button>
+        {confirmCancel && <div role="group" aria-label="Confirm cancellation">
+          <p>Stop this Turn? Committed progress stays on the Thread; uncommitted changes are rescued when present.</p>
+          <Button size="sm" variant="destructive" disabled={pending} onClick={() => { setConfirmCancel(false); control('cancel') }}>Confirm Cancel</Button>
+          <Button size="sm" variant="ghost" onClick={() => setConfirmCancel(false)}>Keep working</Button>
+        </div>}
       </div>
     </div>}
     {error && <p className="error" role="alert">{error}</p>}
@@ -109,7 +121,7 @@ export function ThreadChat({ threadId, openDiff }: { threadId: string; openDiff?
       const data = JSON.parse(event.data) as ServiceEvent
       if (data.threadId !== threadId) return
       setActivity(previous => applyActivityEvent(previous, data))
-      if (['thread_changed', 'turn_settled', 'usage_updated', 'checkpoint_committed', 'author_prompt_ready', 'review_completed', 'node_started', 'node_completed'].includes(data.type))
+      if (['thread_changed', 'steering_changed', 'turn_settled', 'usage_updated', 'checkpoint_committed', 'author_prompt_ready', 'review_completed', 'node_started', 'node_completed'].includes(data.type))
         void client.invalidateQueries({ queryKey: ['thread', threadId] })
     }
     source.addEventListener('snapshot', snapshot)
@@ -126,14 +138,14 @@ export function ThreadChat({ threadId, openDiff }: { threadId: string; openDiff?
     mutationFn: async (action: 'send' | 'pause' | 'cancel' | 'resume' | { checkpointId: string; response: ResumeResponse }) => {
       if (typeof action === 'object') { await postResume(threadId, action); return }
       if (action === 'send') {
-        if (active) await queueSteering({ data: { threadId, message: prompt } })
+        if (active) await postTurn(threadId, { action: 'steer', message: prompt })
         else await postTurn(threadId, { objective: prompt, mode })
         setPrompt('')
-      } else if (action === 'pause') {
-        if (!await requestPause({ data: threadId })) throw new Error('No active Turn to pause')
-      } else if (action === 'cancel') {
-        if (!await cancelTurn({ data: threadId })) throw new Error('No Turn to cancel')
-      } else await resumeTurn({ data: { threadId } })
+      } else if (action === 'resume') {
+        const checkpointId = query.data?.inspection?.checkpointId
+        if (!checkpointId) throw new Error('Reload the Thread before resuming')
+        await postResume(threadId, { checkpointId })
+      } else await postTurn(threadId, { action })
     },
     onSettled: () => client.invalidateQueries({ queryKey }),
   })

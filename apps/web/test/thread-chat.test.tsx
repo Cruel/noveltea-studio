@@ -63,10 +63,22 @@ test('composer submits both modes and reconnect replaces, rather than appends, t
   const posted: unknown[] = []
   globalThis.EventSource = TestSource as unknown as typeof EventSource
   globalThis.fetch = async (_input, init) => {
-    if (init?.method === 'POST') {
+    if (init?.method === 'POST' || init?.method === 'PATCH') {
       posted.push(JSON.parse(String(init.body)))
-      const request = posted.at(-1) as { objective: string }
-      snapshot = { ...snapshot, messages: [...snapshot.messages, { ...view.messages[0]!, id: String(posted.length), body: request.objective }] }
+      const request = posted.at(-1) as { objective?: string; action?: string; message?: string }
+      if (request.action === 'steer') {
+        snapshot = { ...snapshot, messages: [...snapshot.messages, {
+          ...view.messages[0]!, id: 'steering', kind: 'steering', body: request.message!, payloadJson: JSON.stringify({ status: 'pending' }),
+        }] }
+      } else if (request.action === 'pause') {
+        snapshot = { ...snapshot, inspection: { ...snapshot.inspection!, pauseRequested: true } }
+      } else if (request.action === 'cancel') {
+        snapshot = { ...snapshot, busy: false, inspection: { ...snapshot.inspection!, status: 'cancelled', cancelled: true, pauseRequested: false },
+          messages: [...snapshot.messages, { ...view.messages[0]!, id: 'cancelled', kind: 'turn_summary', body: 'Turn cancelled',
+            commitSha: 'base', payloadJson: JSON.stringify({ status: 'cancelled', rescueRef: 'refs/noveltea/rescue/thread/draft' }) }] }
+      } else if (request.objective) {
+        snapshot = { ...snapshot, messages: [...snapshot.messages, { ...view.messages[0]!, id: String(posted.length), body: request.objective }] }
+      }
       return new Response(null, { status: 202 })
     }
     return Response.json(snapshot)
@@ -95,6 +107,42 @@ test('composer submits both modes and reconnect replaces, rather than appends, t
     snapshot = { ...snapshot, inspection: { ...snapshot.inspection!, reviewRound: 2 } }
     await act(async () => { emit('progress', { ...key, type: 'review_completed', reviewRound: 2, feedback: [] }) })
     await screen.findByText('Review round 2')
+    await user.type(screen.getByLabelText('Steering'), 'Keep the harbor quiet')
+    await user.click(screen.getByRole('button', { name: 'Send Steering' }))
+    await screen.findByText('Keep the harbor quiet')
+    await screen.findByText('Pending')
+    assert.deepEqual(posted.at(-1), { action: 'steer', message: 'Keep the harbor quiet' })
+    snapshot = { ...snapshot, messages: snapshot.messages.map(message => message.kind === 'steering'
+      ? { ...message, payloadJson: JSON.stringify({ status: 'delivered' }) } : message) }
+    await act(async () => { emit('progress', { ...key, type: 'steering_changed' }) })
+    await screen.findByText('Delivered')
+    assert.equal(screen.getAllByText('Keep the harbor quiet').length, 1)
+    await user.click(screen.getByRole('button', { name: 'Pause' }))
+    await screen.findByText('Pause requested · waiting for the active node to finish')
+    assert.equal((screen.getByRole('button', { name: 'Pausing…' }) as HTMLButtonElement).disabled, true)
+    assert.deepEqual(posted.at(-1), { action: 'pause' })
+    snapshot = { ...snapshot, busy: false, inspection: { ...snapshot.inspection!, status: 'paused', draftSha: 'staged',
+      pauseRequested: false, pendingAuthorPrompt: { kind: 'turn_pause', reason: 'requested' } } }
+    await act(async () => { emit('progress', { ...key, type: 'thread_changed' }) })
+    await screen.findByText('Paused at a safe boundary')
+    assert.match(screen.getByRole('region', { name: 'Author interaction' }).textContent!, /Staged draft preserved: staged/)
+    assert.equal((screen.getByLabelText('Author prompt') as HTMLTextAreaElement).disabled, true)
+    await user.click(screen.getByRole('button', { name: 'Resume Turn' }))
+    await waitFor(() => assert.deepEqual(posted.at(-1), { checkpointId: 'one', response: { kind: 'continue' } }))
+    snapshot = { ...snapshot, busy: true, inspection: { ...snapshot.inspection!, status: 'active', pendingAuthorPrompt: null } }
+    await act(async () => { emit('snapshot', snapshot) })
+    await screen.findByText('Turn running')
+    await user.click(screen.getByRole('button', { name: 'Cancel Turn' }))
+    await screen.findByRole('group', { name: 'Confirm cancellation' })
+    await user.click(screen.getByRole('button', { name: 'Keep working' }))
+    assert.equal(screen.queryByRole('group', { name: 'Confirm cancellation' }), null)
+    assert.deepEqual(posted.at(-1), { checkpointId: 'one', response: { kind: 'continue' } })
+    await user.click(screen.getByRole('button', { name: 'Cancel Turn' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm Cancel' }))
+    await screen.findByText('Turn cancelled')
+    await screen.findByText('refs/noveltea/rescue/thread/draft')
+    assert.deepEqual(posted.at(-1), { action: 'cancel' })
+    assert.equal((screen.getByLabelText('Author prompt') as HTMLTextAreaElement).disabled, false)
   } finally {
     cleanup(); client.clear(); dom.window.close()
     globalThis.fetch = originalFetch; globalThis.EventSource = originalSource
