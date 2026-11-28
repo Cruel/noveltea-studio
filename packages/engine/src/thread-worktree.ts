@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { lstat, mkdir, realpath } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
@@ -64,19 +65,93 @@ export async function openThreadWorktree(storyRoot: string) {
     }
   }
 
-  async function reconcile(expectedSha: string, threadId: string, discardSha?: string) {
-    if (await matchesTree(expectedSha)) return null;
+  async function verifyCommit(ref: string) {
+    return git("rev-parse", "--verify", `${ref}^{commit}`);
+  }
+
+  async function assertDirectParent(childSha: string, parentSha: string) {
+    if (await git("rev-list", "--parents", "-n", "1", childSha) !== `${childSha} ${parentSha}`) {
+      throw new Error("Draft is not a direct child of the expected Thread checkpoint.");
+    }
+  }
+
+  async function resolveForkBranch(targetBranch: string) {
+    const branchName = targetBranch.startsWith("refs/heads/")
+      ? targetBranch.slice("refs/heads/".length)
+      : targetBranch;
+    try {
+      await git("check-ref-format", "--branch", branchName);
+    } catch {
+      throw new Error(`Invalid target branch name: "${targetBranch}".`);
+    }
+    const branchRef = `refs/heads/${branchName}`;
+    if (await readRef(branchRef)) {
+      throw new Error(`Target branch "${branchName}" already exists.`);
+    }
+    return { branchName, branchRef };
+  }
+
+  async function prepareTargetWorktreePath(targetStoryRoot: string) {
+    const resolvedTarget = resolve(targetStoryRoot);
+    try {
+      await lstat(resolvedTarget);
+      throw new Error(`Target worktree path already exists: ${resolvedTarget}`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+    }
+    await mkdir(dirname(resolvedTarget), { recursive: true });
+    return resolvedTarget;
+  }
+
+  async function rescueDirtyWorktree(parentSha: string, threadId: string): Promise<string | null> {
+    if (!(await git("status", "--porcelain=v1", "--untracked-files=all"))) {
+      return null;
+    }
+    await git("add", "-A", "--", ".");
+    const tree = await git("write-tree");
+    const parentTree = await git("rev-parse", "--verify", `${parentSha}^{tree}`);
+    if (tree === parentTree) {
+      return null;
+    }
+    const sha = await git("commit-tree", tree, "-p", parentSha, "-m", "Rescue interrupted Story edits");
+    const ref = rescueRef(threadId);
+    await git("update-ref", ref, sha, "");
+    return ref;
+  }
+
+  async function reconcile(
+    expectedSha: string,
+    threadId: string,
+    options: {
+      branchRef?: string;
+      commitSha?: string;
+      discardSha?: string;
+    } = {},
+  ) {
+    const { branchRef, commitSha, discardSha } = options;
+    const actual = await head();
+    if (branchRef && actual.branchRef !== branchRef) {
+      throw new Error("Thread HEAD no longer matches the Turn checkpoint.");
+    }
+    const verifiedExpected = await verifyCommit(expectedSha);
+    const verifiedCommit = commitSha ? await verifyCommit(commitSha) : undefined;
+    if ((!verifiedCommit || actual.commitSha === verifiedCommit) && await matchesTree(verifiedExpected)) {
+      return null;
+    }
     let ref: string | null = null;
-    const discardingStagedDraft = discardSha && await matchesTree(discardSha);
-    if (!discardingStagedDraft && await git("status", "--porcelain=v1", "--untracked-files=all")) {
-      const sha = await snapshotTree(expectedSha, "Rescue interrupted Story edits");
-      ref = rescueRef(threadId);
-      await git("update-ref", ref, sha, "");
+    const discarding = Boolean(discardSha && await matchesTree(discardSha));
+    if (verifiedCommit && actual.commitSha !== verifiedCommit) {
+      if (!(await matchesTree(actual.commitSha)) && !discarding) {
+        ref = await rescueDirtyWorktree(actual.commitSha, threadId);
+      }
+      await git("update-ref", "-m", "Reconcile Thread checkpoint", branchRef ?? actual.branchRef, verifiedCommit, actual.commitSha);
+    } else if (!discarding) {
+      ref = await rescueDirtyWorktree(verifiedExpected, threadId);
     }
     // The rescue stages new files too, so read-tree can remove them when
     // restoring the checkpoint. It updates the index and worktree, not HEAD.
-    await git("read-tree", "--reset", "-u", expectedSha);
-    if (!(await matchesTree(expectedSha))) throw new Error("Could not restore the Thread checkpoint tree.");
+    await git("read-tree", "--reset", "-u", verifiedExpected);
+    if (!(await matchesTree(verifiedExpected))) throw new Error("Could not restore the Thread checkpoint tree.");
     return ref;
   }
 
@@ -118,28 +193,87 @@ export async function openThreadWorktree(storyRoot: string) {
       threadId: string;
       pruneDraftRefs?: readonly string[];
       signal?: AbortSignal;
-    }) {
-      if (await git("rev-list", "--parents", "-n", "1", draftSha) !== `${draftSha} ${commitSha}`) {
-        throw new Error("Draft is not a direct child of the expected Thread checkpoint.");
-      }
+    }): Promise<{ rescueRef: string | null }> {
+      await assertDirectParent(draftSha, commitSha);
       const actual = await head();
-      if (actual.branchRef !== branchRef || (actual.commitSha !== commitSha && actual.commitSha !== draftSha)) {
+      if (actual.branchRef !== branchRef) {
         throw new Error("Thread HEAD no longer matches the Turn checkpoint.");
       }
-      await reconcile(draftSha, threadId);
       // The Git transaction may have completed before LangGraph saved this node's result.
-      if (actual.commitSha === draftSha) return;
-      if (await git("rev-parse", "--verify", draftRef) !== draftSha) {
+      if (actual.commitSha === draftSha) {
+        const rescueRef = await reconcile(draftSha, threadId, { branchRef, commitSha: draftSha });
+        return { rescueRef };
+      }
+      const rescueRef = await reconcile(draftSha, threadId, { branchRef, commitSha });
+      const existingDraftRef = await readRef(draftRef);
+      if (existingDraftRef !== null && existingDraftRef !== draftSha) {
         throw new Error("Draft ref no longer points to the verified draft.");
       }
       const commands = [
         `update ${branchRef} ${draftSha} ${commitSha}`,
-        `delete ${draftRef} ${draftSha}`,
+        ...(existingDraftRef === draftSha ? [`delete ${draftRef} ${draftSha}`] : []),
         ...await deleteRefCommands(pruneDraftRefs, draftRef),
       ];
       // Promote the verified commit object: the index already contains its tree.
       signal?.throwIfAborted();
       await updateRefs(...commands);
+      return { rescueRef };
+    },
+    async forkWorktree({
+      targetStoryRoot,
+      targetBranch,
+      commitSha,
+      draftSha,
+      targetThreadId,
+      draftStep,
+    }: {
+      targetStoryRoot: string;
+      targetBranch: string;
+      commitSha: string;
+      draftSha?: string | null;
+      targetThreadId: string;
+      draftStep?: string;
+    }) {
+      const verifiedCommit = await verifyCommit(commitSha);
+      const verifiedDraft = draftSha ? await verifyCommit(draftSha) : null;
+      if (verifiedDraft) {
+        await assertDirectParent(verifiedDraft, verifiedCommit);
+      }
+      const { branchName, branchRef } = await resolveForkBranch(targetBranch);
+      const resolvedTarget = await prepareTargetWorktreePath(targetStoryRoot);
+      await git("worktree", "add", "-b", branchName, resolvedTarget, verifiedCommit);
+      const realTargetRoot = await realpath(resolvedTarget);
+      const draftRefs: string[] = [];
+      const rollback = async () => {
+        await git("worktree", "remove", "--force", realTargetRoot).catch(() => undefined);
+        const commands = await deleteRefCommands(draftRefs).catch(() => [] as string[]);
+        if (commands.length > 0) await updateRefs(...commands).catch(() => undefined);
+        await git("branch", "-D", branchName).catch(() => undefined);
+      };
+      try {
+        if (verifiedDraft) {
+          const targetWorktree = await openThreadWorktree(realTargetRoot);
+          await targetWorktree.reconcile(verifiedDraft, targetThreadId, {
+            branchRef,
+            commitSha: verifiedCommit,
+          });
+          const stepId = draftStep ?? randomUUID();
+          const ref = `refs/noveltea/drafts/${targetThreadId}/${stepId}`;
+          await git("update-ref", ref, verifiedDraft, "");
+          draftRefs.push(ref);
+        }
+      } catch (error) {
+        await rollback();
+        throw error;
+      }
+      return {
+        storyRoot: realTargetRoot,
+        branchRef,
+        commitSha: verifiedCommit,
+        draftSha: verifiedDraft,
+        draftRefs,
+        rollback,
+      };
     },
   };
 }

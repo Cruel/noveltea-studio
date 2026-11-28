@@ -28,9 +28,17 @@ export {
 } from "./skills.js";
 export {
   StoryEngine,
+  createStoryGraph,
   type StoryEngineOptions,
+  type StudioGraphOptions,
   type StartTurnInput,
   type ResumeTurnInput,
+  type ThreadStatus,
+  type InspectThreadInput,
+  type ThreadCheckpointSummary,
+  type ThreadInspection,
+  type ForkThreadInput,
+  type ThreadForkResult,
   type TurnState,
   type PlanUnit,
   type UnitDispatch,
@@ -62,6 +70,11 @@ export type { DraftDiagnostic, MilestoneReadiness, ProtectedDecisionFinding, Val
 export type { PiRole, PiRoleConfig, PiRoleConfigs, PiRunRequest, PiRunResult, PiRuntimeProvider } from "./pi-runtime.js";
 export type { BudgetLimit, TurnBudget, TurnUsage } from "./turn-budget.js";
 export type { Steering, SteeringInput, ThreadKey, TurnPausePrompt } from "./turn-controls.js";
+export {
+  createPiLangSmithExtension,
+  type CreatePiLangSmithExtensionOptions,
+  type StoryEngineTracingOptions,
+} from "./tracing.js";
 export type {
   DeleteFileParams,
   DeleteFileResult,

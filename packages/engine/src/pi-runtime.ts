@@ -1,5 +1,5 @@
 import type { ThinkingLevel } from "@earendil-works/pi-ai";
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ExtensionFactory, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { InstalledSkill } from "./skills.js";
 import type { BudgetLimit, TurnBudget } from "./turn-budget.js";
 
@@ -21,6 +21,7 @@ export interface PiRunRequest {
   readonly prompt: string;
   readonly skills: readonly InstalledSkill[];
   readonly tools: readonly ToolDefinition[];
+  readonly extensions: readonly ExtensionFactory[];
   /** Stop scheduling tools when aborted and wait for any in-flight tool before settling. */
   readonly signal: AbortSignal;
   /** Remaining allowances for providers that run multiple model calls for one request. */
@@ -38,7 +39,7 @@ export interface PiRunResult {
 }
 
 /**
- * The host owns Pi session storage and credentials. Only expose the supplied tools.
+ * The host owns Pi session storage and credentials. Only expose the supplied tools and register the supplied extensions.
  * Check remainingBudget before starting additional model calls within a run.
  * On abort, return any known usage when available.
  */

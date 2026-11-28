@@ -21,7 +21,7 @@ try {
 }
 ```
 
-The runtime receives the selected role settings, an engine-assigned Pi session ID, host-resolved skills, and the tools it should expose. Each Work unit gets a fresh writer session and reuses it for validation and Editorial revisions. The planner dispatches the first unit in its plan and reassesses the rest after each checkpoint. For a scoped unit, `dispatch_units` accepts `milestone: { id, stage }`, where `stage` is a native readiness stage.
+The runtime receives the selected role settings, an engine-assigned Pi session ID, host-resolved skills, and the tools and extensions it should register. Each Work unit gets a fresh writer session and reuses it for validation and Editorial revisions. The planner dispatches the first unit in its plan and reassesses the rest after each checkpoint. For a scoped unit, `dispatch_units` accepts `milestone: { id, stage }`, where `stage` is a native readiness stage.
 
 After validation and any required approvals, a fresh, read-only reviewer uses `nt-narrative-review` to inspect the staged diff and Story context. In `dispatch_units`, use `review: "trivial"` for mechanical edits such as typo fixes, which still pass native validation. Other Work units receive Editorial review by default. Architecture and Milestone units always receive review. Use `review: "final"` for the last holistic Work unit on a full Story. It runs three parallel reviews covering continuity and branch-specific knowledge, clue and interaction fairness, and voice, pacing, and setting.
 
@@ -41,16 +41,23 @@ Set `budget` on `startTurn` with any of `maxWallTimeMs`, `maxModelCalls`, `maxTo
 
 The runtime receives an abort signal and the remaining budget for each run. On abort, stop scheduling tools and let in-flight tools settle before returning or throwing. Report model calls, tokens, and measured USD cost as available, including usage incurred before an abort. Providers that run multiple model calls must check the remaining budget before each additional call and report `stoppedForBudget` when a limit prevents completion. Token and cost checks use reported usage, so a model response may spend past the remaining allowance. A cost ceiling requires the provider to report `costUsd`.
 
-## Crash recovery
+## Crash recovery, inspection, and forking
 
-Reopen the same SQLite database and replay the saved graph run with `engine.graph.invoke(null, { configurable: { thread_id: JSON.stringify([ownerId, threadId]) }, durability: "sync" })`. Do not start a new Turn to replay an interrupted one. The engine preserves unexpected Git-visible edits on a `refs/noveltea/rescue/<threadId>/...` ref before restoring the saved tree. A retried writer reuses its Work unit’s draft ref and moves any superseded snapshot to a rescue ref without touching other drafts. If Git already promoted the expected draft, replay adopts that commit rather than creating another. A new Turn still requires a clean worktree.
+- `inspectThread({ ownerId, threadId })` returns the Thread's status (`active`, `paused`, `interrupted`, `completed`, `cancelled`), `commitSha`, `draftSha`, plan, pending author prompt, cumulative usage, pending steering items, and recorded checkpoints across restarts.
+- `resumeTurn({ ownerId, threadId, checkpointId?, response? })` continues a paused prompt, replays an interrupted Turn, or rewinds from an earlier checkpoint (`checkpointId`) after reconciling the Git branch and worktree back to that checkpoint's `commitSha`/`draftSha`. Unexpected Git-visible edits are preserved on a `refs/noveltea/rescue/<threadId>/...` ref before restoring the saved tree.
+- `forkThread({ ownerId, sourceThreadId, targetThreadId, targetStoryRoot, targetBranch?, checkpointId?, commitSha?, draftSha? })` creates a new Git branch and worktree aligned to the selected checkpoint and copies the checkpoint into the target Thread without mutating the source Thread or worktree.
+- Do not start a new Turn to replay an interrupted one. A retried writer reuses its Work unit's draft ref and moves any superseded snapshot to a rescue ref without touching other drafts. If Git already promoted the expected draft, replay adopts that commit rather than creating another. A new Turn still requires a clean worktree.
+
+## LangSmith tracing
+
+Configure `tracing: StoryEngineTracingOptions` on `StoryEngine` (or set standard `LANGSMITH_TRACING=true` / `LANGSMITH_API_KEY` env vars, or run inside `withRunTree`). Each Turn creates or inherits a `story_turn` root span nesting LangGraph nodes, `pi_<role>` / `pi_reviewer:<lens>` wrappers, and Pi agent/turn/LLM/tool spans via `createPiLangSmithExtension`. Pass `tracing: { enabled: false }` to omit Pi tracing extensions and suppress LangGraph/Pi tracing spans and network requests even when tracing env vars or an ambient `RunTree` are present.
 
 ## LangGraph Studio
 
-From the repository root, set `NOVELTEA_STUDIO_CONFIG` to the path of a local module whose default export is `StoryEngineOptions` (including a runtime). Then run:
+From the repository root, set `NOVELTEA_STUDIO_CONFIG` to the path of a local module whose default export is `StudioGraphOptions` (same fields as `StoryEngineOptions`, with `checkpointPath` optional). Then run:
 
 ```sh
-pnpm dlx @langchain/langgraph-cli@1.8.1 dev --config packages/engine/langgraph.json
+pnpm --filter @noveltea/engine studio
 ```
 
-This registers the same compiled graph as `StoryEngine.startTurn`. In Studio, submit graph input as `{"turn": {"ownerId": "local-owner", "threadId": "harbor-thread", "storyRoot": "/absolute/path/to/worktree", "objective": "Fix the spelling of harbor"}}`. Use a dedicated development worktree; runs make real Git commits. The development server manages its own checkpoints; direct `StoryEngine` runs use the configured SQLite database.
+This serves [packages/engine/langgraph.json](langgraph.json) (`./src/studio-graph.ts:graph`), which calls `createStoryGraph(options)` to expose the production 6-node graph without creating a separate SQLite database. In Studio, submit graph input as `{"turn": {"ownerId": "local-owner", "threadId": "harbor-thread", "storyRoot": "/absolute/path/to/worktree", "objective": "Fix the spelling of harbor"}}`. Use a dedicated development worktree; runs make real Git commits.

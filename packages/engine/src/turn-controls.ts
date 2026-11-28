@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { BudgetLimit } from "./turn-budget.js";
+import type { BudgetLimit, TurnUsage } from "./turn-budget.js";
 
 export interface ThreadKey {
   readonly ownerId: string;
@@ -20,21 +20,27 @@ export type TurnPausePrompt =
   | { readonly kind: "turn_pause"; readonly reason: "requested" }
   | { readonly kind: "turn_pause"; readonly reason: "budget"; readonly limit: BudgetLimit };
 
-export class TurnActivity {
+export class TurnActivity<TState = unknown> {
   readonly controller = new AbortController();
   pauseRequested = false;
   accepting = true;
+  liveState: TState | null = null;
+  liveUsage: (() => TurnUsage) | null = null;
 
-  constructor(readonly steering: SteeringQueue) {}
+  constructor(readonly steering: SteeringQueue, readonly resuming = false) {}
 }
 
 export class SteeringQueue {
-  #pending: { message: string; status: Steering["status"] }[] = [];
+  #pending: { id: string; message: string; status: Steering["status"] }[] = [];
 
   enqueue(message: string): Steering {
-    const entry = { message, status: "pending" as Steering["status"] };
+    const entry = { id: randomUUID(), message, status: "pending" as Steering["status"] };
     this.#pending.push(entry);
-    return Object.freeze({ id: randomUUID(), message, get status() { return entry.status; } });
+    return Object.freeze({ id: entry.id, message, get status() { return entry.status; } });
+  }
+
+  pending(): Steering[] {
+    return this.#pending.map(({ id, message, status }) => ({ id, message, status }));
   }
 
   get hasPending(): boolean {

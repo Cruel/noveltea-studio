@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
+import { resolve } from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Annotation, Command, END, interrupt, Send, START, StateGraph, type LangGraphRunnableConfig } from "@langchain/langgraph";
+import { Annotation, Command, END, interrupt, Send, START, StateGraph, type LangGraphRunnableConfig, type StateSnapshot } from "@langchain/langgraph";
 import { SqliteSaver } from "@langchain/langgraph-checkpoint-sqlite";
 import { z } from "zod";
 import {
@@ -33,10 +34,19 @@ import {
 import {
   SteeringQueue, TurnActivity, type Steering, type SteeringInput, type ThreadKey, type TurnPausePrompt,
 } from "./turn-controls.js";
+import {
+  createSuppressedLangGraphCallbacks,
+  tracePiRun,
+  traceTurnInvoke,
+  type StoryEngineTracingOptions,
+  type TracedTurnRequest,
+} from "./tracing.js";
+
+const threadIdSchema = z.string().regex(/^[a-zA-Z0-9_-]+$/);
 
 const threadKeySchema = z.object({
   ownerId: z.string().min(1),
-  threadId: z.string().regex(/^[a-zA-Z0-9_-]+$/),
+  threadId: threadIdSchema,
 });
 
 const startTurnSchema = threadKeySchema.extend({
@@ -79,6 +89,81 @@ const continueTurnSchema = z.strictObject({ kind: z.literal("continue"), budget:
 
 export interface ResumeTurnInput extends ThreadKey {
   readonly response?: AuthorResponseInput | z.input<typeof continueTurnSchema>;
+  readonly checkpointId?: string;
+}
+
+export type ThreadStatus = "active" | "paused" | "interrupted" | "completed" | "cancelled";
+
+export interface InspectThreadInput extends ThreadKey {
+  readonly historyLimit?: number;
+}
+
+export interface ThreadCheckpointSummary {
+  readonly checkpointId: string;
+  readonly parentCheckpointId: string | null;
+  readonly createdAt: string | null;
+  readonly step: number | null;
+  readonly source: string | null;
+  readonly next: readonly string[];
+  readonly commitSha: string | null;
+  readonly draftSha: string | null;
+  readonly pendingAuthorPrompt: AuthorPrompt | TurnPausePrompt | null;
+  readonly reviewRound: number;
+  readonly validationRetryCount: number;
+  readonly plan: readonly PlanUnit[];
+  readonly usage: TurnUsage;
+  readonly cancelled: boolean;
+  readonly rescueRef: string | null;
+}
+
+export interface ThreadInspection {
+  readonly ownerId: string;
+  readonly threadId: string;
+  readonly status: ThreadStatus;
+  readonly storyRoot: string;
+  readonly branchRef: string;
+  readonly objective: string;
+  readonly mode: "collaborative" | "autonomous";
+  readonly checkpointId: string | null;
+  readonly next: readonly string[];
+  readonly commitSha: string;
+  readonly draftSha: string | null;
+  readonly plan: readonly PlanUnit[];
+  readonly activeUnits: readonly (UnitDispatch & { draftStep: string })[];
+  readonly pendingAuthorPrompt: AuthorPrompt | TurnPausePrompt | null;
+  readonly reviewerFeedback: readonly ReviewFeedback[];
+  readonly validationFeedback: ValidationFeedback | null;
+  readonly usage: TurnUsage;
+  readonly budget: TurnBudget;
+  readonly cancelled: boolean;
+  readonly rescueRef: string | null;
+  readonly pauseRequested: boolean;
+  readonly pendingSteering: readonly Steering[];
+  readonly checkpoints: readonly ThreadCheckpointSummary[];
+}
+
+export interface ForkThreadInput {
+  readonly ownerId: string;
+  readonly sourceThreadId: string;
+  readonly targetThreadId: string;
+  readonly targetStoryRoot: string;
+  readonly targetBranch?: string;
+  readonly checkpointId?: string;
+  readonly commitSha?: string;
+  readonly draftSha?: string | null;
+}
+
+export interface ThreadForkResult {
+  readonly ownerId: string;
+  readonly sourceThreadId: string;
+  readonly sourceCheckpointId: string;
+  readonly threadId: string;
+  readonly storyRoot: string;
+  readonly branchRef: string;
+  readonly commitSha: string;
+  readonly draftSha: string | null;
+  readonly checkpointId: string;
+  readonly inspection: ThreadInspection;
 }
 
 type WorkNode = "intake_and_plan" | "author_unit" | "merge_and_validate" | "independent_review" | "commit_checkpoint";
@@ -87,9 +172,89 @@ type Destination = WorkNode | "await_author" | typeof END;
 const finalReviewLenses = Object.keys(FINAL_REVIEW_LENSES) as ReviewLens[];
 const emptyUsage: TurnUsage = { calls: 0, tokens: 0, costUsd: 0, elapsedMs: 0 };
 
+const forkThreadSchema = z.object({
+  ownerId: z.string().min(1),
+  sourceThreadId: threadIdSchema,
+  targetThreadId: threadIdSchema,
+  targetStoryRoot: z.string().min(1),
+  targetBranch: z.string().trim().min(1).optional(),
+  checkpointId: z.string().trim().min(1).optional(),
+  commitSha: z.string().trim().min(1).optional(),
+  draftSha: z.string().trim().min(1).nullable().optional(),
+}).superRefine((value, ctx) => {
+  if (value.sourceThreadId === value.targetThreadId) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["targetThreadId"],
+      message: "targetThreadId must differ from sourceThreadId.",
+    });
+  }
+});
+
+function cloneUsage(usage?: Partial<TurnUsage>): TurnUsage {
+  return {
+    calls: usage?.calls ?? 0,
+    tokens: usage?.tokens ?? 0,
+    costUsd: usage?.costUsd ?? 0,
+    elapsedMs: usage?.elapsedMs ?? 0,
+  };
+}
+
+function cloneUnits<T extends UnitDispatch>(units: readonly T[]): T[] {
+  return units.map((unit) => ({
+    ...unit,
+    skills: [...unit.skills],
+    ...(unit.milestone ? { milestone: { ...unit.milestone } } : {}),
+  }));
+}
+
+function resolveThreadStatus(
+  isActive: boolean,
+  next: readonly string[],
+  pendingAuthorPrompt: unknown,
+  cancelled: boolean,
+): ThreadStatus {
+  if (isActive) return "active";
+  if (next.includes("await_author") && pendingAuthorPrompt) return "paused";
+  if (next.length > 0) return "interrupted";
+  if (cancelled) return "cancelled";
+  return "completed";
+}
+
+function summarizeCheckpoint(snapshot: StateSnapshot, checkpointId: string): ThreadCheckpointSummary {
+  const values = snapshot.values as Partial<TurnState> | undefined;
+  return {
+    checkpointId,
+    parentCheckpointId: snapshot.parentConfig?.configurable?.checkpoint_id ?? null,
+    createdAt: snapshot.createdAt ?? null,
+    step: typeof snapshot.metadata?.step === "number" ? snapshot.metadata.step : null,
+    source: typeof snapshot.metadata?.source === "string" ? snapshot.metadata.source : null,
+    next: [...snapshot.next],
+    commitSha: values?.commitSha ?? null,
+    draftSha: values?.draftSha ?? null,
+    pendingAuthorPrompt: values?.pendingAuthorPrompt ? structuredClone(values.pendingAuthorPrompt) : null,
+    reviewRound: values?.reviewRound ?? 0,
+    validationRetryCount: values?.validationRetryCount ?? 0,
+    plan: cloneUnits(values?.plan ?? []),
+    usage: cloneUsage(values?.usage),
+    cancelled: Boolean(values?.cancelled),
+    rescueRef: values?.rescueRef ?? null,
+  };
+}
+
 interface LensJob {
   state: TurnState;
   lens: ReviewLens;
+}
+
+interface NodeContext {
+  readonly activity?: TurnActivity<TurnState>;
+  readonly started: number;
+  readonly signal: AbortSignal;
+  readonly wallDeadline: AbortSignal;
+  usage: TurnUsage;
+  stoppedForBudget?: BudgetLimit;
+  rescueRef?: string | null;
 }
 
 export interface LensResult {
@@ -97,22 +262,14 @@ export interface LensResult {
   feedback?: ReviewFeedback;
   usage: TurnUsage;
   stoppedForBudget?: BudgetLimit;
-}
-
-interface NodeContext {
-  readonly activity?: TurnActivity;
-  readonly started: number;
-  readonly signal: AbortSignal;
-  readonly wallDeadline: AbortSignal;
-  usage: TurnUsage;
-  stoppedForBudget?: BudgetLimit;
+  rescueRef?: string | null;
 }
 
 function usageAtBoundary(context: NodeContext): TurnUsage {
   return { ...context.usage, elapsedMs: context.usage.elapsedMs + performance.now() - context.started };
 }
 
-function createNodeContext(activity: TurnActivity | undefined, started: number, usage: TurnUsage) {
+function createNodeContext(activity: TurnActivity<TurnState> | undefined, started: number, usage: TurnUsage) {
   const deadline = new AbortController();
   const cancel = activity?.controller.signal;
   const context: NodeContext = {
@@ -178,20 +335,31 @@ export interface StoryEngineOptions {
   readonly roles?: PiRoleConfigs;
   readonly skillsDir?: string;
   readonly novelteaBinary?: string;
+  readonly tracing?: StoryEngineTracingOptions;
 }
 
-async function initialTurnState(input: StartTurnInput): Promise<TurnState> {
+export type StudioGraphOptions = Omit<StoryEngineOptions, "checkpointPath"> & {
+  readonly checkpointPath?: string;
+};
+
+async function initialTurnState(input: StartTurnInput, rescueOnReplay = false): Promise<TurnState> {
   const parsed = startTurnSchema.parse(input);
   const storyRoot = await realpath(parsed.storyRoot);
   const worktree = await openThreadWorktree(storyRoot);
-  await worktree.assertClean();
+  const head = await worktree.head();
+  let rescueRef: string | null = null;
+  if (rescueOnReplay) {
+    rescueRef = await worktree.reconcile(head.commitSha, parsed.threadId, head);
+  } else {
+    await worktree.assertClean();
+  }
   return {
-    ...parsed, storyRoot, ...await worktree.head(),
+    ...parsed, storyRoot, ...head,
     draftSha: null, draftRefs: [], storyHasFoundation: false, plan: [], activeUnits: [],
     pendingAuthorPrompt: null, authorResponses: [],
     ...workUnitReset, reviewerFeedback: [], validationFeedback: null,
     usage: emptyUsage,
-    cancelled: false, rescueRef: null,
+    cancelled: false, rescueRef,
   };
 }
 
@@ -234,18 +402,23 @@ function formatAuthorContext(authorResponses: readonly AuthorExchange[]): string
   return authorResponses.length ? `\nAuthor responses: ${JSON.stringify(authorResponses)}` : "";
 }
 
-async function openReconciledWorktree(state: TurnState, expectedSha: string) {
+async function openReconciledWorktree(state: TurnState, expectedSha: string, context?: NodeContext) {
   const worktree = await openThreadWorktree(state.storyRoot);
-  await worktree.assertHead(state.branchRef, state.commitSha);
-  await worktree.reconcile(expectedSha, state.threadId);
-  return worktree;
+  const rescueRef = await worktree.reconcile(expectedSha, state.threadId, {
+    branchRef: state.branchRef,
+    commitSha: state.commitSha,
+  });
+  if (rescueRef && context) {
+    context.rescueRef = rescueRef;
+  }
+  return { worktree, rescueRef };
 }
 
-function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver,
-  activities: ReadonlyMap<string, TurnActivity>) {
-  const readingWorktrees = new Map<string, { ready: Promise<unknown>; readers: number }>();
+function compileTurnGraph(options: StudioGraphOptions, checkpointer: SqliteSaver | undefined,
+  activities: ReadonlyMap<string, TurnActivity<TurnState>>) {
+  const readingWorktrees = new Map<string, { ready: Promise<{ rescueRef: string | null }>; readers: number }>();
 
-  function activityFor(config: LangGraphRunnableConfig): TurnActivity | undefined {
+  function activityFor(config: LangGraphRunnableConfig): TurnActivity<TurnState> | undefined {
     return activities.get(config.configurable?.thread_id);
   }
 
@@ -261,11 +434,20 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
 
   async function cancelAt(state: TurnState, update: typeof GraphState.Update = {}) {
     const worktree = await openThreadWorktree(state.storyRoot);
-    await worktree.assertHead(state.branchRef, state.commitSha);
-    if (state.draftSha && await worktree.matchesTree(state.commitSha)) {
-      await worktree.reconcile(state.draftSha, state.threadId);
+    const actual = await worktree.head();
+    if (actual.branchRef !== state.branchRef) {
+      throw new Error("Thread HEAD no longer matches the Turn checkpoint.");
     }
-    const rescueRef = await worktree.reconcile(state.commitSha, state.threadId);
+    if (state.draftSha && await worktree.matchesTree(actual.commitSha)) {
+      await worktree.reconcile(state.draftSha, state.threadId, {
+        branchRef: state.branchRef,
+        commitSha: state.commitSha,
+      });
+    }
+    const rescueRef = (await worktree.reconcile(state.commitSha, state.threadId, {
+      branchRef: state.branchRef,
+      commitSha: state.commitSha,
+    })) ?? update.rescueRef ?? state.rescueRef ?? null;
     await worktree.discardDrafts(state.draftRefs);
     return new Command({
       goto: END,
@@ -280,28 +462,41 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
   function atBoundary(
     name: WorkNode,
     run: (state: typeof GraphState.State, context: NodeContext) => Promise<Partial<TurnState> | undefined>,
-    route: (state: typeof GraphState.State, activity: TurnActivity | undefined, previous: TurnState) =>
+    route: (state: typeof GraphState.State, activity: TurnActivity<TurnState> | undefined, previous: TurnState) =>
       Destination | Send<"independent_review", LensJob>[],
   ) {
     return async (input: typeof GraphState.State, config: LangGraphRunnableConfig) => {
       const started = performance.now();
+      const activity = activityFor(config);
       const initial = input.turn ? {
-        ...await initialTurnState(input.turn), turn: null, continueAt: null, completedLenses: {}, lensResults: null,
+        ...await initialTurnState(input.turn, Boolean(activity?.resuming)),
+        turn: null,
+        continueAt: null,
+        completedLenses: {},
+        lensResults: null,
       } : {};
       const state = { ...input, ...initial };
-      const activity = activityFor(config);
       const cancel = activity?.controller.signal;
       const { context, deadline } = createNodeContext(activity, started, state.usage);
+      const boundaryUpdate = () => ({
+        ...initial,
+        ...(context.rescueRef ? { rescueRef: context.rescueRef } : {}),
+        usage: usageAtBoundary(context),
+      });
+      if (activity) {
+        activity.liveState = state;
+        activity.liveUsage = () => usageAtBoundary(context);
+      }
       const remaining = remainingBudget(state.budget, usageAtBoundary(context));
       const limit = exhaustedLimit(remaining);
       if (cancel?.aborted || activity?.pauseRequested || limit) {
         // A replay can find the promotion already done. Adopt it before pausing or cancelling.
         const head = name === "commit_checkpoint" ? await (await openThreadWorktree(state.storyRoot)).head() : null;
         if (!head || head.branchRef !== state.branchRef || head.commitSha !== state.draftSha) {
-          if (cancel?.aborted) return cancelAt(state, initial);
-          await openReconciledWorktree(state, state.draftSha ?? state.commitSha);
-          if (cancel?.aborted) return cancelAt(state, initial);
-          return pauseAt(name, { ...initial, usage: usageAtBoundary(context) }, limit);
+          if (cancel?.aborted) return cancelAt(state, boundaryUpdate());
+          await openReconciledWorktree(state, state.draftSha ?? state.commitSha, context);
+          if (cancel?.aborted) return cancelAt(state, boundaryUpdate());
+          return pauseAt(name, boundaryUpdate(), limit);
         }
       }
 
@@ -311,10 +506,10 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
         result = await run(state, context);
       } catch (error) {
         if (cancel?.aborted) {
-          return cancelAt(state, { ...initial, usage: usageAtBoundary(context) });
+          return cancelAt(state, boundaryUpdate());
         }
         if (error === deadline.signal.reason && deadline.signal.aborted) {
-          return pauseAt(name, { ...initial, usage: usageAtBoundary(context) }, "wall_time");
+          return pauseAt(name, boundaryUpdate(), "wall_time");
         }
         throw error;
       } finally {
@@ -323,10 +518,14 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       const update = {
         budget: state.budget ?? {},
         cancelled: state.cancelled ?? false,
-        rescueRef: state.rescueRef ?? null,
+        rescueRef: result?.rescueRef ?? context.rescueRef ?? state.rescueRef ?? null,
         ...initial, ...result, usage: usageAtBoundary(context),
       };
       const updated = { ...state, ...update };
+      if (activity) {
+        activity.liveState = updated;
+        activity.liveUsage = () => updated.usage;
+      }
       if (cancel?.aborted) return cancelAt(updated, update);
       if (context.stoppedForBudget) return pauseAt(name, update, context.stoppedForBudget);
       const next = route(updated, activity, state);
@@ -349,7 +548,8 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
   }
 
   async function runPi(state: TurnState, context: NodeContext,
-    request: Omit<PiRunRequest, "ownerId" | "threadId" | "roleConfig" | "signal" | "remainingBudget">) {
+    request: Omit<PiRunRequest, "ownerId" | "threadId" | "roleConfig" | "extensions" | "signal" | "remainingBudget">,
+    lens?: ReviewLens) {
     const cancel = context.activity?.controller.signal;
     cancel?.throwIfAborted();
     const remaining = remainingBudget(state.budget, usageAtBoundary(context));
@@ -357,12 +557,33 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     if (context.stoppedForBudget) return false;
 
     const { signal } = context;
+    const roleConfig = options.roles?.[request.role] ?? {};
     let result: PiRunResult | undefined;
     try {
-      result = await options.runtime.run({
-        ...request, ownerId: state.ownerId, threadId: state.threadId,
-        roleConfig: options.roles?.[request.role] ?? {}, signal, remainingBudget: remaining,
-      });
+      result = await tracePiRun(
+        options.tracing,
+        {
+          ownerId: state.ownerId,
+          threadId: state.threadId,
+          role: request.role,
+          roleConfig,
+          sessionId: request.sessionId,
+          ...(lens ? { lens } : {}),
+          commitSha: state.commitSha,
+          draftSha: state.draftSha,
+          skillNames: request.skills.map((skill) => skill.name),
+          promptLength: request.prompt.length,
+        },
+        (extensions) => options.runtime.run({
+          ...request,
+          ownerId: state.ownerId,
+          threadId: state.threadId,
+          roleConfig,
+          extensions,
+          signal,
+          remainingBudget: remaining,
+        }),
+      );
     } catch (error) {
       if (!signal.aborted) throw error;
     }
@@ -403,7 +624,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
 
   async function planAtBoundary(state: TurnState, context: NodeContext,
     steering: readonly string[]): Promise<Partial<TurnState> | undefined> {
-    const worktree = await openReconciledWorktree(state, state.draftSha ?? state.commitSha);
+    const { worktree } = await openReconciledWorktree(state, state.draftSha ?? state.commitSha, context);
     const { workspace, inventory } = await piWorkspace(state);
     const [readiness, metrics] = await Promise.all([
       narrative(state, context, { subcommand: "validate", args: ["--summary", "--readiness"] }),
@@ -443,7 +664,12 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       if (activity?.steering.hasPending) return { ...update, activeUnits: [] };
       if (activity) activity.accepting = false;
       if (state.draftSha) {
-        await worktree.reconcile(state.commitSha, state.threadId);
+        const discardRescue = await worktree.reconcile(state.commitSha, state.threadId, {
+          branchRef: state.branchRef,
+          commitSha: state.commitSha,
+          discardSha: state.draftSha,
+        });
+        if (discardRescue) context.rescueRef = discardRescue;
         await worktree.discardDrafts(state.draftRefs);
       }
       return {
@@ -525,12 +751,20 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       }
       if (response.decision === "reject" || response.decision === "discard") {
         const worktree = await openThreadWorktree(state.storyRoot);
-        await worktree.assertHead(state.branchRef, state.commitSha);
-        await worktree.reconcile(state.commitSha, state.threadId, prompt.draftSha);
+        const rescueRef = await worktree.reconcile(state.commitSha, state.threadId, {
+          branchRef: state.branchRef,
+          commitSha: state.commitSha,
+          discardSha: prompt.draftSha,
+        });
         await worktree.discardDrafts(state.draftRefs);
         return new Command({
           goto: "intake_and_plan",
-          update: { ...update, draftSha: null, draftRefs: [] },
+          update: {
+            ...update,
+            ...(rescueRef ? { rescueRef } : {}),
+            draftSha: null,
+            draftRefs: [],
+          },
         });
       }
       return new Command({
@@ -547,7 +781,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
         if (!state.draftSha || !unit) {
           throw new Error("No staged Foundation draft to approve.");
         }
-        const worktree = await openReconciledWorktree(state, state.draftSha);
+        const { worktree, rescueRef } = await openReconciledWorktree(state, state.draftSha);
         const approvedStep = `${unit.draftStep}-approved`;
         const approvedRef = draftRef(state, approvedStep);
         let approvedDraftSha: string;
@@ -565,7 +799,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
             novelteaBinary: options.novelteaBinary,
           });
         } catch (error) {
-          if (cancel?.aborted) return cancelAt(state);
+          if (cancel?.aborted) return cancelAt(state, rescueRef ? { rescueRef } : {});
           throw error;
         }
         return new Command({
@@ -573,6 +807,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
           update: {
             draftSha: approvedDraftSha,
             approvedFoundationDraftSha: approvedDraftSha,
+            ...(rescueRef ? { rescueRef } : {}),
             draftRefs: [...new Set([...state.draftRefs, approvedRef])],
             activeUnits: [{ ...unit, draftStep: approvedStep }],
             pendingAuthorPrompt: null,
@@ -609,7 +844,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     const unit = state.activeUnits[0];
     if (!unit) throw new Error("No Work unit was dispatched.");
     const baselineSha = state.draftSha ?? state.commitSha;
-    const worktree = await openReconciledWorktree(state, baselineSha);
+    const { worktree } = await openReconciledWorktree(state, baselineSha, context);
     const { workspace, inventory } = await piWorkspace(state);
     const skillNames = new Set<NovelTeaSkillName>(["nt-catalog", ...unit.skills]);
     const writerSessionId = state.writerSessionId ?? randomUUID();
@@ -664,7 +899,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
   async function mergeAndValidate(state: TurnState, context: NodeContext) {
     const unit = state.activeUnits[0];
     if (!state.draftSha || !unit) throw new Error("No staged draft to validate.");
-    await openReconciledWorktree(state, state.draftSha);
+    await openReconciledWorktree(state, state.draftSha, context);
     const milestoneArgs = unit.milestone
       ? ["--stage", unit.milestone.stage, "--milestone", unit.milestone.id]
       : [];
@@ -724,13 +959,14 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     const completed = plan.findIndex((unit) => unit.status === "pending");
     if (completed < 0) throw new Error("The verified Work unit is missing from the Turn plan.");
     const worktree = await openThreadWorktree(state.storyRoot);
-    await worktree.checkpoint({
+    const { rescueRef } = await worktree.checkpoint({
       branchRef: state.branchRef, commitSha: state.commitSha, threadId: state.threadId,
       draftRef: draftRef(state, unit.draftStep), draftSha, pruneDraftRefs: state.draftRefs,
       signal: context.activity?.controller.signal,
     });
     return {
       commitSha: draftSha, draftSha: null, draftRefs: [], storyHasFoundation: true,
+      ...(rescueRef ? { rescueRef } : {}),
       ...workUnitReset, activeUnits: [],
       plan: plan.map((unit, index): PlanUnit => index === completed ? { ...unit, status: "committed" } : unit),
     };
@@ -758,7 +994,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
         `Inspect git_diff for ${commitSha}..${draftSha} and use noveltea_narrative context --kind review for Story context.\n` +
         "Submit exactly one verdict with submit_review. Reserve blockers for defects that must be fixed before committing. " +
         "Put optional improvements in suggestions.",
-    });
+    }, lens);
     if (!completed) return;
     if (reviews.length !== 1) throw new Error("Reviewer must submit exactly one Editorial verdict.");
     return reviews[0]!;
@@ -799,10 +1035,10 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       const { maxModelCalls, maxTokens } = remainingBudget(state.budget, usageAtBoundary(context));
       if (maxModelCalls !== undefined && maxModelCalls < count) context.stoppedForBudget = "model_calls";
       else if (maxTokens !== undefined && maxTokens < count) context.stoppedForBudget = "tokens";
-      if (context.stoppedForBudget) await openReconciledWorktree(state, state.draftSha);
+      if (context.stoppedForBudget) await openReconciledWorktree(state, state.draftSha, context);
       return;
     }
-    await openReconciledWorktree(state, state.draftSha);
+    await openReconciledWorktree(state, state.draftSha, context);
     const review = await runReviewer(state, context);
     if (review) return finishReview(state, [review]);
   }, (state) => {
@@ -821,7 +1057,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     });
   });
 
-  async function reviewLens({ lens, state }: LensJob, activity: TurnActivity | undefined) {
+  async function reviewLens({ lens, state }: LensJob, activity: TurnActivity<TurnState> | undefined) {
     if (!state.draftSha) throw new Error("No staged Story to review.");
     const { context, deadline } = createNodeContext(activity, performance.now(), emptyUsage);
     const timer = startWallTimer(deadline, state.budget.maxWallTimeMs);
@@ -834,8 +1070,9 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     }
     worktree.readers++;
     let feedback: ReviewFeedback | undefined;
+    let rescueRef: string | null = null;
     try {
-      await worktree.ready;
+      rescueRef = (await worktree.ready).rescueRef;
       feedback = await runReviewer(state, context, lens);
     } catch (error) {
       if (!activity?.controller.signal.aborted) throw error;
@@ -843,16 +1080,20 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       clearTimeout(timer);
       if (--worktree.readers === 0) readingWorktrees.delete(state.storyRoot);
     }
-    const result: LensResult = { lens, feedback, usage: usageAtBoundary(context), stoppedForBudget: context.stoppedForBudget };
+    const result: LensResult = {
+      lens, feedback, usage: usageAtBoundary(context), stoppedForBudget: context.stoppedForBudget,
+      ...(rescueRef ? { rescueRef } : {}),
+    };
     return new Command({ goto: "independent_review", update: { lensResults: [result] } });
   }
 
-  async function joinReviews(state: typeof GraphState.State, activity: TurnActivity | undefined) {
+  async function joinReviews(state: typeof GraphState.State, activity: TurnActivity<TurnState> | undefined) {
     const started = performance.now();
     const completedLenses = { ...state.completedLenses };
     const usage = { ...state.usage };
     let batchElapsed = 0;
     let stoppedForBudget: BudgetLimit | undefined;
+    let rescueRef = state.rescueRef ?? null;
     for (const result of state.lensResults) {
       if (result.feedback) completedLenses[result.lens] = result.feedback;
       usage.calls += result.usage.calls;
@@ -860,14 +1101,21 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       usage.costUsd += result.usage.costUsd;
       batchElapsed = Math.max(batchElapsed, result.usage.elapsedMs);
       stoppedForBudget ??= result.stoppedForBudget;
+      if (result.rescueRef) rescueRef = result.rescueRef;
     }
     usage.elapsedMs += batchElapsed;
-    const update = { usage, completedLenses, lensResults: null };
+    let update: typeof GraphState.Update = {
+      usage, completedLenses, lensResults: null, ...(rescueRef ? { rescueRef } : {}),
+    };
     const cancel = activity?.controller.signal;
     if (cancel?.aborted) return cancelAt(state, update);
     if (!state.draftSha) throw new Error("No staged Story to finish reviewing.");
     // The fan-in checkpoint can replay independently of its readers.
-    await openReconciledWorktree(state, state.draftSha);
+    const reconciled = await openReconciledWorktree(state, state.draftSha);
+    if (reconciled.rescueRef) {
+      rescueRef = reconciled.rescueRef;
+      update = { ...update, rescueRef };
+    }
     usage.elapsedMs += performance.now() - started;
     if (cancel?.aborted) return cancelAt(state, update);
     if (stoppedForBudget) {
@@ -898,6 +1146,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     return beginReview(input, config);
   }
 
+  const suppressedCallbacks = !checkpointer ? createSuppressedLangGraphCallbacks(options.tracing) : undefined;
   return new StateGraph({ stateSchema: GraphState, input: TurnInput, output: Turn })
     .addNode("intake_and_plan", atBoundary("intake_and_plan", intakeAndPlan, (state, activity) => {
       if (state.pendingAuthorPrompt) return "await_author";
@@ -921,39 +1170,65 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     .addNode("commit_checkpoint", atBoundary("commit_checkpoint", commitCheckpoint, () => "intake_and_plan"),
       { ends: ["await_author", "intake_and_plan", END] })
     .addEdge(START, "intake_and_plan")
-    .compile({ checkpointer })
-    .withConfig({ recursionLimit: TURN_RECURSION_LIMIT });
+    .compile(checkpointer ? { checkpointer } : {})
+    .withConfig({
+      recursionLimit: TURN_RECURSION_LIMIT,
+      ...(suppressedCallbacks ? { callbacks: suppressedCallbacks } : {}),
+    });
+}
+
+export function createStoryGraph(options: StudioGraphOptions) {
+  return compileTurnGraph(options, undefined, new Map());
 }
 
 export class StoryEngine {
   readonly #checkpointer: SqliteSaver;
+  readonly #options: StoryEngineOptions;
   readonly graph: ReturnType<typeof compileTurnGraph>;
   readonly #running = new Set<string>();
   readonly #queues = new Map<string, SteeringQueue>();
-  readonly #activities = new Map<string, TurnActivity>();
+  readonly #activities = new Map<string, TurnActivity<TurnState>>();
 
   constructor(options: StoryEngineOptions) {
+    this.#options = options;
     this.#checkpointer = SqliteSaver.fromConnString(options.checkpointPath);
     this.graph = compileTurnGraph(options, this.#checkpointer, this.#activities);
   }
 
+  #invokeConfig(thread_id: string, checkpoint_id?: string) {
+    const suppressedCallbacks = createSuppressedLangGraphCallbacks(this.#options.tracing);
+    return {
+      configurable: { thread_id, ...(checkpoint_id ? { checkpoint_id } : {}) },
+      durability: "sync" as const,
+      ...(suppressedCallbacks ? { callbacks: suppressedCallbacks } : {}),
+    };
+  }
+
   async #invoke(thread_id: string,
-    input: typeof TurnInput.State | Command<unknown, Partial<typeof GraphState.State>, Destination>,
-    cancel = false): Promise<TurnState> {
+    input: typeof TurnInput.State | Command<unknown, Partial<typeof GraphState.State>, Destination> | null,
+    traceMeta: TracedTurnRequest,
+    cancel = false,
+    checkpoint_id?: string): Promise<TurnState> {
     let queue = this.#queues.get(thread_id);
     if (!queue) {
       queue = new SteeringQueue();
       this.#queues.set(thread_id, queue);
     }
-    const activity = new TurnActivity(queue);
+    const activity = new TurnActivity<TurnState>(queue, traceMeta.kind !== "start");
     if (cancel) activity.controller.abort();
     this.#activities.set(thread_id, activity);
     try {
-      const config = { configurable: { thread_id }, durability: "sync" as const };
-      let state = await this.graph.invoke(input, config);
-      if (activity.controller.signal.aborted && state.pendingAuthorPrompt) {
-        state = await this.graph.invoke(new Command({ resume: true }), config);
-      }
+      const config = this.#invokeConfig(thread_id, checkpoint_id);
+      const state = await traceTurnInvoke(this.#options.tracing, traceMeta, async () => {
+        let current = await this.graph.invoke(input, config);
+        if (activity.controller.signal.aborted && current.pendingAuthorPrompt) {
+          current = await this.graph.invoke(
+            new Command({ resume: true }),
+            this.#invokeConfig(thread_id),
+          );
+        }
+        return current;
+      });
       if (!state.pendingAuthorPrompt) this.#queues.delete(thread_id);
       return state;
     } finally {
@@ -984,8 +1259,21 @@ export class StoryEngine {
       if (existing.next.includes("await_author")) {
         throw new Error("Thread is paused waiting for author input; call resumeTurn.");
       }
+      if (existing.next.length > 0) {
+        throw new Error("Thread has an interrupted Turn; call resumeTurn.");
+      }
       this.#queues.delete(thread_id);
-      return await this.#invoke(thread_id, { turn: { ...parsed, storyRoot } });
+      return await this.#invoke(
+        thread_id,
+        { turn: { ...parsed, storyRoot } },
+        {
+          ownerId: parsed.ownerId,
+          threadId: parsed.threadId,
+          kind: "start",
+          objective: parsed.objective,
+          mode: parsed.mode,
+        },
+      );
     });
   }
 
@@ -1015,32 +1303,48 @@ export class StoryEngine {
       return true;
     }
     if (this.#running.has(key)) return false;
-    return this.#withPausedTurn(key, false, async () => {
-      await this.#invoke(key, new Command({ resume: true }), true);
+    return this.#withResumableTurn(key, undefined, false, async (snapshot) => {
+      if (snapshot.next.includes("await_author")) {
+        if (!snapshot.values?.pendingAuthorPrompt) return false;
+        await this.#invoke(key, new Command({ resume: true }), { ownerId, threadId, kind: "cancel" }, true);
+        return true;
+      }
+      await this.#invoke(key, null, { ownerId, threadId, kind: "cancel" }, true);
       return true;
     });
   }
 
-  async #withPausedTurn<T>(thread_id: string, whenNotPaused: T,
-    run: (prompt: AuthorPrompt | TurnPausePrompt) => Promise<T>): Promise<T> {
+  async #withResumableTurn<T>(
+    thread_id: string,
+    checkpoint_id: string | undefined,
+    whenNotResumable: T,
+    run: (snapshot: Awaited<ReturnType<typeof this.graph.getState>>) => Promise<T>,
+  ): Promise<T> {
     if (this.#running.has(thread_id)) {
       throw new Error("A Turn is already running for this Thread or worktree.");
     }
     this.#running.add(thread_id);
     let storyRoot: string | null = null;
     try {
-      const snapshot = await this.graph.getState({ configurable: { thread_id } });
-      const prompt = snapshot.values?.pendingAuthorPrompt ?? null;
-      if (!snapshot.next.includes("await_author") || !prompt || !snapshot.values?.storyRoot) {
-        return whenNotPaused;
+      const snapshot = await this.graph.getState({
+        configurable: { thread_id, ...(checkpoint_id ? { checkpoint_id } : {}) },
+      });
+      if (checkpoint_id && !snapshot.config?.configurable?.checkpoint_id) {
+        throw new Error(`Checkpoint "${checkpoint_id}" was not found for this Thread.`);
       }
-      storyRoot = await realpath(snapshot.values.storyRoot);
+      const rawStoryRoot =
+        snapshot.values?.storyRoot ??
+        (snapshot.values?.turn as StartTurnInput | undefined)?.storyRoot;
+      if (!snapshot.next.length || !rawStoryRoot) {
+        return whenNotResumable;
+      }
+      storyRoot = await realpath(rawStoryRoot);
       if (this.#running.has(storyRoot)) {
         storyRoot = null;
         throw new Error("A Turn is already running for this Thread or worktree.");
       }
       this.#running.add(storyRoot);
-      return await run(prompt);
+      return await run(snapshot);
     } finally {
       this.#running.delete(thread_id);
       if (storyRoot) this.#running.delete(storyRoot);
@@ -1048,16 +1352,347 @@ export class StoryEngine {
   }
 
   async resumeTurn(input: ResumeTurnInput): Promise<TurnState> {
-    const { ownerId, threadId } = threadKeySchema.parse(input);
+    const { ownerId, threadId, checkpointId } = threadKeySchema.extend({
+      checkpointId: z.string().trim().min(1).optional(),
+    }).parse(input);
     const key = threadCheckpointKey(ownerId, threadId);
-    const result = await this.#withPausedTurn<TurnState | null>(key, null, (prompt) => {
-      const response = prompt.kind === "turn_pause"
-        ? continueTurnSchema.parse(input.response ?? { kind: "continue" })
-        : parseAuthorResponse(prompt, input.response);
-      return this.#invoke(key, new Command({ resume: response }));
+    const result = await this.#withResumableTurn<TurnState | null>(key, checkpointId, null, async (snapshot) => {
+      const traceMeta: TracedTurnRequest = {
+        ownerId,
+        threadId,
+        kind: "resume",
+        ...(checkpointId ? { checkpointId } : {}),
+      };
+      if (snapshot.next.includes("await_author")) {
+        const prompt = snapshot.values?.pendingAuthorPrompt ?? null;
+        if (!prompt) return null;
+        const response = prompt.kind === "turn_pause"
+          ? continueTurnSchema.parse(input.response ?? { kind: "continue" })
+          : parseAuthorResponse(prompt, input.response);
+        let resumeCheckpointId = checkpointId;
+        if (checkpointId) {
+          const latest = await this.graph.getState({ configurable: { thread_id: key } });
+          if (latest.config?.configurable?.checkpoint_id !== checkpointId) {
+            // Forking a superseded await_author checkpoint clears prior __resume__ pending writes.
+            const forked = await this.graph.updateState(snapshot.config, null);
+            resumeCheckpointId = forked.configurable?.checkpoint_id ?? checkpointId;
+          }
+        }
+        return this.#invoke(key, new Command({ resume: response }), traceMeta, false, resumeCheckpointId);
+      }
+      if (input.response !== undefined) {
+        throw new Error("Thread is not waiting for an author response.");
+      }
+      return this.#invoke(key, null, traceMeta, false, checkpointId);
     });
-    if (!result) throw new Error("Thread is not paused waiting for author input.");
+    if (!result) {
+      throw new Error(checkpointId
+        ? `Checkpoint "${checkpointId}" is not resumable.`
+        : "Thread is not paused waiting for author input.");
+    }
     return result;
+  }
+
+  async inspectThread(input: InspectThreadInput): Promise<ThreadInspection | null> {
+    const parsed = threadKeySchema.extend({
+      historyLimit: z.int().positive().optional(),
+    }).parse(input);
+    const key = threadCheckpointKey(parsed.ownerId, parsed.threadId);
+    const config = { configurable: { thread_id: key } };
+    const latest = await this.graph.getState(config);
+    const checkpoints: ThreadCheckpointSummary[] = [];
+    for await (const snapshot of this.graph.getStateHistory(
+      config,
+      parsed.historyLimit ? { limit: parsed.historyLimit } : undefined,
+    )) {
+      const checkpointId = snapshot.config?.configurable?.checkpoint_id;
+      if (!checkpointId) continue;
+      checkpoints.push(summarizeCheckpoint(snapshot, checkpointId));
+    }
+
+    const activity = this.#activities.get(key);
+    let sourceState: TurnState | null = activity?.liveState ?? (latest.values?.commitSha ? latest.values as TurnState : null);
+    if (!sourceState && latest.next.length > 0 && latest.values?.turn) {
+      const pendingTurn = startTurnSchema.parse(latest.values.turn);
+      const storyRoot = await realpath(pendingTurn.storyRoot);
+      const head = await (await openThreadWorktree(storyRoot)).head();
+      sourceState = {
+        ...pendingTurn,
+        storyRoot,
+        ...head,
+        draftSha: null,
+        draftRefs: [],
+        storyHasFoundation: false,
+        plan: [],
+        activeUnits: [],
+        pendingAuthorPrompt: null,
+        authorResponses: [],
+        ...workUnitReset,
+        reviewerFeedback: [],
+        validationFeedback: null,
+        usage: emptyUsage,
+        cancelled: false,
+        rescueRef: null,
+      };
+    }
+    if (!sourceState) return null;
+
+    const liveActivity = this.#activities.get(key);
+    const isActive = this.#running.has(key) || Boolean(liveActivity);
+    const status = resolveThreadStatus(
+      isActive,
+      latest.next,
+      latest.values?.pendingAuthorPrompt,
+      Boolean(latest.values?.cancelled),
+    );
+    const usage = liveActivity?.liveUsage ? liveActivity.liveUsage() : cloneUsage(sourceState.usage);
+    const pendingSteering = liveActivity?.steering.pending() ?? this.#queues.get(key)?.pending() ?? [];
+    return {
+      ownerId: sourceState.ownerId,
+      threadId: sourceState.threadId,
+      status,
+      storyRoot: sourceState.storyRoot,
+      branchRef: sourceState.branchRef,
+      objective: sourceState.objective,
+      mode: sourceState.mode,
+      checkpointId: latest.config?.configurable?.checkpoint_id ?? null,
+      next: [...latest.next],
+      commitSha: sourceState.commitSha,
+      draftSha: sourceState.draftSha ?? null,
+      plan: cloneUnits(sourceState.plan ?? []),
+      activeUnits: cloneUnits(sourceState.activeUnits ?? []),
+      pendingAuthorPrompt: sourceState.pendingAuthorPrompt ? structuredClone(sourceState.pendingAuthorPrompt) : null,
+      reviewerFeedback: (sourceState.reviewerFeedback ?? []).map((review) => ({
+        ...review,
+        blockers: [...review.blockers],
+        suggestions: [...review.suggestions],
+      })),
+      validationFeedback: sourceState.validationFeedback ? structuredClone(sourceState.validationFeedback) : null,
+      usage,
+      budget: { ...(sourceState.budget ?? {}) },
+      cancelled: Boolean(sourceState.cancelled),
+      rescueRef: sourceState.rescueRef ?? null,
+      pauseRequested: liveActivity?.pauseRequested ?? false,
+      pendingSteering,
+      checkpoints,
+    };
+  }
+
+  #buildForkChannelValues(
+    rawValues: Record<string, unknown>,
+    targetThreadId: string,
+    forked: { readonly storyRoot: string; readonly branchRef: string; readonly draftRefs: readonly string[] },
+  ): Record<string, unknown> {
+    const channelValues: Record<string, unknown> = {
+      ...rawValues,
+      threadId: targetThreadId,
+      storyRoot: forked.storyRoot,
+      branchRef: forked.branchRef,
+      draftRefs: forked.draftRefs,
+      writerSessionId: null,
+      rescueRef: null,
+    };
+    if (Array.isArray(channelValues.__pregel_tasks)) {
+      channelValues.__pregel_tasks = channelValues.__pregel_tasks.map((task) => {
+        if (!task || typeof task !== "object" || !("node" in task) || !("args" in task)) return task;
+        const send = task as { node: string; args: unknown };
+        if (!send.args || typeof send.args !== "object" || !("state" in send.args)) return task;
+        const args = send.args as { state?: Record<string, unknown> };
+        if (!args.state || typeof args.state !== "object") return task;
+        return new Send(send.node, {
+          ...args,
+          state: {
+            ...args.state,
+            threadId: targetThreadId,
+            storyRoot: forked.storyRoot,
+            branchRef: forked.branchRef,
+            draftRefs: forked.draftRefs,
+            writerSessionId: null,
+            rescueRef: null,
+          },
+        });
+      });
+    }
+    return channelValues;
+  }
+
+  async #copyForkCheckpoint(
+    targetKey: string,
+    targetThreadId: string,
+    selected: StateSnapshot,
+    sourceTuple: NonNullable<Awaited<ReturnType<SqliteSaver["getTuple"]>>>,
+    forked: { readonly storyRoot: string; readonly branchRef: string; readonly draftRefs: readonly string[] },
+  ): Promise<void> {
+    const forkedCheckpoint = {
+      v: sourceTuple.checkpoint.v,
+      id: sourceTuple.checkpoint.id,
+      ts: sourceTuple.checkpoint.ts,
+      channel_values: this.#buildForkChannelValues(
+        sourceTuple.checkpoint.channel_values ?? {},
+        targetThreadId,
+        forked,
+      ),
+      channel_versions: { ...(sourceTuple.checkpoint.channel_versions ?? {}) },
+      versions_seen: structuredClone(sourceTuple.checkpoint.versions_seen ?? {}),
+    };
+    const savedConfig = await this.#checkpointer.put(
+      { configurable: { thread_id: targetKey, checkpoint_ns: "" } },
+      forkedCheckpoint,
+      {
+        ...(sourceTuple.metadata ?? { source: "fork", step: 0 }),
+        parents: {},
+      },
+    );
+    if (selected.next.includes("await_author") && sourceTuple.pendingWrites?.length) {
+      const writesByTask = new Map<string, [string, unknown][]>();
+      for (const [taskId, channel, value] of sourceTuple.pendingWrites) {
+        if (channel !== "__interrupt__") continue;
+        const list = writesByTask.get(taskId) ?? [];
+        list.push([channel, value]);
+        writesByTask.set(taskId, list);
+      }
+      for (const [taskId, writes] of writesByTask) {
+        await this.#checkpointer.putWrites(savedConfig, writes, taskId);
+      }
+    }
+  }
+
+  async forkThread(input: ForkThreadInput): Promise<ThreadForkResult> {
+    const parsed = forkThreadSchema.parse(input);
+    const sourceKey = threadCheckpointKey(parsed.ownerId, parsed.sourceThreadId);
+    const targetKey = threadCheckpointKey(parsed.ownerId, parsed.targetThreadId);
+    const lockedPath = resolve(parsed.targetStoryRoot);
+    if (this.#running.has(targetKey) || this.#running.has(lockedPath)) {
+      throw new Error("A Turn is already running for this Thread or worktree.");
+    }
+    this.#running.add(targetKey);
+    this.#running.add(lockedPath);
+    let realTargetLock: string | null = null;
+    let forkedSummary: {
+      sourceCheckpointId: string;
+      storyRoot: string;
+      branchRef: string;
+      commitSha: string;
+      draftSha: string | null;
+    };
+    try {
+      const existingTarget = await this.#checkpointer.getTuple({ configurable: { thread_id: targetKey } });
+      if (existingTarget) {
+        throw new Error(`Target Thread "${parsed.targetThreadId}" already exists.`);
+      }
+      const selected = await this.#selectForkCheckpoint(sourceKey, parsed);
+      const selectedCheckpointId = selected.config?.configurable?.checkpoint_id;
+      if (!selectedCheckpointId) {
+        throw new Error(`Checkpoint not found for source Thread "${parsed.sourceThreadId}".`);
+      }
+      const sourceTuple = await this.#checkpointer.getTuple({
+        configurable: { thread_id: sourceKey, checkpoint_id: selectedCheckpointId },
+      });
+      if (!sourceTuple) {
+        throw new Error(`Checkpoint "${selectedCheckpointId}" was not found for source Thread "${parsed.sourceThreadId}".`);
+      }
+      const sourceValues = selected.values as TurnState;
+      const sourceWorktree = await openThreadWorktree(sourceValues.storyRoot);
+      const forked = await sourceWorktree.forkWorktree({
+        targetStoryRoot: parsed.targetStoryRoot,
+        targetBranch: parsed.targetBranch ?? `thread-${parsed.targetThreadId}`,
+        commitSha: sourceValues.commitSha,
+        draftSha: sourceValues.draftSha,
+        targetThreadId: parsed.targetThreadId,
+        draftStep: sourceValues.activeUnits?.[0]?.draftStep ?? (sourceValues.draftSha ? randomUUID() : undefined),
+      });
+      if (forked.storyRoot !== lockedPath) {
+        if (this.#running.has(forked.storyRoot)) {
+          await forked.rollback();
+          throw new Error("A Turn is already running for this Thread or worktree.");
+        }
+        realTargetLock = forked.storyRoot;
+        this.#running.add(realTargetLock);
+      }
+      try {
+        await this.#copyForkCheckpoint(targetKey, parsed.targetThreadId, selected, sourceTuple, forked);
+      } catch (error) {
+        await forked.rollback();
+        throw error;
+      }
+
+      forkedSummary = {
+        sourceCheckpointId: selectedCheckpointId,
+        storyRoot: forked.storyRoot,
+        branchRef: forked.branchRef,
+        commitSha: forked.commitSha,
+        draftSha: forked.draftSha,
+      };
+    } finally {
+      this.#running.delete(targetKey);
+      this.#running.delete(lockedPath);
+      if (realTargetLock) this.#running.delete(realTargetLock);
+    }
+
+    const inspection = await this.inspectThread({ ownerId: parsed.ownerId, threadId: parsed.targetThreadId });
+    if (!inspection) {
+      throw new Error("Forked Thread checkpoint could not be loaded.");
+    }
+    return {
+      ownerId: parsed.ownerId,
+      sourceThreadId: parsed.sourceThreadId,
+      sourceCheckpointId: forkedSummary.sourceCheckpointId,
+      threadId: parsed.targetThreadId,
+      storyRoot: forkedSummary.storyRoot,
+      branchRef: forkedSummary.branchRef,
+      commitSha: forkedSummary.commitSha,
+      draftSha: forkedSummary.draftSha,
+      checkpointId: forkedSummary.sourceCheckpointId,
+      inspection,
+    };
+  }
+
+  async #selectForkCheckpoint(sourceKey: string, selector: z.infer<typeof forkThreadSchema>): Promise<StateSnapshot> {
+    if (selector.checkpointId) {
+      const snapshot = await this.graph.getState({
+        configurable: { thread_id: sourceKey, checkpoint_id: selector.checkpointId },
+      });
+      if (snapshot.config?.configurable?.checkpoint_id !== selector.checkpointId || !snapshot.values?.commitSha) {
+        throw new Error(`Checkpoint "${selector.checkpointId}" was not found for source Thread "${selector.sourceThreadId}".`);
+      }
+      if (selector.commitSha !== undefined && snapshot.values.commitSha !== selector.commitSha) {
+        throw new Error(`Checkpoint "${selector.checkpointId}" does not match commitSha "${selector.commitSha}".`);
+      }
+      if (selector.draftSha !== undefined && (snapshot.values.draftSha ?? null) !== selector.draftSha) {
+        throw new Error(`Checkpoint "${selector.checkpointId}" does not match draftSha "${selector.draftSha}".`);
+      }
+      return snapshot;
+    }
+
+    const candidates: StateSnapshot[] = [];
+    for await (const snapshot of this.graph.getStateHistory({ configurable: { thread_id: sourceKey } })) {
+      if (snapshot.values?.commitSha) {
+        if (selector.commitSha === undefined && selector.draftSha === undefined) {
+          return snapshot;
+        }
+        candidates.push(snapshot);
+      }
+    }
+    if (selector.draftSha !== undefined) {
+      const match = candidates.find(
+        (snapshot) =>
+          (snapshot.values.draftSha ?? null) === selector.draftSha &&
+          (selector.commitSha === undefined || snapshot.values.commitSha === selector.commitSha),
+      );
+      if (match) return match;
+    } else if (selector.commitSha !== undefined) {
+      const cleanAtCommit = candidates.filter(
+        (snapshot) => snapshot.values.commitSha === selector.commitSha && !snapshot.values.draftSha,
+      );
+      const match =
+        cleanAtCommit.find((snapshot) => !snapshot.values.cancelled && snapshot.next.length === 0) ??
+        cleanAtCommit.find((snapshot) => snapshot.next.length === 0) ??
+        cleanAtCommit.find((snapshot) => !snapshot.values.cancelled && snapshot.next.includes("intake_and_plan")) ??
+        cleanAtCommit[0];
+      if (match) return match;
+    }
+
+    throw new Error(`Matching checkpoint not found for source Thread "${selector.sourceThreadId}".`);
   }
 
   close(): void {

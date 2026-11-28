@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
   ACTIVE_NOVELTEA_SKILLS, StoryEngine, runNovelteaNarrative,
-  type PiRunRequest, type PiRunResult, type PiRuntimeProvider, type QuestionSetResponseInput, type UnitDispatch,
+  type PiRunRequest, type PiRunResult, type PiRuntimeProvider, type QuestionSetResponseInput, type ThreadInspection, type UnitDispatch,
 } from "../src/index.js";
 
 function record(type: string, name: string, fields: string, body: string) {
@@ -1935,4 +1935,716 @@ test("the wall-time budget bounds native draft validation and preserves its draf
   });
   assert.equal(resumed.commitSha, paused.draftSha);
   assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("resuming after an unplanned crash with a staged draftSha rescues dirty modified, untracked, and deleted files before resetting", async (t) => {
+  const f = await fixture(t, false, { "characters/extra.md": record("character", "extra", "motivation: Keep the log.\n", "Extra watcher.") });
+  const stagedRuntime = scripted(dispatch("Clarify Mara's watch", undefined, "standard"), async (request) => {
+    await tool(request, "edit", { path: "characters/mara.md", oldText: "watches the harbr.", newText: "watches the northern pier." });
+  }, async () => {
+    throw new Error("Simulated reviewer crash");
+  });
+
+  let stagedDraftSha = "";
+  const crashedEngine = new StoryEngine({ ...f, runtime: stagedRuntime, roles });
+  try {
+    await assert.rejects(
+      crashedEngine.startTurn({ ...turn, storyRoot: f.storyRoot, objective: "Clarify Mara's watch" }),
+      /Simulated reviewer crash/,
+    );
+    const snapshot = await crashedEngine.graph.getState({ configurable: { thread_id: JSON.stringify([turn.ownerId, turn.threadId]) } });
+    assert.deepEqual(snapshot.next, ["independent_review"]);
+    assert.ok(snapshot.values.draftSha);
+    stagedDraftSha = snapshot.values.draftSha;
+    await assert.rejects(
+      crashedEngine.startTurn({ ...turn, storyRoot: f.storyRoot, objective: "Clarify Mara's watch" }),
+      /interrupted Turn/,
+    );
+  } finally {
+    crashedEngine.close();
+  }
+
+  // Simulate dirty files left behind by an unplanned crash after draftSha was staged.
+  await writeFile(join(f.storyRoot, "characters/mara.md"), mara.replace("harbr", "uncommitted crash edit"));
+  await writeFile(join(f.storyRoot, "characters/crash-note.md"), "Orphaned crash draft\n");
+  await unlink(join(f.storyRoot, "characters/extra.md"));
+
+  const resumedRuntime = scripted(async (request) => {
+    assert.equal(request.role, "reviewer");
+    assert.equal(f.git("status", "--porcelain"), "M  characters/mara.md");
+    assert.match(await readFile(join(f.storyRoot, "characters/mara.md"), "utf8"), /northern pier/);
+    assert.ok(await readFile(join(f.storyRoot, "characters/extra.md"), "utf8"));
+    await assert.rejects(readFile(join(f.storyRoot, "characters/crash-note.md"), "utf8"));
+    await passReview(request);
+  }, complete);
+
+  const reopened = new StoryEngine({ ...f, runtime: resumedRuntime, roles });
+  t.after(() => reopened.close());
+  const finalState = await reopened.resumeTurn(turn);
+
+  assert.equal(finalState.commitSha, stagedDraftSha);
+  assert.equal(finalState.draftSha, null);
+  assert.match(finalState.rescueRef ?? "", new RegExp(`^refs/noveltea/rescue/${turn.threadId}/`));
+  assert.equal(f.git("rev-parse", `${finalState.rescueRef}^`), stagedDraftSha);
+  assert.match(f.git("show", `${finalState.rescueRef}:characters/mara.md`), /uncommitted crash edit/);
+  assert.equal(f.git("show", `${finalState.rescueRef}:characters/crash-note.md`), "Orphaned crash draft");
+  assert.ok(!f.git("ls-tree", "-r", "--name-only", finalState.rescueRef!).split("\n").includes("characters/extra.md"));
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("rewinding to an earlier mid-review checkpoint reconciles HEAD and worktree to its draftSha and commits cleanly", async (t) => {
+  const f = await fixture(t);
+  const runtime = scripted(
+    async (request) => {
+      await tool(request, "dispatch_units", {
+        units: [
+          { objective: "Unit 1", skills: ["nt-character-development"], review: "standard" },
+          { objective: "Unit 2", skills: ["nt-character-development"], review: "trivial" },
+        ],
+      });
+    },
+    async (request) => {
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor draft one" });
+    },
+    passReview,
+    async (request) => {
+      await dispatch("Unit 2", undefined, "trivial")(request);
+    },
+    async (request) => {
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbor draft one", newText: "harbor final two" });
+    },
+    complete,
+  );
+
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const completed = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective: "Two units" });
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "2");
+  assert.match(f.git("show", "HEAD:characters/mara.md"), /harbor final two/);
+
+  const config = { configurable: { thread_id: JSON.stringify([turn.ownerId, turn.threadId]) } };
+  let midReviewCheckpointId = "";
+  let historicalDraftSha = "";
+  for await (const snapshot of engine.graph.getStateHistory(config)) {
+    if (snapshot.next.includes("independent_review") && snapshot.values.draftSha) {
+      midReviewCheckpointId = snapshot.config.configurable?.checkpoint_id ?? "";
+      historicalDraftSha = snapshot.values.draftSha;
+      break;
+    }
+  }
+  assert.ok(midReviewCheckpointId);
+  assert.ok(historicalDraftSha);
+
+  // Leave unexpected dirty edits before rewinding to confirm they are rescued without blocking rewind.
+  await writeFile(join(f.storyRoot, "characters/stale-dirty.md"), "Dirty edit on C2\n");
+
+  const rewoundRuntime = scripted(
+    async (request) => {
+      assert.equal(request.role, "reviewer");
+      assert.equal(f.git("rev-parse", "HEAD"), f.base);
+      assert.match(await readFile(join(f.storyRoot, "characters/mara.md"), "utf8"), /harbor draft one/);
+      assert.doesNotMatch(await readFile(join(f.storyRoot, "characters/mara.md"), "utf8"), /harbor final two/);
+      await assert.rejects(readFile(join(f.storyRoot, "characters/stale-dirty.md"), "utf8"));
+      await tool(request, "submit_review", {
+        verdict: "revise",
+        summary: "Adjust after rewind",
+        blockers: ["Change to western pier."],
+        suggestions: [],
+      });
+    },
+    async (request) => {
+      assert.equal(request.role, "author");
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbor draft one", newText: "western pier" });
+    },
+    passReview,
+    complete,
+  );
+
+  const rewindEngine = new StoryEngine({ ...f, runtime: rewoundRuntime, roles });
+  t.after(() => rewindEngine.close());
+  const rewoundState = await rewindEngine.resumeTurn({
+    ...turn,
+    checkpointId: midReviewCheckpointId,
+  });
+
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  assert.notEqual(rewoundState.commitSha, completed.commitSha);
+  assert.match(f.git("show", `${rewoundState.commitSha}:characters/mara.md`), /western pier/);
+  assert.match(rewoundState.rescueRef ?? "", new RegExp(`^refs/noveltea/rescue/${turn.threadId}/`));
+  assert.equal(f.git("rev-parse", `${rewoundState.rescueRef}^`), completed.commitSha);
+  assert.equal(f.git("show", `${rewoundState.rescueRef}:characters/stale-dirty.md`), "Dirty edit on C2");
+  assert.equal(f.git("status", "--porcelain"), "");
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
+});
+
+test("inspectThread reports live active, paused, and completed Turn state across restarts", async (t) => {
+  const f = await fixture(t, true);
+  let activeInspection: ThreadInspection | null = null;
+  let pausedInspection: ThreadInspection | null = null;
+  const objective = "Adjust Mara and the harbor setting";
+
+  const runtime = scripted(
+    dispatch(objective, undefined, "standard"),
+    async (request) => {
+      assert.equal(request.role, "author");
+      engine.queueSteering({ ...turn, message: "Keep Mara on the quay." });
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "quay" });
+      await changeProtectedSetting(request);
+      activeInspection = await engine.inspectThread(turn);
+    },
+  );
+
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  assert.equal(await engine.inspectThread(turn), null);
+  try {
+    const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective });
+    const duringRun = activeInspection as ThreadInspection | null;
+    assert.ok(duringRun);
+    assert.equal(duringRun.status, "active");
+    assert.equal(duringRun.commitSha, f.base);
+    assert.equal(duringRun.pendingAuthorPrompt, null);
+    assert.equal(duringRun.plan.length, 1);
+    assert.equal(duringRun.plan[0]?.status, "pending");
+    assert.equal(duringRun.pendingSteering.length, 1);
+    assert.equal(duringRun.pendingSteering[0]?.message, "Keep Mara on the quay.");
+    assert.ok(duringRun.usage.calls >= 1);
+    assert.ok(duringRun.checkpoints.length >= 1);
+
+    pausedInspection = await engine.inspectThread(turn);
+    assert.ok(pausedInspection);
+    assert.equal(pausedInspection.status, "paused");
+    assert.equal(pausedInspection.commitSha, f.base);
+    assert.equal(pausedInspection.draftSha, paused.draftSha);
+    assert.equal(pausedInspection.pendingAuthorPrompt?.kind, "protected_canon_approval");
+    assert.equal(pausedInspection.pendingSteering.length, 1);
+    assert.equal(pausedInspection.usage.calls, 2);
+  } finally {
+    engine.close();
+  }
+
+  const reopened = new StoryEngine({ ...f, runtime: scripted(passReview, complete), roles });
+  t.after(() => reopened.close());
+  const persistedPaused = await reopened.inspectThread(turn);
+  assert.ok(persistedPaused);
+  assert.equal(persistedPaused.status, "paused");
+  assert.equal(persistedPaused.draftSha, pausedInspection?.draftSha);
+  assert.equal(persistedPaused.pendingAuthorPrompt?.kind, "protected_canon_approval");
+  assert.ok(persistedPaused.checkpoints.some((cp) => cp.next.includes("await_author")));
+
+  const finished = await reopened.resumeTurn({
+    ...turn,
+    response: {
+      kind: "protected_canon_approval",
+      decision: "approve",
+      draftSha: persistedPaused.draftSha!,
+    },
+  });
+  const completedInspection = await reopened.inspectThread(turn);
+  assert.ok(completedInspection);
+  assert.equal(completedInspection.status, "completed");
+  assert.equal(completedInspection.commitSha, finished.commitSha);
+  assert.equal(completedInspection.draftSha, null);
+  assert.equal(completedInspection.pendingAuthorPrompt, null);
+  assert.equal(completedInspection.plan[0]?.status, "committed");
+  assert.equal(completedInspection.usage.calls, 4);
+  assert.ok(completedInspection.checkpoints.length >= persistedPaused.checkpoints.length);
+});
+
+test("forkThread forks from historical draftSha, approval pause, and commitSha without mutating the source Thread", async (t) => {
+  const f = await fixture(t, true);
+  const forkBase = await mkdtemp(join(tmpdir(), "studio-fork-"));
+  t.after(() => rm(forkBase, { recursive: true, force: true }));
+
+  const engine = new StoryEngine({
+    ...f,
+    roles,
+    runtime: scripted(
+      dispatch("Turn 1: revise Mara and setting", undefined, "standard"),
+      async (request) => {
+        await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "misty pier" });
+        await changeProtectedSetting(request);
+      },
+      passReview,
+      complete,
+    ),
+  });
+  t.after(() => engine.close());
+
+  const turn1Paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective: "Turn 1: revise Mara and setting" });
+  assert.equal(turn1Paused.pendingAuthorPrompt?.kind, "protected_canon_approval");
+  const historicalDraftSha = turn1Paused.draftSha!;
+  const turn1Done = await engine.resumeTurn({
+    ...turn,
+    response: { kind: "protected_canon_approval", decision: "approve", draftSha: historicalDraftSha },
+  });
+  const c1 = turn1Done.commitSha;
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+
+  const engine2 = new StoryEngine({
+    ...f,
+    roles,
+    runtime: scripted(
+      dispatch("Turn 2: follow-up edit", undefined, "trivial"),
+      async (request) => {
+        await tool(request, "edit", { path: "characters/mara.md", oldText: "misty pier", newText: "sunlit quay" });
+      },
+      complete,
+    ),
+  });
+  t.after(() => engine2.close());
+  const turn2Done = await engine2.startTurn({ ...turn, storyRoot: f.storyRoot, objective: "Turn 2: follow-up edit" });
+  const c2 = turn2Done.commitSha;
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "2");
+
+  const inspectedSource = await engine2.inspectThread(turn);
+  assert.ok(inspectedSource);
+  const reviewCheckpoint = inspectedSource.checkpoints.find(
+    (cp) => cp.next.includes("independent_review") && cp.draftSha === historicalDraftSha,
+  );
+  const approvalCheckpoint = inspectedSource.checkpoints.find(
+    (cp) => cp.next.includes("await_author") && cp.pendingAuthorPrompt?.kind === "protected_canon_approval",
+  );
+  assert.ok(reviewCheckpoint);
+  assert.ok(approvalCheckpoint);
+
+  // 1. Fork from historical mid-review draftSha
+  const reviewForkRoot = join(forkBase, "fork-review");
+  const reviewForkEngine = new StoryEngine({
+    ...f,
+    roles,
+    runtime: scripted(
+      async (request) => {
+        assert.equal(request.role, "reviewer");
+        await tool(request, "submit_review", {
+          verdict: "revise",
+          summary: "Fork chooses storm breakwater",
+          blockers: ["Use storm breakwater instead of misty pier."],
+          suggestions: [],
+        });
+      },
+      async (request) => {
+        assert.equal(request.role, "author");
+        await tool(request, "edit", { path: "characters/mara.md", oldText: "misty pier", newText: "storm breakwater" });
+      },
+      passReview,
+      complete,
+    ),
+  });
+  t.after(() => reviewForkEngine.close());
+
+  const reviewFork = await reviewForkEngine.forkThread({
+    ownerId: turn.ownerId,
+    sourceThreadId: turn.threadId,
+    targetThreadId: "fork-review",
+    targetStoryRoot: reviewForkRoot,
+    targetBranch: "fork-review-branch",
+    checkpointId: reviewCheckpoint.checkpointId,
+  });
+  assert.equal(reviewFork.commitSha, f.base);
+  assert.equal(reviewFork.draftSha, historicalDraftSha);
+  assert.equal(reviewFork.branchRef, "refs/heads/fork-review-branch");
+  assert.equal(await readFile(join(reviewFork.storyRoot, "characters/mara.md"), "utf8"), mara.replace("harbr", "misty pier"));
+  assert.match(await readFile(join(reviewFork.storyRoot, "creative-direction/harbor.md"), "utf8"), /Set in the mountains/);
+  assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: reviewFork.storyRoot, encoding: "utf8" }).trim(), f.base);
+
+  const reviewForkPaused = await reviewForkEngine.resumeTurn({
+    ownerId: turn.ownerId,
+    threadId: "fork-review",
+  });
+  assert.equal(reviewForkPaused.pendingAuthorPrompt?.kind, "protected_canon_approval");
+  const reviewForkDone = await reviewForkEngine.resumeTurn({
+    ownerId: turn.ownerId,
+    threadId: "fork-review",
+    response: {
+      kind: "protected_canon_approval",
+      decision: "approve",
+      draftSha: reviewForkPaused.draftSha!,
+    },
+  });
+  assert.equal(reviewForkDone.pendingAuthorPrompt, null);
+  assert.match(await readFile(join(reviewFork.storyRoot, "characters/mara.md"), "utf8"), /storm breakwater/);
+  assert.equal(execFileSync("git", ["rev-list", "--count", `${f.base}..HEAD`], { cwd: reviewFork.storyRoot, encoding: "utf8" }).trim(), "1");
+
+  // 2. Fork from historical Protected canon approval pause by draftSha
+  const approvalForkRoot = join(forkBase, "fork-approval");
+  const approvalForkEngine = new StoryEngine({
+    ...f,
+    roles,
+    runtime: scripted(complete),
+  });
+  t.after(() => approvalForkEngine.close());
+  const approvalFork = await approvalForkEngine.forkThread({
+    ownerId: turn.ownerId,
+    sourceThreadId: turn.threadId,
+    targetThreadId: "fork-approval",
+    targetStoryRoot: approvalForkRoot,
+    checkpointId: approvalCheckpoint.checkpointId,
+  });
+  assert.equal(approvalFork.inspection.status, "paused");
+  assert.equal(approvalFork.inspection.pendingAuthorPrompt?.kind, "protected_canon_approval");
+  assert.equal(approvalFork.draftSha, historicalDraftSha);
+  const rejectedFork = await approvalForkEngine.resumeTurn({
+    ownerId: turn.ownerId,
+    threadId: "fork-approval",
+    response: {
+      kind: "protected_canon_approval",
+      decision: "reject",
+      draftSha: historicalDraftSha,
+      feedback: "Keep harbor protected.",
+    },
+  });
+  assert.equal(rejectedFork.commitSha, f.base);
+  assert.equal(rejectedFork.draftSha, null);
+  assert.match(await readFile(join(approvalFork.storyRoot, "creative-direction/harbor.md"), "utf8"), /Set on the harbor/);
+
+  // 3. Fork from historical commitSha C1 and evolve independently
+  const commitForkRoot = join(forkBase, "fork-commit");
+  const commitForkEngine = new StoryEngine({
+    ...f,
+    roles,
+    runtime: scripted(
+      dispatch("Independent fork Turn", undefined, "trivial"),
+      async (request) => {
+        await tool(request, "edit", { path: "characters/mara.md", oldText: "misty pier", newText: "candlelit quay" });
+      },
+      complete,
+    ),
+  });
+  t.after(() => commitForkEngine.close());
+  const commitFork = await commitForkEngine.forkThread({
+    ownerId: turn.ownerId,
+    sourceThreadId: turn.threadId,
+    targetThreadId: "fork-commit",
+    targetStoryRoot: commitForkRoot,
+    commitSha: c1,
+  });
+  assert.equal(commitFork.commitSha, c1);
+  assert.equal(commitFork.draftSha, null);
+  assert.equal(commitFork.inspection.status, "completed");
+  assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: commitFork.storyRoot, encoding: "utf8" }).trim(), "");
+  assert.match(await readFile(join(commitFork.storyRoot, "characters/mara.md"), "utf8"), /misty pier/);
+
+  const evolvedFork = await commitForkEngine.startTurn({
+    ownerId: turn.ownerId,
+    threadId: "fork-commit",
+    storyRoot: commitFork.storyRoot,
+    objective: "Independent fork Turn",
+  });
+  assert.match(await readFile(join(commitFork.storyRoot, "characters/mara.md"), "utf8"), /candlelit quay/);
+  assert.notEqual(evolvedFork.commitSha, c2);
+
+  // Verify source Thread history, branch, and bytes remain untouched at C2
+  assert.equal(f.git("rev-parse", "HEAD"), c2);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "2");
+  assert.equal(f.git("status", "--porcelain"), "");
+  assert.match(await readFile(join(f.storyRoot, "characters/mara.md"), "utf8"), /sunlit quay/);
+  const sourceAfter = await engine2.inspectThread(turn);
+  assert.equal(sourceAfter?.commitSha, c2);
+  assert.equal(sourceAfter?.checkpoints.length, inspectedSource.checkpoints.length);
+
+  // Guardrails
+  await assert.rejects(
+    commitForkEngine.forkThread({
+      ownerId: turn.ownerId,
+      sourceThreadId: turn.threadId,
+      targetThreadId: turn.threadId,
+      targetStoryRoot: join(forkBase, "bad-1"),
+    }),
+    /targetThreadId/,
+  );
+  await assert.rejects(
+    commitForkEngine.forkThread({
+      ownerId: turn.ownerId,
+      sourceThreadId: turn.threadId,
+      targetThreadId: "fork-commit",
+      targetStoryRoot: join(forkBase, "bad-2"),
+    }),
+    /already exists/,
+  );
+  await assert.rejects(
+    commitForkEngine.forkThread({
+      ownerId: turn.ownerId,
+      sourceThreadId: turn.threadId,
+      targetThreadId: "fork-bad-branch",
+      targetStoryRoot: join(forkBase, "bad-3"),
+      targetBranch: "fork-review-branch",
+    }),
+    /already exists/,
+  );
+  await assert.rejects(
+    commitForkEngine.forkThread({
+      ownerId: turn.ownerId,
+      sourceThreadId: turn.threadId,
+      targetThreadId: "fork-missing-sha",
+      targetStoryRoot: join(forkBase, "bad-4"),
+      commitSha: "0".repeat(40),
+    }),
+    /not found/i,
+  );
+});
+
+test("resumeTurn rewinds cleanly to a superseded await_author checkpoint with an alternate response", async (t) => {
+  const f = await fixture(t);
+  const runtime = scripted(
+    async (request) => {
+      assert.equal(request.role, "planner");
+      await tool(request, "ask_author", {
+        summary: "Choose Mara's signal",
+        questions: [{ id: "q1", prompt: "What signal does Mara use?", allowFreeText: true }],
+      });
+    },
+    dispatch("Edit with lantern", undefined, "trivial"),
+    async (request) => {
+      assert.equal(request.role, "author");
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor by lantern" });
+    },
+    complete,
+    async (request) => {
+      assert.equal(request.role, "planner");
+      assert.match(request.prompt, /foghorn/);
+      assert.doesNotMatch(request.prompt, /lantern/);
+      await dispatch("Edit with foghorn", undefined, "trivial")(request);
+    },
+    async (request) => {
+      assert.equal(request.role, "author");
+      assert.equal(f.git("rev-parse", "HEAD"), f.base);
+      assert.match(await readFile(join(f.storyRoot, "characters/mara.md"), "utf8"), /harbr/);
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor by foghorn" });
+    },
+    complete,
+  );
+
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(paused.pendingAuthorPrompt?.kind, "question_set");
+  const inspection = await engine.inspectThread(turn);
+  const pausedCheckpointId = inspection?.checkpoints.find((c) => c.next.includes("await_author"))?.checkpointId;
+  assert.ok(pausedCheckpointId);
+
+  const firstCompleted = await engine.resumeTurn({
+    ...turn,
+    response: { kind: "question_set", answers: [{ kind: "free_text", questionId: "q1", text: "lantern" }] },
+  });
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  assert.match(f.git("show", `${firstCompleted.commitSha}:characters/mara.md`), /harbor by lantern/);
+
+  const rewound = await engine.resumeTurn({
+    ...turn,
+    checkpointId: pausedCheckpointId,
+    response: { kind: "question_set", answers: [{ kind: "free_text", questionId: "q1", text: "foghorn" }] },
+  });
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  assert.notEqual(rewound.commitSha, firstCompleted.commitSha);
+  const finalMara = f.git("show", `${rewound.commitSha}:characters/mara.md`);
+  assert.match(finalMara, /harbor by foghorn/);
+  assert.doesNotMatch(finalMara, /lantern/);
+});
+
+test("Turn-1 intake_and_plan crash recovers via inspectThread and resumeTurn with rescue, plus cancelled historyLimit", async (t) => {
+  const f = await fixture(t);
+  let calls = 0;
+  const crashingEngine = new StoryEngine({
+    ...f,
+    runtime: {
+      async run() {
+        calls++;
+        throw new Error("Simulated planner outage on Turn 1");
+      },
+    },
+    roles,
+  });
+  await assert.rejects(
+    crashingEngine.startTurn({ ...turn, storyRoot: f.storyRoot }),
+    /Simulated planner outage/,
+  );
+  assert.equal(calls, 1);
+
+  const interrupted = await crashingEngine.inspectThread(turn);
+  assert.ok(interrupted);
+  assert.equal(interrupted.status, "interrupted");
+  assert.equal(interrupted.commitSha, f.base);
+  assert.ok(interrupted.next.includes("intake_and_plan"));
+  crashingEngine.close();
+
+  // Leave unexpected dirty edits after the Turn-1 intake crash; resumeTurn must rescue them cleanly.
+  await writeFile(join(f.storyRoot, "characters/mara.md"), mara.replace("harbr", "crashed draft"));
+
+  const recoveredRuntime = scripted(
+    dispatch("Edit cleanly after Turn-1 recovery", undefined, "trivial"),
+    async (request) => {
+      assert.equal(request.role, "author");
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor recovered" });
+    },
+    complete,
+  );
+  const recoveredEngine = new StoryEngine({ ...f, runtime: recoveredRuntime, roles });
+  t.after(() => recoveredEngine.close());
+  const finished = await recoveredEngine.resumeTurn(turn);
+  assert.match(finished.rescueRef ?? "", new RegExp(`^refs/noveltea/rescue/${turn.threadId}/`));
+  assert.match(await readFile(join(f.storyRoot, "characters/mara.md"), "utf8"), /harbor recovered/);
+  assert.equal(f.git("show", `${finished.rescueRef}:characters/mara.md`), mara.replace("harbr", "crashed draft").trimEnd());
+
+  // Check cancelled status and historyLimit in inspectThread
+  const cancelTurnObj = { ...turn, threadId: "cancelled-inspect" };
+  const cancelEngine = new StoryEngine({
+    ...f,
+    runtime: scripted(
+      async (request) => {
+        assert.equal(request.role, "planner");
+        await tool(request, "ask_author", {
+          summary: "Cancel me",
+          questions: [{ id: "q1", prompt: "Proceed?", allowFreeText: true }],
+        });
+      },
+    ),
+    roles,
+  });
+  t.after(() => cancelEngine.close());
+  await cancelEngine.startTurn({ ...cancelTurnObj, storyRoot: f.storyRoot });
+  assert.equal(await cancelEngine.cancelTurn(cancelTurnObj), true);
+  const cancelledInspection = await cancelEngine.inspectThread({ ...cancelTurnObj, historyLimit: 1 });
+  assert.ok(cancelledInspection);
+  assert.equal(cancelledInspection.status, "cancelled");
+  assert.equal(cancelledInspection.cancelled, true);
+  assert.equal(cancelledInspection.checkpoints.length, 1);
+});
+
+test("forkThread resets writerSessionId, skips cancelled/dirty commits on commitSha selection, and stages draft ref with empty activeUnits", async (t) => {
+  const f = await fixture(t);
+  let capturedWriterSession: string | null = null;
+  let capturedForkedSession: string | null = null;
+
+  const runtime = scripted(
+    dispatch("Unit 1", undefined, "trivial"),
+    async (request) => {
+      assert.equal(request.role, "author");
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "beacon one" });
+    },
+    complete,
+  );
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  const c1 = (await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective: "Turn 1" })).commitSha;
+  engine.close();
+
+  // Start Turn 2 on C1 and pause during ask_author after author already staged a draftSha (empty activeUnits).
+  const turn2Runtime = scripted(
+    dispatch("Unit 2 pause ask", undefined, "standard"),
+    async (request) => {
+      assert.equal(request.role, "author");
+      capturedWriterSession = request.sessionId;
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "beacon one", newText: "beacon two draft" });
+    },
+    async (request) => {
+      assert.equal(request.role, "reviewer");
+      await tool(request, "submit_review", {
+        verdict: "revise",
+        summary: "Adjust",
+        blockers: ["Blocker 1"],
+        suggestions: [],
+      });
+    },
+    async (request) => {
+      assert.equal(request.role, "author");
+      assert.equal(request.sessionId, capturedWriterSession);
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "beacon two draft", newText: "beacon two r2" });
+    },
+    async (request) => {
+      assert.equal(request.role, "reviewer");
+      await tool(request, "submit_review", {
+        verdict: "revise",
+        summary: "Adjust again",
+        blockers: ["Blocker 2"],
+        suggestions: [],
+      });
+    },
+    async (request) => {
+      assert.equal(request.role, "author");
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "beacon two r2", newText: "beacon two r3" });
+    },
+    async (request) => {
+      assert.equal(request.role, "reviewer");
+      await tool(request, "submit_review", {
+        verdict: "revise",
+        summary: "Escalate",
+        blockers: ["Blocker 3"],
+        suggestions: [],
+      });
+    },
+  );
+  const engine2 = new StoryEngine({ ...f, runtime: turn2Runtime, roles });
+  const pausedEsc = await engine2.startTurn({ ...turn, storyRoot: f.storyRoot, objective: "Turn 2" });
+  assert.equal(pausedEsc.pendingAuthorPrompt?.kind, "editorial_escalation");
+  const pausedDraftSha = pausedEsc.draftSha!;
+
+  // Cancel Turn 2 while commitSha is still C1.
+  assert.equal(await engine2.cancelTurn(turn), true);
+  engine2.close();
+
+  // Verify forkThread({ commitSha: c1 }) prefers Turn 1's completed C1 over Turn 2's cancelled C1 or dirty draft.
+  const forkBase = await mkdtemp(join(tmpdir(), "studio-fork-edge-"));
+  t.after(() => rm(forkBase, { recursive: true, force: true }));
+  const commitEngine = new StoryEngine({ ...f, runtime: scripted(), roles });
+  t.after(() => commitEngine.close());
+  const c1Fork = await commitEngine.forkThread({
+    ownerId: turn.ownerId,
+    sourceThreadId: turn.threadId,
+    targetThreadId: "fork-c1-clean",
+    targetStoryRoot: join(forkBase, "c1-clean"),
+    commitSha: c1,
+  });
+  assert.equal(c1Fork.inspection.status, "completed");
+  assert.equal(c1Fork.draftSha, null);
+
+  // Fork the paused editorial_escalation checkpoint and verify steer allocates a fresh writerSessionId.
+  const sourceInspected = await commitEngine.inspectThread(turn);
+  const escCheckpoint = sourceInspected?.checkpoints.find(
+    (c) => c.pendingAuthorPrompt?.kind === "editorial_escalation" && c.draftSha === pausedDraftSha,
+  );
+  assert.ok(escCheckpoint);
+  const escForkRoot = join(forkBase, "esc-fork");
+  const escEngine = new StoryEngine({
+    ...f,
+    runtime: scripted(
+      async (request) => {
+        assert.equal(request.role, "author");
+        capturedForkedSession = request.sessionId;
+        await tool(request, "edit", { path: "characters/mara.md", oldText: "beacon two r3", newText: "beacon forked steer" });
+      },
+      passReview,
+      complete,
+    ),
+    roles,
+  });
+  t.after(() => escEngine.close());
+  await escEngine.forkThread({
+    ownerId: turn.ownerId,
+    sourceThreadId: turn.threadId,
+    targetThreadId: "fork-esc",
+    targetStoryRoot: escForkRoot,
+    checkpointId: escCheckpoint.checkpointId,
+  });
+  await escEngine.resumeTurn({
+    ownerId: turn.ownerId,
+    threadId: "fork-esc",
+    response: { kind: "editorial_escalation", draftSha: pausedDraftSha, decision: "steer", feedback: "Try beacon forked" },
+  });
+  assert.ok(capturedWriterSession && capturedForkedSession);
+  assert.notEqual(capturedForkedSession, capturedWriterSession);
+
+  // Target path already exists should fail fast without corrupting refs.
+  const existingPath = join(forkBase, "existing");
+  await mkdir(existingPath, { recursive: true });
+  await assert.rejects(
+    escEngine.forkThread({
+      ownerId: turn.ownerId,
+      sourceThreadId: turn.threadId,
+      targetThreadId: "fork-existing-path",
+      targetStoryRoot: existingPath,
+      commitSha: c1,
+    }),
+    /already exists/i,
+  );
 });
