@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Annotation, Command, END, interrupt, START, StateGraph, type LangGraphRunnableConfig } from "@langchain/langgraph";
+import { Annotation, Command, END, interrupt, Send, START, StateGraph, type LangGraphRunnableConfig } from "@langchain/langgraph";
 import { SqliteSaver } from "@langchain/langgraph-checkpoint-sqlite";
 import { z } from "zod";
 import {
@@ -15,6 +15,7 @@ import {
   type QuestionSetPrompt,
 } from "./author-prompt.js";
 import { readDraftValidation, type ValidationFeedback } from "./draft-validation.js";
+import { createSubmitReviewTool, FINAL_REVIEW_LENSES, type ReviewFeedback, type ReviewLens } from "./editorial-review.js";
 import {
   inspectFoundationRecord,
   inspectValidationSummary,
@@ -49,27 +50,29 @@ const startTurnSchema = threadKeySchema.extend({
 const unitSchema = z.object({
   objective: z.string().trim().min(1),
   skills: z.array(z.enum(ACTIVE_NOVELTEA_SKILLS)),
+  review: z.enum(["trivial", "standard", "final"]).optional(),
   milestone: z.object({
     id: z.string().trim().regex(/^milestone\.[a-z0-9-]+$/),
     stage: z.enum(["foundation", "architecture", "interactive", "composition", "review"]),
   }).optional(),
 });
 const MAX_VALIDATION_RETRIES = 3;
+const MAX_REVIEW_ROUNDS = 3;
 // A Turn can run several Work units and their full repair loops in one invocation.
 const TURN_RECURSION_LIMIT = 100;
 const workUnitReset = {
   writerSessionId: null,
   validationRetryCount: 0,
+  reviewRound: 0,
   approvedProtectedDraftSha: null,
   approvedFoundationDraftSha: null,
 };
 export type UnitDispatch = z.infer<typeof unitSchema>;
 export type PlanUnit = UnitDispatch & { status: "pending" | "committed" };
-export type { AuthorExchange, AuthorPrompt, AuthorResponse, AuthorResponseInput };
-export interface ReviewFeedback {
-  summary: string;
-  blockers: string[];
-  suggestions: string[];
+export type { AuthorExchange, AuthorPrompt, AuthorResponse, AuthorResponseInput, ReviewFeedback };
+
+function needsEditorialReview(unit: UnitDispatch | undefined) {
+  return !!unit && (unit.review !== "trivial" || !!unit.milestone || unit.skills.includes("nt-story-architecture"));
 }
 
 const continueTurnSchema = z.strictObject({ kind: z.literal("continue"), budget: turnBudgetSchema.optional() });
@@ -78,8 +81,23 @@ export interface ResumeTurnInput extends ThreadKey {
   readonly response?: AuthorResponseInput | z.input<typeof continueTurnSchema>;
 }
 
-type WorkNode = "intake_and_plan" | "author_unit" | "merge_and_validate" | "commit_checkpoint";
+type WorkNode = "intake_and_plan" | "author_unit" | "merge_and_validate" | "independent_review" | "commit_checkpoint";
 type Destination = WorkNode | "await_author" | typeof END;
+
+const finalReviewLenses = Object.keys(FINAL_REVIEW_LENSES) as ReviewLens[];
+const emptyUsage: TurnUsage = { calls: 0, tokens: 0, costUsd: 0, elapsedMs: 0 };
+
+interface LensJob {
+  state: TurnState;
+  lens: ReviewLens;
+}
+
+export interface LensResult {
+  lens: ReviewLens;
+  feedback?: ReviewFeedback;
+  usage: TurnUsage;
+  stoppedForBudget?: BudgetLimit;
+}
 
 interface NodeContext {
   readonly activity?: TurnActivity;
@@ -92,6 +110,24 @@ interface NodeContext {
 
 function usageAtBoundary(context: NodeContext): TurnUsage {
   return { ...context.usage, elapsedMs: context.usage.elapsedMs + performance.now() - context.started };
+}
+
+function createNodeContext(activity: TurnActivity | undefined, started: number, usage: TurnUsage) {
+  const deadline = new AbortController();
+  const cancel = activity?.controller.signal;
+  const context: NodeContext = {
+    activity, started, usage: { ...usage, costUsd: usage.costUsd ?? 0 },
+    wallDeadline: deadline.signal,
+    signal: cancel ? AbortSignal.any([cancel, deadline.signal]) : deadline.signal,
+  };
+  return { context, deadline };
+}
+
+function startWallTimer(deadline: AbortController, wallTime: number | undefined) {
+  // Longer ceilings still apply at boundaries due to Node's signed 32-bit timer delay.
+  return wallTime !== undefined && wallTime <= 2_147_483_647
+    ? setTimeout(() => deadline.abort(), Math.ceil(wallTime))
+    : undefined;
 }
 
 const Turn = Annotation.Root({
@@ -129,6 +165,11 @@ export type StartTurnInput = z.input<typeof startTurnSchema>;
 const TurnInput = Annotation.Root({ turn: Annotation<StartTurnInput | null>() });
 const GraphState = Annotation.Root({
   ...Turn.spec, ...TurnInput.spec, continueAt: Annotation<WorkNode | null>(),
+  completedLenses: Annotation<Partial<Record<ReviewLens, ReviewFeedback>>>(),
+  lensResults: Annotation<LensResult[], LensResult[] | null>({
+    reducer: (results, update) => update === null ? [] : [...results, ...update],
+    default: () => [],
+  }),
 });
 
 export interface StoryEngineOptions {
@@ -148,8 +189,8 @@ async function initialTurnState(input: StartTurnInput): Promise<TurnState> {
     ...parsed, storyRoot, ...await worktree.head(),
     draftSha: null, draftRefs: [], storyHasFoundation: false, plan: [], activeUnits: [],
     pendingAuthorPrompt: null, authorResponses: [],
-    ...workUnitReset, reviewerFeedback: [], validationFeedback: null, reviewRound: 0,
-    usage: { calls: 0, tokens: 0, costUsd: 0, elapsedMs: 0 },
+    ...workUnitReset, reviewerFeedback: [], validationFeedback: null,
+    usage: emptyUsage,
     cancelled: false, rescueRef: null,
   };
 }
@@ -175,9 +216,12 @@ function leadTools(choose: (decision: LeadDecision) => void): ToolDefinition[] {
     createAskAuthorTool((prompt) => { choose({ kind: "ask_author", prompt }); }),
     control("dispatch_units", "Propose an ordered plan and dispatch its first Work unit. " +
       "For a Milestone-scoped Work unit, specify its Milestone ID and native readiness stage. " +
+      "Use review: trivial only for mechanical edits such as a minor typo fix. Substantive work defaults to Editorial review. " +
+      "Use review: final for the final holistic Work unit when completing a full Story. " +
       "The remaining units can be revised at the next checkpoint.",
       z.object({ units: z.array(unitSchema).min(1) }), ({ units }) => ({ kind: "dispatch_units", units })),
-    control("complete_turn", "Finish when the Turn objective is met.", z.object({}),
+    control("complete_turn", "Finish when the Turn objective is met. For a full-Story objective, first dispatch " +
+      "and complete a holistic Work unit with review: final.", z.object({}),
       () => ({ kind: "complete_turn" })),
   ];
 }
@@ -199,11 +243,13 @@ async function openReconciledWorktree(state: TurnState, expectedSha: string) {
 
 function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver,
   activities: ReadonlyMap<string, TurnActivity>) {
+  const readingWorktrees = new Map<string, { ready: Promise<unknown>; readers: number }>();
+
   function activityFor(config: LangGraphRunnableConfig): TurnActivity | undefined {
     return activities.get(config.configurable?.thread_id);
   }
 
-  function pauseAt(continueAt: WorkNode, update: Partial<typeof GraphState.State>, limit?: BudgetLimit) {
+  function pauseAt(continueAt: WorkNode, update: typeof GraphState.Update, limit?: BudgetLimit) {
     const pendingAuthorPrompt: TurnPausePrompt = limit
       ? { kind: "turn_pause", reason: "budget", limit }
       : { kind: "turn_pause", reason: "requested" };
@@ -213,7 +259,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     });
   }
 
-  async function cancelAt(state: TurnState, update: Partial<typeof GraphState.State> = {}) {
+  async function cancelAt(state: TurnState, update: typeof GraphState.Update = {}) {
     const worktree = await openThreadWorktree(state.storyRoot);
     await worktree.assertHead(state.branchRef, state.commitSha);
     if (state.draftSha && await worktree.matchesTree(state.commitSha)) {
@@ -226,28 +272,26 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       update: {
         budget: state.budget ?? {}, usage: { ...state.usage, costUsd: state.usage.costUsd ?? 0 },
         ...update, rescueRef, cancelled: true, continueAt: null, pendingAuthorPrompt: null,
-        activeUnits: [], draftSha: null, draftRefs: [], writerSessionId: null,
+        activeUnits: [], draftSha: null, draftRefs: [], writerSessionId: null, completedLenses: {}, lensResults: null,
       },
     });
   }
 
   function atBoundary(
     name: WorkNode,
-    run: (state: TurnState, context: NodeContext) => Promise<Partial<TurnState> | undefined>,
-    route: (state: TurnState, activity: TurnActivity | undefined, previous: TurnState) => Destination,
+    run: (state: typeof GraphState.State, context: NodeContext) => Promise<Partial<TurnState> | undefined>,
+    route: (state: typeof GraphState.State, activity: TurnActivity | undefined, previous: TurnState) =>
+      Destination | Send<"independent_review", LensJob>[],
   ) {
     return async (input: typeof GraphState.State, config: LangGraphRunnableConfig) => {
       const started = performance.now();
-      const initial = input.turn ? { ...await initialTurnState(input.turn), turn: null, continueAt: null } : {};
+      const initial = input.turn ? {
+        ...await initialTurnState(input.turn), turn: null, continueAt: null, completedLenses: {}, lensResults: null,
+      } : {};
       const state = { ...input, ...initial };
       const activity = activityFor(config);
       const cancel = activity?.controller.signal;
-      const deadline = new AbortController();
-      const context: NodeContext = {
-        activity, started, usage: { ...state.usage, costUsd: state.usage.costUsd ?? 0 },
-        wallDeadline: deadline.signal,
-        signal: cancel ? AbortSignal.any([cancel, deadline.signal]) : deadline.signal,
-      };
+      const { context, deadline } = createNodeContext(activity, started, state.usage);
       const remaining = remainingBudget(state.budget, usageAtBoundary(context));
       const limit = exhaustedLimit(remaining);
       if (cancel?.aborted || activity?.pauseRequested || limit) {
@@ -261,11 +305,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
         }
       }
 
-      const wallTime = remaining.maxWallTimeMs;
-      // Longer ceilings still apply at boundaries due to Node's signed 32-bit timer delay.
-      const timer = wallTime !== undefined && wallTime <= 2_147_483_647
-        ? setTimeout(() => deadline.abort(), Math.ceil(wallTime))
-        : undefined;
+      const timer = startWallTimer(deadline, remaining.maxWallTimeMs);
       let result: Partial<TurnState> | undefined;
       try {
         result = await run(state, context);
@@ -290,7 +330,9 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       if (cancel?.aborted) return cancelAt(updated, update);
       if (context.stoppedForBudget) return pauseAt(name, update, context.stoppedForBudget);
       const next = route(updated, activity, state);
-      if (activity?.pauseRequested && next !== "await_author" && next !== END) return pauseAt(next, update);
+      if (activity?.pauseRequested && next !== "await_author" && next !== END) {
+        return pauseAt(Array.isArray(next) ? name : next, update);
+      }
       if (activity && next === END) activity.accepting = false;
       return new Command({ goto: next, update });
     };
@@ -418,6 +460,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       ...update,
       pendingAuthorPrompt: null,
       ...workUnitReset,
+      reviewerFeedback: [],
       validationFeedback: null,
       activeUnits: decision.units.slice(0, 1).map((unit) => ({ ...unit, draftStep: randomUUID() })),
       plan: [...committed, ...decision.units.map((unit): PlanUnit => ({ ...unit, status: "pending" }))],
@@ -456,7 +499,8 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     const started = performance.now();
     const authorResponses = [...state.authorResponses, { prompt, response }];
 
-    if (prompt.kind === "protected_canon_approval" || prompt.kind === "validation_escalation") {
+    if (prompt.kind === "protected_canon_approval" || prompt.kind === "validation_escalation" ||
+      prompt.kind === "editorial_escalation") {
       if (response.kind !== prompt.kind || state.draftSha !== prompt.draftSha) {
         throw new Error("Expected an author response for the staged draft.");
       }
@@ -464,9 +508,18 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       if (response.decision === "accept") {
         return new Command({ goto: "commit_checkpoint", update });
       }
+      if (response.decision === "steer") {
+        const unit = state.activeUnits[0];
+        if (!unit) throw new Error("No staged Work unit to revise.");
+        return new Command({
+          goto: "author_unit",
+          update: { ...update, reviewRound: 0, activeUnits: [{ ...unit, draftStep: randomUUID() }] },
+        });
+      }
       if (response.decision === "approve" && prompt.kind === "protected_canon_approval") {
         return new Command({
-          goto: prompt.requiresValidation ? "merge_and_validate" : "commit_checkpoint",
+          goto: prompt.requiresValidation ? "merge_and_validate"
+            : needsEditorialReview(state.activeUnits[0]) ? "independent_review" : "commit_checkpoint",
           update: { ...update, approvedProtectedDraftSha: prompt.draftSha },
         });
       }
@@ -566,6 +619,10 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     const validationContext = state.validationFeedback
       ? `\nRepair the staged draft using these native validation findings: ${JSON.stringify(state.validationFeedback)}\n`
       : "";
+    const blockers = state.reviewerFeedback.flatMap((review) => review.blockers);
+    const editorialContext = blockers.length
+      ? `\nResolve these Editorial review blockers in the staged draft: ${JSON.stringify(blockers)}\n`
+      : "";
     const authorPrompts: QuestionSetPrompt[] = [];
     const completed = await runPi(state, context, {
       role: "author", sessionId: writerSessionId,
@@ -574,7 +631,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
         ...createPiWorkspaceTools(workspace, { profile: "writer" }),
         createAskAuthorTool((prompt) => { authorPrompts.push(prompt); }),
       ],
-      prompt: `Turn objective: ${state.objective}\nWork unit: ${unit.objective}${milestoneContext}${formatAuthorContext(state.authorResponses)}\n${validationContext}` +
+      prompt: `Turn objective: ${state.objective}\nWork unit: ${unit.objective}${milestoneContext}${formatAuthorContext(state.authorResponses)}\n${validationContext}${editorialContext}` +
         (state.writerSessionId && !validationContext ? "Continue the Work unit from its staged files.\n" : "") +
         "Use the supplied tools and skills to edit canonical draft records in /story. Stay within the Work unit objective, or call ask_author without making writes if blocked on author direction.",
     });
@@ -674,9 +731,171 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     });
     return {
       commitSha: draftSha, draftSha: null, draftRefs: [], storyHasFoundation: true,
-      ...workUnitReset, reviewRound: 0, activeUnits: [],
+      ...workUnitReset, activeUnits: [],
       plan: plan.map((unit, index): PlanUnit => index === completed ? { ...unit, status: "committed" } : unit),
     };
+  }
+
+  async function runReviewer(state: TurnState, context: NodeContext, lens?: ReviewLens) {
+    const { draftSha, commitSha, activeUnits: [unit] } = state;
+    if (!draftSha || !unit) throw new Error("No staged Work unit to review.");
+    const { workspace, inventory } = await piWorkspace(state);
+    const reviews: ReviewFeedback[] = [];
+    const completed = await runPi(state, context, {
+      role: "reviewer", sessionId: randomUUID(),
+      skills: [inventory.get("nt-narrative-review"), inventory.get("nt-catalog")],
+      tools: [
+        ...createPiWorkspaceTools(workspace, {
+          profile: "read-only", gitDiffRange: { baseSha: commitSha, targetSha: draftSha },
+        }),
+        createSubmitReviewTool((review) => { reviews.push(review); }),
+      ],
+      prompt: (lens
+        ? `Review the entire staged Story independently using nt-narrative-review. Lens: ${FINAL_REVIEW_LENSES[lens]}.\n`
+        : "Review the staged Work unit independently using nt-narrative-review.\n") +
+        `Turn objective: ${state.objective}\n` +
+        `Work unit: ${unit.objective}${unit.milestone ? `\nMilestone: ${unit.milestone.id}` : ""}${formatAuthorContext(state.authorResponses)}\n` +
+        `Inspect git_diff for ${commitSha}..${draftSha} and use noveltea_narrative context --kind review for Story context.\n` +
+        "Submit exactly one verdict with submit_review. Reserve blockers for defects that must be fixed before committing. " +
+        "Put optional improvements in suggestions.",
+    });
+    if (!completed) return;
+    if (reviews.length !== 1) throw new Error("Reviewer must submit exactly one Editorial verdict.");
+    return reviews[0]!;
+  }
+
+  function finishReview(state: TurnState, reviewerFeedback: ReviewFeedback[]): Partial<TurnState> {
+    const unit = state.activeUnits[0]!;
+    const update = { reviewerFeedback, reviewRound: state.reviewRound + 1 };
+    const blockers = reviewerFeedback.flatMap((review) => review.blockers);
+    if (!blockers.length) return update;
+    if (update.reviewRound >= MAX_REVIEW_ROUNDS) {
+      return {
+        ...update,
+        pendingAuthorPrompt: {
+          kind: "editorial_escalation",
+          summary: "Editorial review still reports blockers after three rounds.",
+          draftSha: state.draftSha!,
+          blockers,
+        },
+      };
+    }
+    return { ...update, activeUnits: [{ ...unit, draftStep: randomUUID() }] };
+  }
+
+  function reviewDestination(state: TurnState): Destination {
+    if (state.pendingAuthorPrompt) return "await_author";
+    return state.reviewerFeedback.some(({ blockers }) => blockers.length) ? "author_unit" : "commit_checkpoint";
+  }
+
+  function unfinishedLenses(state: typeof GraphState.State) {
+    return finalReviewLenses.filter((lens) => !state.completedLenses?.[lens]);
+  }
+
+  const beginReview = atBoundary("independent_review", async (state, context) => {
+    if (!state.draftSha) throw new Error("No staged draft to review.");
+    if (state.activeUnits[0]?.review === "final") {
+      const count = unfinishedLenses(state).length;
+      const { maxModelCalls, maxTokens } = remainingBudget(state.budget, usageAtBoundary(context));
+      if (maxModelCalls !== undefined && maxModelCalls < count) context.stoppedForBudget = "model_calls";
+      else if (maxTokens !== undefined && maxTokens < count) context.stoppedForBudget = "tokens";
+      if (context.stoppedForBudget) await openReconciledWorktree(state, state.draftSha);
+      return;
+    }
+    await openReconciledWorktree(state, state.draftSha);
+    const review = await runReviewer(state, context);
+    if (review) return finishReview(state, [review]);
+  }, (state) => {
+    if (state.activeUnits[0]?.review !== "final") return reviewDestination(state);
+    const lenses = unfinishedLenses(state);
+    const remaining = remainingBudget(state.budget, state.usage);
+    // Reserve disjoint allowances for parallel callers; wall time is shared.
+    return lenses.map((lens, index) => {
+      const share = (limit: number) => Math.floor(limit / lenses.length) + Number(index < limit % lenses.length);
+      const budget: TurnBudget = { ...remaining };
+      if (budget.maxModelCalls !== undefined) budget.maxModelCalls = share(budget.maxModelCalls);
+      if (budget.maxTokens !== undefined) budget.maxTokens = share(budget.maxTokens);
+      if (budget.maxCostUsd !== undefined) budget.maxCostUsd /= lenses.length;
+      const job: LensJob = { lens, state: { ...state, budget, usage: emptyUsage } };
+      return new Send("independent_review", job);
+    });
+  });
+
+  async function reviewLens({ lens, state }: LensJob, activity: TurnActivity | undefined) {
+    if (!state.draftSha) throw new Error("No staged Story to review.");
+    const { context, deadline } = createNodeContext(activity, performance.now(), emptyUsage);
+    const timer = startWallTimer(deadline, state.budget.maxWallTimeMs);
+    // One reconciliation for overlapping readers, including when Send tasks replay after restart.
+    // Keep the lease until all overlapping reviews settle so no reader can reset another's tree.
+    let worktree = readingWorktrees.get(state.storyRoot);
+    if (!worktree) {
+      worktree = { ready: openReconciledWorktree(state, state.draftSha), readers: 0 };
+      readingWorktrees.set(state.storyRoot, worktree);
+    }
+    worktree.readers++;
+    let feedback: ReviewFeedback | undefined;
+    try {
+      await worktree.ready;
+      feedback = await runReviewer(state, context, lens);
+    } catch (error) {
+      if (!activity?.controller.signal.aborted) throw error;
+    } finally {
+      clearTimeout(timer);
+      if (--worktree.readers === 0) readingWorktrees.delete(state.storyRoot);
+    }
+    const result: LensResult = { lens, feedback, usage: usageAtBoundary(context), stoppedForBudget: context.stoppedForBudget };
+    return new Command({ goto: "independent_review", update: { lensResults: [result] } });
+  }
+
+  async function joinReviews(state: typeof GraphState.State, activity: TurnActivity | undefined) {
+    const started = performance.now();
+    const completedLenses = { ...state.completedLenses };
+    const usage = { ...state.usage };
+    let batchElapsed = 0;
+    let stoppedForBudget: BudgetLimit | undefined;
+    for (const result of state.lensResults) {
+      if (result.feedback) completedLenses[result.lens] = result.feedback;
+      usage.calls += result.usage.calls;
+      usage.tokens += result.usage.tokens;
+      usage.costUsd += result.usage.costUsd;
+      batchElapsed = Math.max(batchElapsed, result.usage.elapsedMs);
+      stoppedForBudget ??= result.stoppedForBudget;
+    }
+    usage.elapsedMs += batchElapsed;
+    const update = { usage, completedLenses, lensResults: null };
+    const cancel = activity?.controller.signal;
+    if (cancel?.aborted) return cancelAt(state, update);
+    if (!state.draftSha) throw new Error("No staged Story to finish reviewing.");
+    // The fan-in checkpoint can replay independently of its readers.
+    await openReconciledWorktree(state, state.draftSha);
+    usage.elapsedMs += performance.now() - started;
+    if (cancel?.aborted) return cancelAt(state, update);
+    if (stoppedForBudget) {
+      const limit = exhaustedLimit(remainingBudget(state.budget, usage));
+      if (limit || !state.lensResults.some(({ feedback }) => feedback)) {
+        return pauseAt("independent_review", update, limit ?? stoppedForBudget);
+      }
+      // A completed lens may have left enough of its share for an unfinished lens.
+      return new Command({ goto: "independent_review", update });
+    }
+    const reviewerFeedback = finalReviewLenses.map((lens) => {
+      const feedback = completedLenses[lens];
+      if (!feedback) throw new Error(`Missing Editorial verdict for the ${lens} lens.`);
+      return feedback;
+    });
+    const finished = { ...update, ...finishReview(state, reviewerFeedback), completedLenses: {} };
+    const next = reviewDestination({ ...state, ...finished });
+    if (activity?.pauseRequested && (next === "author_unit" || next === "commit_checkpoint")) {
+      return pauseAt(next, finished);
+    }
+    return new Command({ goto: next, update: finished });
+  }
+
+  function independentReview(input: typeof GraphState.State | LensJob, config: LangGraphRunnableConfig) {
+    const activity = activityFor(config);
+    if ("lens" in input) return reviewLens(input, activity);
+    if (input.lensResults?.length) return joinReviews(input, activity);
+    return beginReview(input, config);
   }
 
   return new StateGraph({ stateSchema: GraphState, input: TurnInput, output: Turn })
@@ -686,7 +905,7 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
       return activity?.steering.hasPending ? "intake_and_plan" : END;
     }), { ends: ["await_author", "author_unit", "intake_and_plan", END] })
     .addNode("await_author", awaitAuthor, {
-      ends: ["intake_and_plan", "author_unit", "merge_and_validate", "commit_checkpoint", END],
+      ends: ["intake_and_plan", "author_unit", "merge_and_validate", "independent_review", "commit_checkpoint", END],
     })
     .addNode("author_unit", atBoundary("author_unit", authorUnit,
       (state) => state.pendingAuthorPrompt ? "await_author" : "merge_and_validate"),
@@ -694,8 +913,11 @@ function compileTurnGraph(options: StoryEngineOptions, checkpointer: SqliteSaver
     .addNode("merge_and_validate", atBoundary("merge_and_validate", mergeAndValidate,
       (state, _activity, previous) => {
         if (state.pendingAuthorPrompt) return "await_author";
-        return state.validationRetryCount > previous.validationRetryCount ? "author_unit" : "commit_checkpoint";
-      }), { ends: ["await_author", "author_unit", "commit_checkpoint", END] })
+        if (state.validationRetryCount > previous.validationRetryCount) return "author_unit";
+        return needsEditorialReview(state.activeUnits[0]) ? "independent_review" : "commit_checkpoint";
+      }), { ends: ["await_author", "author_unit", "independent_review", "commit_checkpoint", END] })
+    .addNode("independent_review", independentReview,
+      { ends: ["independent_review", "await_author", "author_unit", "commit_checkpoint", END] })
     .addNode("commit_checkpoint", atBoundary("commit_checkpoint", commitCheckpoint, () => "intake_and_plan"),
       { ends: ["await_author", "intake_and_plan", END] })
     .addEdge(START, "intake_and_plan")

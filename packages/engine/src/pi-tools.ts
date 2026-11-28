@@ -8,6 +8,7 @@ export type PiWorkspaceToolProfile = "writer" | "read-only";
 
 export interface CreatePiWorkspaceToolsOptions {
   readonly profile: PiWorkspaceToolProfile;
+  readonly gitDiffRange?: { readonly baseSha: string; readonly targetSha: string };
 }
 
 const ReadScopeSchema = z.enum(["story", "attachedSources"]).optional();
@@ -304,21 +305,24 @@ function createGitStatusTool(backend: WorkspaceToolBackend): ToolDefinition {
   };
 }
 
-function createGitDiffTool(backend: WorkspaceToolBackend): ToolDefinition {
+function createGitDiffTool(backend: WorkspaceToolBackend, range?: CreatePiWorkspaceToolsOptions["gitDiffRange"]): ToolDefinition {
   return {
     name: "git_diff",
     label: "Git Diff",
-    description:
-      "Inspect read-only Git diffs scoped to /story against a base commit SHA (or between baseSha and targetSha).",
+    description: range
+      ? "Inspect the staged Story diff against the committed Thread baseline."
+      : "Inspect read-only Git diffs scoped to /story against a base commit SHA (or between baseSha and targetSha).",
     parameters: objectSchema({
-      baseSha: { type: "string", description: "Base commit SHA or HEAD." },
-      targetSha: { type: "string", description: "Optional target commit SHA or HEAD (requires baseSha)." },
+      ...(!range && {
+        baseSha: { type: "string", description: "Base commit SHA or HEAD." },
+        targetSha: { type: "string", description: "Optional target commit SHA or HEAD (requires baseSha)." },
+      }),
       path: { type: "string", description: "Optional Story-relative path to narrow the diff." },
       statOnly: { type: "boolean", description: "Return diffstat summary only." },
     }),
     async execute(_toolCallId, params) {
       const parsed = GitDiffParamsSchema.parse(params ?? {});
-      const res = await backend.gitDiff(parsed);
+      const res = await backend.gitDiff({ ...parsed, ...range });
       return textResult(res.diff);
     },
   };
@@ -407,5 +411,7 @@ export function createPiWorkspaceTools(
   backend: WorkspaceToolBackend,
   options: CreatePiWorkspaceToolsOptions,
 ): ToolDefinition[] {
-  return PROFILE_TOOL_NAMES[options.profile].map((name) => TOOL_FACTORIES[name](backend));
+  return PROFILE_TOOL_NAMES[options.profile].map((name) => name === "git_diff"
+    ? createGitDiffTool(backend, options.gitDiffRange)
+    : TOOL_FACTORIES[name](backend));
 }

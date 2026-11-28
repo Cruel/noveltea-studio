@@ -21,7 +21,11 @@ try {
 }
 ```
 
-The runtime receives the selected role settings, an engine-assigned Pi session ID, host-resolved skills, and the tools it should expose. Each Work unit gets a fresh writer session and reuses it for validation repairs. The planner dispatches the first unit in its plan and reassesses the rest after each checkpoint. For a scoped unit, `dispatch_units` accepts `milestone: { id, stage }`, where `stage` is a native readiness stage.
+The runtime receives the selected role settings, an engine-assigned Pi session ID, host-resolved skills, and the tools it should expose. Each Work unit gets a fresh writer session and reuses it for validation and Editorial revisions. The planner dispatches the first unit in its plan and reassesses the rest after each checkpoint. For a scoped unit, `dispatch_units` accepts `milestone: { id, stage }`, where `stage` is a native readiness stage.
+
+After validation and any required approvals, a fresh, read-only reviewer uses `nt-narrative-review` to inspect the staged diff and Story context. In `dispatch_units`, use `review: "trivial"` for mechanical edits such as typo fixes, which still pass native validation. Other Work units receive Editorial review by default. Architecture and Milestone units always receive review. Use `review: "final"` for the last holistic Work unit on a full Story. It runs three parallel reviews covering continuity and branch-specific knowledge, clue and interaction fairness, and voice, pacing, and setting.
+
+Only blockers trigger automatic Editorial revisions. Advisory suggestions are retained in `reviewerFeedback`. After three blocked rounds, the `editorial_escalation` prompt includes the latest `draftSha` and blockers. Resume with that SHA and an `accept`, `steer`, or `discard` decision. Steer supplies feedback to the same writer session and starts a new review cycle.
 
 The engine validates staged drafts against the committed baseline using the native `noveltea` CLI on `PATH` or the configured `novelteaBinary`. A Turn with a pending prompt can continue through `resumeTurn`. A `protected_canon_approval` prompt includes the staged SHA and exact native findings and requires its own explicit approval. After three failed repairs, a `validation_escalation` prompt offers revision, discard, or acceptance where author approval gates permit it. Responses to either prompt must include its `draftSha`. Accepting a structural diagnostic can leave a commit that the CLI rejects as the baseline for a later Turn.
 

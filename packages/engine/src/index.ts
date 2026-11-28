@@ -44,6 +44,8 @@ export type {
   AuthorQuestion,
   AuthorQuestionOption,
   CreativeDecisionSummary,
+  EditorialEscalationPrompt,
+  EditorialEscalationResponse,
   FoundationApprovalPrompt,
   FoundationApprovalResponse,
   FoundationApprovalResponseInput,

@@ -86,12 +86,321 @@ function scripted(...steps: ((request: PiRunRequest) => Promise<PiRunResult | vo
   };
 }
 
-const dispatch = (objective: string, milestone?: UnitDispatch["milestone"]) => async (request: PiRunRequest) => {
+const dispatch = (objective: string, milestone?: UnitDispatch["milestone"], review = milestone ? "standard" : "trivial") => async (request: PiRunRequest) => {
   assert.equal(request.role, "planner");
   assert.ok(!request.tools.some(({ name }) => name === "write"));
-  await tool(request, "dispatch_units", { units: [{ objective, skills: ["nt-narrative-composition"], milestone }] });
+  await tool(request, "dispatch_units", { units: [{ objective, skills: ["nt-narrative-composition"], milestone, review }] });
 };
 const complete = async (request: PiRunRequest) => { await tool(request, "complete_turn"); };
+const passReview = async (request: PiRunRequest) => {
+  assert.equal(request.role, "reviewer");
+  await tool(request, "submit_review", { verdict: "pass", summary: "The draft works.", blockers: [], suggestions: [] });
+};
+
+test("Editorial blockers revise the staged draft in the same writer session before one clean commit", async (t) => {
+  const f = await fixture(t);
+  const objective = "Show why Mara keeps watch";
+  const path = "characters/mara.md";
+  let writerSessionId = "";
+  let firstDraft = "";
+  const reviewerSessions = new Set<string>();
+  const runtime = scripted(
+    async (request) => {
+      await tool(request, "dispatch_units", { units: [{ objective, skills: ["nt-character-development"] }] });
+    },
+    async (request) => {
+      writerSessionId = request.sessionId;
+      await tool(request, "edit", { path, oldText: "Mara watches the harbr.", newText: "Mara watches for the missing fleet." });
+    },
+    async (request) => {
+      assert.equal(request.role, "reviewer");
+      assert.notEqual(request.sessionId, writerSessionId);
+      reviewerSessions.add(request.sessionId);
+      assert.ok(request.skills.some(({ name }) => name === "nt-narrative-review"));
+      assert.ok(!request.tools.some(({ name }) => ["bash", "write", "edit", "delete", "move"].includes(name)));
+      const diff = await tool(request, "git_diff");
+      assert.match(JSON.stringify(diff.content), /\+Mara watches for the missing fleet/);
+      const context = await tool(request, "noveltea_narrative", { subcommand: "context", args: ["--kind", "review"] });
+      assert.match(JSON.stringify(context.content), /harbor/);
+      firstDraft = f.git("for-each-ref", "--format=%(objectname)", "refs/noveltea/drafts");
+      assert.equal(f.git("rev-parse", "HEAD"), f.base);
+      await assert.rejects(tool(request, "submit_review", { verdict: "pending", summary: "Wait", blockers: [], suggestions: [] }));
+      await tool(request, "submit_review", {
+        verdict: "revise", summary: "Mara needs an immediate motive.", blockers: ["Explain who she is waiting for."], suggestions: [],
+      });
+    },
+    async (request) => {
+      assert.equal(request.role, "author");
+      assert.equal(request.sessionId, writerSessionId);
+      assert.match(request.prompt, /Explain who she is waiting for/);
+      await tool(request, "edit", { path, oldText: "the missing fleet", newText: "her sister's missing boat" });
+    },
+    async (request) => {
+      assert.equal(request.role, "reviewer");
+      reviewerSessions.add(request.sessionId);
+      assert.notEqual(request.sessionId, writerSessionId);
+      const diff = await tool(request, "git_diff");
+      assert.match(JSON.stringify(diff.content), /her sister's missing boat/);
+      assert.doesNotMatch(JSON.stringify(diff.content), /the missing fleet/);
+      assert.match(f.git("show", `${firstDraft}:${path}`), /the missing fleet/);
+      assert.equal(f.git("rev-parse", "HEAD"), f.base);
+      await tool(request, "submit_review", {
+        verdict: "pass", summary: "Mara now has a clear motive.", blockers: [], suggestions: ["Consider naming the boat."],
+      });
+    },
+    complete,
+  );
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective });
+  assert.equal(reviewerSessions.size, 2);
+  assert.notEqual(state.commitSha, firstDraft);
+  assert.deepEqual(state.reviewerFeedback.flatMap(({ suggestions }) => suggestions), ["Consider naming the boat."]);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  assert.equal(f.git("status", "--porcelain"), "");
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
+});
+
+test("advisory-only Editorial feedback checkpoints the reviewed draft without another writer run", async (t) => {
+  const f = await fixture(t);
+  const runtime = scripted(
+    dispatch("Clarify Mara's lookout duty", undefined, "standard"),
+    async (request) => {
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "watches the harbr", newText: "watches for returning boats" });
+    },
+    async (request) => {
+      assert.equal(request.role, "reviewer");
+      await tool(request, "submit_review", {
+        verdict: "pass", summary: "The lookout duty is clear.", blockers: [], suggestions: ["Consider naming the nearest boat."],
+      });
+    },
+    complete,
+  );
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective: "Clarify Mara's lookout duty" });
+  assert.equal(state.usage.calls, 4);
+  assert.deepEqual(state.reviewerFeedback[0]?.suggestions, ["Consider naming the nearest boat."]);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+});
+
+test("three Editorial review rounds pause on the latest draft and support accept, steer, or discard after restart", async (t) => {
+  for (const decision of ["accept", "steer", "discard"] as const) {
+    await t.test(decision, async (t) => {
+      const f = await fixture(t);
+      const objective = "Show why Mara keeps watch";
+      const path = "characters/mara.md";
+      let writerSessionId = "";
+      const reviewerSessions = new Set<string>();
+      const edit = (oldText: string, newText: string) => async (request: PiRunRequest) => {
+        assert.equal(request.role, "author");
+        writerSessionId ||= request.sessionId;
+        assert.equal(request.sessionId, writerSessionId);
+        await tool(request, "edit", { path, oldText, newText });
+      };
+      const block = (round: number) => async (request: PiRunRequest) => {
+        assert.equal(request.role, "reviewer");
+        reviewerSessions.add(request.sessionId);
+        assert.equal(f.git("rev-parse", "HEAD"), f.base);
+        await tool(request, "submit_review", {
+          verdict: "revise", summary: "Unclear motivation.", blockers: [`Clarify Mara's motive in draft ${round}.`], suggestions: [],
+        });
+      };
+      const runtime = scripted(
+        dispatch(objective, undefined, "standard"), edit("harbr", "draft 1"), block(1),
+        edit("draft 1", "draft 2"), block(2), edit("draft 2", "draft 3"), block(3),
+      );
+      const engine = new StoryEngine({ ...f, runtime, roles });
+      const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective }).finally(() => engine.close());
+      assert.equal(reviewerSessions.size, 3);
+      assert.equal(paused.reviewRound, 3);
+      assert.ok(paused.draftSha);
+      assert.equal(paused.pendingAuthorPrompt?.kind, "editorial_escalation");
+      assert.equal(paused.pendingAuthorPrompt.draftSha, paused.draftSha);
+      assert.deepEqual(paused.pendingAuthorPrompt.blockers, ["Clarify Mara's motive in draft 3."]);
+      assert.match(f.git("diff", f.base, paused.draftSha), /\+Mara watches the draft 3/);
+      assert.equal(f.git("rev-parse", "HEAD"), f.base);
+
+      const feedback = "Mara is searching for her sister.";
+      const resumed = new StoryEngine({ ...f, roles, runtime: decision === "steer"
+        ? scripted(async (request) => {
+          assert.ok(request.prompt.includes(feedback));
+          await edit("Mara watches the draft 3.", feedback)(request);
+        }, passReview, complete)
+        : scripted(complete),
+      });
+      t.after(() => resumed.close());
+      const response = decision === "steer" ? { decision, feedback } : { decision };
+      const state = await resumed.resumeTurn({ ...turn, response: {
+        kind: "editorial_escalation", draftSha: paused.draftSha, ...response,
+      } });
+      assert.equal(state.pendingAuthorPrompt, null);
+      assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), decision === "discard" ? "0" : "1");
+      const expected = decision === "accept" ? "Mara watches the draft 3."
+        : decision === "steer" ? feedback : "Mara watches the harbr.";
+      assert.ok(f.git("show", `HEAD:${path}`).includes(expected));
+      assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
+      assert.equal(f.git("status", "--porcelain"), "");
+    });
+  }
+});
+
+test("final Story review runs three read-only lenses in parallel and joins their findings before revision or commit", {
+  timeout: 10_000,
+}, async (t) => {
+  const f = await fixture(t);
+  const objective = "Complete the Story and check it as a whole";
+  const path = "characters/mara.md";
+  const sessionIds = new Set<string>();
+  let writerSessionId = "";
+  const round = (revised: boolean) => {
+    const active: PiRunRequest[] = [];
+    let release!: () => void;
+    const allStarted = new Promise<void>((resolve) => { release = resolve; });
+    const review = async (request: PiRunRequest) => {
+      assert.equal(request.role, "reviewer");
+      assert.notEqual(request.sessionId, writerSessionId);
+      sessionIds.add(request.sessionId);
+      assert.ok(!request.tools.some(({ name }) => ["bash", "write", "edit", "delete", "move"].includes(name)));
+      const lens = [/continuity/i, /fairness/i, /pacing/i].findIndex((pattern) => pattern.test(request.prompt));
+      assert.ok(lens >= 0, "Expected a distinct Editorial lens");
+      active.push(request);
+      if (active.length === 3) release();
+      await allStarted;
+      assert.equal(f.git("rev-parse", "HEAD"), f.base);
+      const expected = revised ? "Mara sees her sister's boat return." : "Mara sees the fleet.";
+      const diff = await tool(request, "git_diff", { path });
+      assert.ok(JSON.stringify(diff.content).includes(expected));
+      const blockers = revised ? [] : [`Resolve blocker from lens ${lens}.`];
+      await tool(request, "submit_review", {
+        verdict: revised ? "pass" : "revise", summary: `Lens ${lens} verdict`,
+        blockers, suggestions: [`Suggestion from lens ${lens}.`],
+      });
+    };
+    return [review, review, review];
+  };
+  const runtime = scripted(
+    dispatch(objective, undefined, "final"),
+    async (request) => {
+      writerSessionId = request.sessionId;
+      await tool(request, "edit", { path, oldText: "Mara watches the harbr.", newText: "Mara sees the fleet." });
+    },
+    ...round(false),
+    async (request) => {
+      assert.equal(request.role, "author");
+      assert.equal(request.sessionId, writerSessionId);
+      for (const lens of [0, 1, 2]) assert.ok(request.prompt.includes(`Resolve blocker from lens ${lens}.`));
+      assert.equal(f.git("rev-parse", "HEAD"), f.base);
+      await tool(request, "edit", { path, oldText: "Mara sees the fleet.", newText: "Mara sees her sister's boat return." });
+    },
+    ...round(true),
+    complete,
+  );
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective, mode: "autonomous" });
+  assert.equal(sessionIds.size, 6);
+  assert.deepEqual(state.reviewerFeedback.flatMap(({ suggestions }) => suggestions), [
+    "Suggestion from lens 0.", "Suggestion from lens 1.", "Suggestion from lens 2.",
+  ]);
+  assert.equal(state.usage.calls, 10);
+  assert.equal(state.usage.tokens, 70);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  assert.equal(f.git("for-each-ref", "refs/noveltea/drafts", "refs/noveltea/rescue"), "");
+  assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("a final review budget pause preserves completed lenses and resumes only the unfinished lens", async (t) => {
+  const f = await fixture(t);
+  const objective = "Complete and review the Story";
+  const markLens = (request: PiRunRequest) => /Lens: ([^.]+)\./.exec(request.prompt)?.[1] ?? "";
+  const verdict = async (request: PiRunRequest) => {
+    assert.equal(request.remainingBudget.maxModelCalls, 1);
+    const lens = markLens(request);
+    assert.ok(lens);
+    if (lens.startsWith("Voice")) return { tokens: 1, costUsd: 1, stoppedForBudget: "model_calls" } as const;
+    await tool(request, "submit_review", { verdict: "pass", summary: lens, blockers: [], suggestions: [lens] });
+  };
+  const runtime = scripted(
+    dispatch(objective, undefined, "final"),
+    async (request) => {
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+    },
+    verdict, verdict, verdict,
+  );
+  const engine = new StoryEngine({ ...f, roles, runtime });
+  const paused = await engine.startTurn({
+    ...turn, storyRoot: f.storyRoot, objective, budget: { maxModelCalls: 5 },
+  }).finally(() => engine.close());
+  assert.deepEqual(paused.pendingAuthorPrompt, { kind: "turn_pause", reason: "budget", limit: "model_calls" });
+  assert.equal(paused.usage.calls, 5);
+  assert.ok(paused.draftSha);
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+  const resumed = new StoryEngine({ ...f, roles, runtime: scripted(async (request) => {
+    assert.match(markLens(request), /^Voice/);
+    await passReview(request);
+  }, complete) });
+  t.after(() => resumed.close());
+  const config = { configurable: { thread_id: JSON.stringify([turn.ownerId, turn.threadId]) } };
+  let fanInConfig;
+  for await (const checkpoint of resumed.graph.getStateHistory(config)) {
+    if (checkpoint.next.length === 1 && checkpoint.next[0] === "independent_review") {
+      fanInConfig = checkpoint.config;
+      break;
+    }
+  }
+  assert.ok(fanInConfig);
+  const path = "characters/mara.md";
+  await writeFile(join(f.storyRoot, path), mara.replace("harbr", "an interrupted local edit"));
+  const replayed = await resumed.graph.invoke(null, { ...fanInConfig, durability: "sync" });
+  assert.deepEqual(replayed.pendingAuthorPrompt, paused.pendingAuthorPrompt);
+  assert.equal(replayed.draftSha, paused.draftSha);
+  assert.equal(await readFile(join(f.storyRoot, path), "utf8"), mara.replace("harbr", "harbor"));
+
+  const state = await resumed.resumeTurn({ ...turn, response: { kind: "continue", budget: { maxModelCalls: 7 } } });
+  assert.equal(state.pendingAuthorPrompt, null);
+  assert.equal(state.commitSha, paused.draftSha);
+  assert.equal(state.usage.calls, 7);
+  assert.deepEqual(state.reviewerFeedback.map(({ summary }) => summary), [
+    "Continuity and branch-specific knowledge leaks", "Clue, choice, and puzzle fairness", "The draft works.",
+  ]);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+});
+
+test("an unfinished final lens can use the Turn budget left by the other lenses", async (t) => {
+  const f = await fixture(t);
+  const objective = "Complete and review the Story";
+  const verdict = async (request: PiRunRequest) => {
+    assert.equal(request.remainingBudget.maxModelCalls, 2);
+    if (request.prompt.includes("Lens: Voice")) {
+      return { calls: 2, tokens: 1, costUsd: 1, stoppedForBudget: "model_calls" } as const;
+    }
+    await passReview(request);
+  };
+  const runtime = scripted(
+    dispatch(objective, undefined, "final"),
+    async (request) => {
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+    },
+    verdict, verdict, verdict,
+    async (request) => {
+      assert.match(request.prompt, /Lens: Voice/);
+      assert.equal(request.remainingBudget.maxModelCalls, 2);
+      assert.equal(f.git("rev-parse", "HEAD"), f.base);
+      await passReview(request);
+    },
+    complete,
+  );
+  const engine = new StoryEngine({ ...f, roles, runtime });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({
+    ...turn, storyRoot: f.storyRoot, objective, budget: { maxModelCalls: 8 },
+  });
+  assert.equal(state.pendingAuthorPrompt, null);
+  assert.equal(state.usage.calls, 8);
+  assert.equal(state.reviewerFeedback.length, 3);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+});
 
 const changeProtectedSetting = async (request: PiRunRequest) => {
   await tool(request, "edit", {
@@ -249,9 +558,9 @@ function milestoneFixture(t: TestContext) {
 test("a complete Milestone Work unit passes its scoped minimum with three later Milestones still partial", async (t) => {
   const f = await milestoneFixture(t);
   const milestone = { id: "milestone.opening", stage: "composition" } as const;
-  const runtime = scripted(dispatch("Finish the first Milestone", milestone), async (request) => {
+  const runtime = scripted(dispatch("Finish the first Milestone", milestone, "trivial"), async (request) => {
     await tool(request, "write", { path: "authored-content/bell.md", content: bellProse });
-  }, complete);
+  }, passReview, complete);
   const engine = new StoryEngine({ ...f, runtime, roles });
   t.after(() => engine.close());
   const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
@@ -287,6 +596,7 @@ test("a Milestone readiness gap is repaired in the same session while unverified
       assert.equal(f.git("rev-parse", "HEAD"), f.base);
       await tool(request, "write", { path: "authored-content/bell.md", content: bellProse });
     },
+    passReview,
     complete,
   );
   const engine = new StoryEngine({ ...f, runtime, roles });
@@ -345,11 +655,11 @@ test("one focused Work unit can add a draft Character, Event, and Authored Conte
     "Ivo points out the incoming fleet.",
   );
   const content = record("authored-content", "signal", "events: [event.signal]\nrevelations: []\n", "**Ivo:** The fleet is turning. Raise the lantern!");
-  const runtime = scripted(dispatch("Add a witness and a signal scene"), async (request) => {
+  const runtime = scripted(dispatch("Add a witness and a signal scene", undefined, "standard"), async (request) => {
     await tool(request, "write", { path: "characters/ivo.md", content: witness });
     await tool(request, "write", { path: "events/signal.md", content: event });
     await tool(request, "write", { path: "authored-content/signal.md", content });
-  }, complete);
+  }, passReview, complete);
   const engine = new StoryEngine({ ...f, runtime, roles });
   t.after(() => engine.close());
   const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective: "Add a witness and a signal scene" });
@@ -366,7 +676,7 @@ test("successive Work units replan against their checkpoints and receive fresh P
   const writerSessions: string[] = [];
   const runtime = scripted(async (request) => {
     await tool(request, "dispatch_units", { units: [
-      { objective: turn.objective, skills: [] },
+      { objective: turn.objective, skills: [], review: "trivial" },
       { objective: "Polish the sentence", skills: [] },
     ] });
   }, async (request) => {
@@ -374,11 +684,11 @@ test("successive Work units replan against their checkpoints and receive fresh P
     await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
   }, async (request) => {
     assert.equal(f.git("rev-parse", "HEAD^"), f.base);
-    await dispatch("Polish the sentence")(request);
+    await dispatch("Polish the sentence", undefined, "standard")(request);
   }, async (request) => {
     writerSessions.push(request.sessionId);
     await tool(request, "edit", { path: "characters/mara.md", oldText: "watches the harbor", newText: "scans the harbor" });
-  }, complete);
+  }, passReview, complete);
   const engine = new StoryEngine({ ...f, runtime, roles });
   t.after(() => engine.close());
   const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
@@ -816,8 +1126,7 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
     engine.close();
   }
 
-  // Simulate full process restart with fresh StoryEngine / SqliteSaver and only post-commit Pi call.
-  const reopenedRuntime = scripted(async (request) => {
+  const reopenedRuntime = scripted(passReview, async (request) => {
     assert.equal(request.role, "planner");
     assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
     await complete(request);
@@ -844,7 +1153,7 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
   });
   assert.equal(completed.pendingAuthorPrompt, null);
   assert.equal(completed.draftSha, null);
-  assert.equal(completed.usage.calls, 4);
+  assert.equal(completed.usage.calls, 5);
   assert.equal(completed.commitSha, f.git("rev-parse", "HEAD"));
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
   assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
@@ -966,6 +1275,7 @@ test("rejecting or giving feedback on Foundation approval revises draftSha and c
         newText: "A solar-powered weather station clings to the snowy ridge.",
       });
     },
+    passReview,
     complete,
   );
 
@@ -1069,6 +1379,7 @@ test("explicit unattended delegation skips Foundation approval while validating 
     async (request) => {
       await tool(request, "write", { path: "creative-direction/unattended.md", content: draftFoundation });
     },
+    passReview,
     async (request) => {
       assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
       await tool(request, "dispatch_units", {
@@ -1078,6 +1389,7 @@ test("explicit unattended delegation skips Foundation approval while validating 
     async (request) => {
       await tool(request, "write", { path: "characters/nora.md", content: scout });
     },
+    passReview,
     complete,
   );
 
@@ -1141,6 +1453,7 @@ test("delegating Foundation approval via a Question set response skips the subse
     async (request) => {
       await tool(request, "write", { path: "creative-direction/delegated.md", content: draftFoundation });
     },
+    passReview,
     complete,
   );
 
@@ -1286,6 +1599,7 @@ test("Foundation approval handles CRLF YAML, flow decisions with braces/text, an
     async (request) => {
       await tool(request, "write", { path: "creative-direction/crlf.md", content: crlfFlowFoundation });
     },
+    passReview,
     async (request) => {
       notifyPlannerStarted();
       await new Promise<void>((done) => { releasePlanner = done; });

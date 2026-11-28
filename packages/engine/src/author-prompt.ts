@@ -104,7 +104,15 @@ export interface ValidationEscalationPrompt extends ValidationFeedback {
   canAccept: boolean;
 }
 
-export type AuthorPrompt = QuestionSetPrompt | FoundationApprovalPrompt | ProtectedCanonApprovalPrompt | ValidationEscalationPrompt;
+export interface EditorialEscalationPrompt {
+  kind: "editorial_escalation";
+  summary: string;
+  draftSha: string;
+  blockers: string[];
+}
+
+export type AuthorPrompt = QuestionSetPrompt | FoundationApprovalPrompt | ProtectedCanonApprovalPrompt |
+  ValidationEscalationPrompt | EditorialEscalationPrompt;
 
 export const questionAnswerSchema = z.discriminatedUnion("kind", [
   z.object({
@@ -185,6 +193,27 @@ function validationEscalationResponseSchema(draftSha: string, canAccept: boolean
   return z.discriminatedUnion("decision", [accept, replan]);
 }
 
+function editorialEscalationResponseSchema(draftSha: string) {
+  const staged = z.object({
+    kind: z.literal("editorial_escalation"),
+    draftSha: z.literal(draftSha),
+  });
+  return z.discriminatedUnion("decision", [
+    staged.extend({
+      decision: z.literal("accept"),
+      note: z.string().trim().min(1).optional(),
+    }),
+    staged.extend({
+      decision: z.literal("steer"),
+      feedback: z.string().trim().min(1),
+    }),
+    staged.extend({
+      decision: z.literal("discard"),
+      feedback: z.string().trim().min(1).optional(),
+    }),
+  ]);
+}
+
 export type QuestionAnswer = z.infer<typeof questionAnswerSchema>;
 export type QuestionSetResponse = z.infer<typeof questionSetResponseSchema>;
 export type QuestionSetResponseInput = z.input<typeof questionSetResponseSchema>;
@@ -192,8 +221,11 @@ export type FoundationApprovalResponse = z.infer<typeof foundationApprovalRespon
 export type FoundationApprovalResponseInput = z.input<typeof foundationApprovalResponseSchema>;
 export type ProtectedCanonApprovalResponse = z.infer<ReturnType<typeof protectedCanonApprovalResponseSchema>>;
 export type ValidationEscalationResponse = z.infer<ReturnType<typeof validationEscalationResponseSchema>>;
-export type AuthorResponse = QuestionSetResponse | FoundationApprovalResponse | ProtectedCanonApprovalResponse | ValidationEscalationResponse;
-export type AuthorResponseInput = QuestionSetResponseInput | FoundationApprovalResponseInput | ProtectedCanonApprovalResponse | ValidationEscalationResponse;
+export type EditorialEscalationResponse = z.infer<ReturnType<typeof editorialEscalationResponseSchema>>;
+export type AuthorResponse = QuestionSetResponse | FoundationApprovalResponse | ProtectedCanonApprovalResponse |
+  ValidationEscalationResponse | EditorialEscalationResponse;
+export type AuthorResponseInput = QuestionSetResponseInput | FoundationApprovalResponseInput | ProtectedCanonApprovalResponse |
+  ValidationEscalationResponse | EditorialEscalationResponse;
 
 export interface AuthorExchange {
   prompt: AuthorPrompt;
@@ -233,6 +265,9 @@ export function responseSchemaForPrompt(prompt: AuthorPrompt) {
   }
   if (prompt.kind === "validation_escalation") {
     return validationEscalationResponseSchema(prompt.draftSha, prompt.canAccept);
+  }
+  if (prompt.kind === "editorial_escalation") {
+    return editorialEscalationResponseSchema(prompt.draftSha);
   }
   if (prompt.kind === "foundation_approval") {
     return foundationApprovalResponseSchema.superRefine((response, ctx) => {

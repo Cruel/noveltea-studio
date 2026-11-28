@@ -61,6 +61,7 @@ export function createLocalGitInspector(
       const { stdout } = await execFile(
         "git",
         [
+          "--no-optional-locks",
           "--literal-pathspecs",
           "status",
           "--porcelain=v1",
