@@ -68,6 +68,14 @@ export type {
 } from "./author-prompt.js";
 export type { DraftDiagnostic, MilestoneReadiness, ProtectedDecisionFinding, ValidationFeedback } from "./draft-validation.js";
 export type { PiRole, PiRoleConfig, PiRoleConfigs, PiRunRequest, PiRunResult, PiRuntimeProvider } from "./pi-runtime.js";
+export {
+  createPiRuntimeProvider,
+  isLunaModelId,
+  parseModelSpec,
+  resolveRoleThinkingLevel,
+  type PiRuntimeProviderOptions,
+  type PiThinkingLevel,
+} from "./pi-provider.js";
 export type { BudgetLimit, TurnBudget, TurnUsage } from "./turn-budget.js";
 export type { Steering, SteeringInput, ThreadKey, TurnPausePrompt } from "./turn-controls.js";
 export {

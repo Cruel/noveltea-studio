@@ -3,8 +3,12 @@
 `StoryEngine` runs a Turn in a dedicated, clean Git Thread worktree. Start on a checked-out branch with an existing commit and configure Git author identity. The host gives the Turn exclusive access to its worktree, keeps the SQLite checkpoint database outside it, and binds each owner and Thread to its worktree. The host is responsible for authenticating the opaque `ownerId`.
 
 ```ts
+import { StoryEngine, createPiRuntimeProvider } from "@noveltea/engine";
+
 const engine = new StoryEngine({
-  runtime, // host-supplied PiRuntimeProvider
+  runtime: createPiRuntimeProvider({
+    sessionsDir: "/absolute/path/to/pi-sessions",
+  }),
   checkpointPath: "/absolute/path/to/turns.sqlite",
   skillsDir: "/absolute/path/to/noveltea-skills/skills",
   roles: { author: { model: "provider/model", thinking: "high" } },
@@ -22,6 +26,25 @@ try {
 ```
 
 The runtime receives the selected role settings, an engine-assigned Pi session ID, host-resolved skills, and the tools and extensions it should register. Each Work unit gets a fresh writer session and reuses it for validation and Editorial revisions. The planner dispatches the first unit in its plan and reassesses the rest after each checkpoint. For a scoped unit, `dispatch_units` accepts `milestone: { id, stage }`, where `stage` is a native readiness stage.
+
+## Real PiRuntimeProvider
+
+`createPiRuntimeProvider` backs `StoryEngine` with `@earendil-works/pi-coding-agent` and `@earendil-works/pi-ai`:
+
+- **Credentials:** Uses local Pi credentials and environment auth (`ModelRuntime.create`) by default, or accepts a custom `modelRuntime` instance or `(ownerId) => ModelRuntime` factory for multi-user hosts.
+- **Role-aware execution:** Resolves per-role `model` (`<provider>/<model>` or `<model>` with `defaultProvider`) and `thinking` settings across `planner`, `author`, and `reviewer`. By default, enforces a `thinking: "high"` floor and bounded single-stage Work unit guidance whenever a role targets `gpt-6-luna`.
+- **Confined tool & skill surface:** Registers strictly the tools (`WorkspaceToolBackend`, `noveltea_narrative`, and Zod-validated control tools — zero raw `bash`) and extensions (`createPiLangSmithExtension`) supplied by `StoryEngine`, and injects exact host-resolved paths for the consolidated 10-role `noveltea-skills` inventory plus `nt-catalog`.
+- **Session reuse, budgets & telemetry:** Persists Pi `.jsonl` sessions keyed by `ownerId`, `threadId`, and `sessionId` so `author_unit` reopens its context across validation and Editorial revision rounds; checks `remainingBudget` before each additional model call; honors `AbortSignal`; redacts raw provider error payloads; and reports incremental `calls`, `tokens`, and `costUsd`.
+
+## Live Milestone 0 bake-off (`NT_LIVE_TEST=1`)
+
+Routine `pnpm test` runs offline deterministic tests only and skips live model scenarios. To execute the Milestone 0 bake-off against real local Pi credentials and write structured telemetry JSON under `.local/bakeoff/`:
+
+```sh
+NT_LIVE_TEST=1 pnpm --filter @noveltea/engine test
+```
+
+Optional environment filters: `NT_LIVE_PROVIDER` (default `openai-codex`), `NT_LIVE_MODELS` (default `gpt-6.2-sol,gpt-6-luna`), `NT_LIVE_SCENARIOS` (`focused,autonomous,hitl`), `NT_LIVE_TELEMETRY_DIR` (default `.local/bakeoff`), and `NT_LIVE_KEEP_STORIES=1` to retain generated Story worktrees for prose inspection.
 
 After validation and any required approvals, a fresh, read-only reviewer uses `nt-narrative-review` to inspect the staged diff and Story context. In `dispatch_units`, use `review: "trivial"` for mechanical edits such as typo fixes, which still pass native validation. Other Work units receive Editorial review by default. Architecture and Milestone units always receive review. Use `review: "final"` for the last holistic Work unit on a full Story. It runs three parallel reviews covering continuity and branch-specific knowledge, clue and interaction fairness, and voice, pacing, and setting.
 

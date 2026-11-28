@@ -1,0 +1,543 @@
+import { createHash } from "node:crypto";
+import { mkdir } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import {
+  createAssistantMessageEventStream,
+  type Api,
+  type AssistantMessage,
+  type Context,
+  type Model,
+  type ModelsSimpleStreamOptions,
+  type ThinkingLevel,
+} from "@earendil-works/pi-ai";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  getAgentDir,
+  loadSkillsFromDir,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+  type ExtensionFactory,
+  type Skill,
+} from "@earendil-works/pi-coding-agent";
+import type { PiRole, PiRunRequest, PiRunResult, PiRuntimeProvider } from "./pi-runtime.js";
+import type { InstalledSkill } from "./skills.js";
+import { exhaustedLimit, remainingBudget, type BudgetLimit, type TurnUsage } from "./turn-budget.js";
+
+export type PiThinkingLevel = ThinkingLevel | "off";
+
+export interface PiRuntimeProviderOptions {
+  /**
+   * Optional ModelRuntime instance or per-owner factory.
+   * Defaults to local Pi credentials / environment auth via `ModelRuntime.create()`.
+   */
+  readonly modelRuntime?: ModelRuntime | ((ownerId: string) => ModelRuntime | Promise<ModelRuntime>);
+  /** Pi agent config directory used for local auth when `modelRuntime` is omitted. */
+  readonly agentDir?: string;
+  /** Directory where per-owner/per-thread Pi `.jsonl` sessions are stored for session reuse. */
+  readonly sessionsDir?: string;
+  /** Default provider prefix when a role model omits `<provider>/`. Defaults to `"openai-codex"`. */
+  readonly defaultProvider?: string;
+  /** Default model spec (`<provider>/<model>` or `<model>`) when a role omits `model`. */
+  readonly defaultModel?: string;
+  /** Default thinking level when a role omits `thinking`. Defaults to `"medium"`. */
+  readonly defaultThinking?: PiThinkingLevel;
+  /** Enforce at least `thinking: "high"` whenever a role resolves to `gpt-6-luna`. Defaults to `true`. */
+  readonly enforceLunaThinkingFloor?: boolean;
+  /** Emit explicit bounded single-stage Work unit guidance for planners targeting `gpt-6-luna`. */
+  readonly boundedSingleStageUnits?: boolean;
+  /** Enable Pi's built-in retries for transient transport/rate-limit errors. Defaults to `true`. */
+  readonly retryEnabled?: boolean;
+}
+
+const DEFAULT_PROVIDER = "openai-codex";
+const DEFAULT_MODEL = "openai-codex/gpt-6.2-sol";
+const DEFAULT_THINKING: PiThinkingLevel = "medium";
+const LUNA_MODEL_PATTERN = /(?:^|\/)gpt-6-luna(?:$|[-_@:])/i;
+
+const THINKING_RANK: Record<PiThinkingLevel, number> = {
+  off: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+};
+
+export function isLunaModelId(modelSpec: string): boolean {
+  return LUNA_MODEL_PATTERN.test(modelSpec.trim());
+}
+
+export function parseModelSpec(
+  spec: string | undefined,
+  defaultProvider = DEFAULT_PROVIDER,
+  defaultModel = DEFAULT_MODEL,
+): { readonly provider: string; readonly modelId: string } {
+  const raw = (spec?.trim() || defaultModel.trim());
+  if (!raw) {
+    throw new Error("Pi model configuration is empty.");
+  }
+  const slash = raw.indexOf("/");
+  if (slash > 0 && slash < raw.length - 1) {
+    return {
+      provider: raw.slice(0, slash),
+      modelId: raw.slice(slash + 1),
+    };
+  }
+  if (slash >= 0) {
+    throw new Error(`Invalid Pi model specification "${raw}". Expected "<provider>/<model>" or "<model>".`);
+  }
+  return { provider: defaultProvider, modelId: raw };
+}
+
+export function resolveRoleThinkingLevel(
+  modelId: string,
+  requested: PiThinkingLevel | undefined,
+  defaultThinking: PiThinkingLevel = DEFAULT_THINKING,
+  enforceLunaFloor = true,
+): PiThinkingLevel {
+  const base = requested ?? defaultThinking;
+  if (enforceLunaFloor && isLunaModelId(modelId) && THINKING_RANK[base] < THINKING_RANK.high) {
+    return "high";
+  }
+  return base;
+}
+
+function safePathSegment(value: string): string {
+  const clean = value.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48) || "default";
+  const hash = createHash("sha256").update(value).digest("hex").slice(0, 12);
+  return `${clean}-${hash}`;
+}
+
+function buildSkillDescriptors(installedSkills: readonly InstalledSkill[]): Skill[] {
+  const skills: Skill[] = [];
+  for (const installed of installedSkills) {
+    const loaded = loadSkillsFromDir({ dir: installed.rootDir, source: "path" });
+    const match = loaded.skills.find((s) => s.filePath === installed.skillFile) ?? loaded.skills[0];
+    if (match) {
+      skills.push({
+        ...match,
+        // Host explicitly selected this skill for the role; ensure it stays visible to the model.
+        disableModelInvocation: false,
+      });
+    } else {
+      skills.push({
+        name: installed.name,
+        description: `Installed NovelTea skill ${installed.name}.`,
+        filePath: installed.skillFile,
+        baseDir: installed.rootDir,
+        sourceInfo: {
+          path: installed.skillFile,
+          source: "path",
+          scope: "temporary",
+          origin: "top-level",
+          baseDir: installed.rootDir,
+        },
+        disableModelInvocation: false,
+      });
+    }
+  }
+  return skills;
+}
+
+function buildRoleSystemAddendum(
+  role: PiRole,
+  skills: readonly InstalledSkill[],
+  boundedUnits: boolean,
+): string {
+  const lines: string[] = [
+    "You are operating inside NovelTea Studio's confined authoring workspace.",
+    "Use ONLY the provided typed workspace tools, noveltea_narrative, and control tools. There is no shell or bash tool.",
+    "All Story paths are relative to /story (do not prefix paths with /story/ when calling file tools).",
+  ];
+
+  if (role === "planner") {
+    lines.push(
+      "Role: Lead Story planner (read-only). Inspect current Story readiness/metrics and call exactly ONE control tool: ask_author, dispatch_units, or complete_turn.",
+      "Keep each dispatched Work unit cohesive and bounded so a single authoring session can finish it cleanly.",
+      "When Mode is autonomous and Foundation approval required is false, do NOT call ask_author unless genuinely blocked; make creative decisions yourself and dispatch bounded Work units directly.",
+      "Note that noveltea CLI always reports wholeStoryMinima.design.review as 'unverified' because Editorial review is performed by the host's independent_review node; once a Work unit with review: 'final' has status: 'committed' in Plan and no new Steering arrived, call complete_turn immediately instead of dispatching another final review unit.",
+      "After calling ask_author, dispatch_units, or complete_turn once and receiving confirmation, stop immediately and reply briefly without calling any other control tools.",
+    );
+    if (boundedUnits) {
+      lines.push(
+        "Model ergonomics (bounded single-stage units): split multi-stage work into separate sequential Work units—for example: (1) Foundation (creative-direction), (2) Architecture + core Cast/World (arcs, partial milestones, characters, world-entities), (3) one Milestone's interactive structure (Events, Choice Points, Facts, Revelations, Narrative Positions, Puzzles) with its milestone id and stage 'interactive', (4) that Milestone's Authored Content with stage 'composition', and (5) a final holistic Work unit with review: 'final' before complete_turn. Avoid monolithic 25+ file turns.",
+      );
+    }
+  } else if (role === "author") {
+    lines.push(
+      "Role: Story author. Author canonical Markdown records directly inside /story using write/edit/move/delete and validate with noveltea_narrative before finishing.",
+      "You may freely create or edit unapproved draft records across domains to keep the Story coherent, but never silently alter authority: user-protected decisions unless the author explicitly approved them.",
+      "Story file paths passed to read/write/edit/move/delete are relative to /story (e.g. 'creative-direction/main.md', 'characters/ada.md'). Always validate your staged edits with noveltea_narrative validate --summary --readiness before ending your turn.",
+      "Tool contract: ONLY call ask_author if you have made ZERO file writes/edits in this turn and are genuinely blocked on author direction. NEVER call ask_author after creating, editing, moving, or deleting any file—finish your turn cleanly so the host's validation and approval gates (Foundation approval, Protected canon approval) inspect your staged draft automatically.",
+    );
+  } else {
+    lines.push(
+      "Role: Independent Editorial reviewer (read-only). Inspect the staged diff with git_diff and Story context with noveltea_narrative context --kind review, then call submit_review exactly once.",
+      "Reserve blockers strictly for genuine defects that must be fixed before committing; put optional polish in suggestions.",
+      "After calling submit_review once and receiving confirmation, stop immediately and reply briefly without calling submit_review again.",
+    );
+  }
+
+  if (skills.length > 0) {
+    lines.push("", "Host-resolved skill files (pass these exact absolute paths to the read tool):");
+    for (const skill of skills) {
+      lines.push(`- ${skill.name}: ${skill.skillFile}`);
+      for (const refPath of skill.referenceFiles) {
+        lines.push(`  - reference: ${refPath}`);
+      }
+    }
+  }
+
+  return lines.join("\n");
+}
+
+function emptyUsageRecord() {
+  return {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+}
+
+function abortedAssistantMessage(model: Model<Api>): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: emptyUsageRecord(),
+    stopReason: "aborted",
+    timestamp: Date.now(),
+  };
+}
+
+function usageTokens(usage: AssistantMessage["usage"] | undefined): number {
+  if (!usage) return 0;
+  if (typeof usage.totalTokens === "number" && usage.totalTokens > 0) {
+    return usage.totalTokens;
+  }
+  return (usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+}
+
+function usageCost(usage: AssistantMessage["usage"] | undefined): number {
+  return typeof usage?.cost?.total === "number" && Number.isFinite(usage.cost.total)
+    ? usage.cost.total
+    : 0;
+}
+
+function sumNewSessionEntries(entries: ReturnType<SessionManager["getEntries"]>): {
+  readonly tokens: number;
+  readonly costUsd: number;
+  readonly assistantMessages: AssistantMessage[];
+} {
+  let tokens = 0;
+  let costUsd = 0;
+  const assistantMessages: AssistantMessage[] = [];
+
+  for (const entry of entries) {
+    if (entry.type === "usage") {
+      tokens += usageTokens(entry.usage);
+      costUsd += usageCost(entry.usage);
+    } else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
+      tokens += usageTokens(entry.usage);
+      costUsd += usageCost(entry.usage);
+    } else if (entry.type === "message") {
+      if (entry.message.role === "assistant") {
+        assistantMessages.push(entry.message);
+        tokens += usageTokens(entry.message.usage);
+        costUsd += usageCost(entry.message.usage);
+      } else if (entry.message.role === "toolResult" && entry.message.usage) {
+        tokens += usageTokens(entry.message.usage);
+        costUsd += usageCost(entry.message.usage);
+      }
+    }
+  }
+
+  return { tokens, costUsd, assistantMessages };
+}
+
+async function resolveUsableModel(
+  modelRuntime: ModelRuntime,
+  provider: string,
+  modelId: string,
+): Promise<Model<Api>> {
+  const model = modelRuntime.getModel(provider, modelId);
+  if (!model) {
+    throw new Error(
+      `Pi does not recognize model "${provider}/${modelId}". Run "pi --list-models" to select a supported provider/model.`,
+    );
+  }
+
+  let available: readonly Model<Api>[];
+  try {
+    available = await modelRuntime.getAvailable(provider);
+  } catch {
+    throw new Error(
+      `Pi could not verify credentials for provider "${provider}". Run "pi /login" or configure a supported API key.`,
+    );
+  }
+
+  if (!available.some((candidate) => candidate.id === modelId)) {
+    throw new Error(
+      `No usable Pi credential for "${provider}/${modelId}". Run "pi /login" or configure a supported API key.`,
+    );
+  }
+
+  return model;
+}
+
+function wrapModelRuntimeForRun(
+  base: ModelRuntime,
+  checkBeforeCall: () => { readonly allow: true } | { readonly allow: false; readonly limit?: BudgetLimit },
+  onCallStarted: () => void,
+): ModelRuntime {
+  return new Proxy(base, {
+    get(target, prop, receiver) {
+      if (prop === "streamSimple") {
+        return (model: Model<Api>, context: Context, streamOptions?: ModelsSimpleStreamOptions) => {
+          const decision = checkBeforeCall();
+          if (!decision.allow) {
+            const stream = createAssistantMessageEventStream();
+            const aborted = abortedAssistantMessage(model);
+            stream.push({ type: "error", reason: "aborted", error: aborted });
+            stream.end(aborted);
+            return stream;
+          }
+          onCallStarted();
+          return target.streamSimple(model, context, streamOptions);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+/**
+ * Creates a real PiRuntimeProvider backed by `@earendil-works/pi-coding-agent` and `@earendil-works/pi-ai`.
+ *
+ * Uses local Pi credentials/env auth by default (Milestone 0) and accepts a per-owner
+ * `modelRuntime` factory seam for Milestone 1 multi-user credentials.
+ */
+export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}): PiRuntimeProvider {
+  const agentDir = options.agentDir ?? getAgentDir();
+  const defaultProvider = options.defaultProvider ?? DEFAULT_PROVIDER;
+  const defaultModel = options.defaultModel ?? DEFAULT_MODEL;
+  const defaultThinking = options.defaultThinking ?? DEFAULT_THINKING;
+  const enforceLunaThinkingFloor = options.enforceLunaThinkingFloor ?? true;
+  const retryEnabled = options.retryEnabled ?? true;
+  const sessionsBaseDir = options.sessionsDir
+    ? resolve(options.sessionsDir)
+    : join(agentDir, "noveltea-studio-sessions");
+
+  let sharedRuntimePromise: Promise<ModelRuntime> | undefined;
+
+  async function getModelRuntime(ownerId: string): Promise<ModelRuntime> {
+    if (typeof options.modelRuntime === "function") {
+      return options.modelRuntime(ownerId);
+    }
+    if (options.modelRuntime) {
+      return options.modelRuntime;
+    }
+    sharedRuntimePromise ??= ModelRuntime.create({
+      authPath: join(agentDir, "auth.json"),
+      refreshOnCreate: false,
+    }).catch((error) => {
+      sharedRuntimePromise = undefined;
+      throw error;
+    });
+    return sharedRuntimePromise;
+  }
+
+  return {
+    async run(request: PiRunRequest): Promise<PiRunResult> {
+      if (request.signal.aborted) {
+        return { calls: 0, tokens: 0, costUsd: 0 };
+      }
+
+      const initialLimit = exhaustedLimit(request.remainingBudget);
+      if (initialLimit) {
+        return { calls: 0, tokens: 0, costUsd: 0, stoppedForBudget: initialLimit };
+      }
+
+      const baseRuntime = await getModelRuntime(request.ownerId);
+      const { provider, modelId } = parseModelSpec(request.roleConfig.model, defaultProvider, defaultModel);
+      const model = await resolveUsableModel(baseRuntime, provider, modelId);
+      const thinkingLevel = resolveRoleThinkingLevel(
+        modelId,
+        request.roleConfig.thinking,
+        defaultThinking,
+        enforceLunaThinkingFloor,
+      );
+      const useBoundedGuidance = options.boundedSingleStageUnits ?? isLunaModelId(modelId);
+
+      const threadSessionDir = join(
+        sessionsBaseDir,
+        safePathSegment(request.ownerId),
+        safePathSegment(request.threadId),
+      );
+      await mkdir(threadSessionDir, { recursive: true });
+
+      const existingSessionPath = SessionManager.findById(threadSessionDir, request.sessionId, threadSessionDir);
+      const sessionManager = existingSessionPath
+        ? SessionManager.open(existingSessionPath, threadSessionDir, threadSessionDir)
+        : SessionManager.create(threadSessionDir, threadSessionDir, { id: request.sessionId });
+      const startEntryCount = sessionManager.getEntries().length;
+
+      const runStarted = performance.now();
+      let callsStarted = 0;
+      let stoppedForBudget: BudgetLimit | undefined;
+
+      const currentDeltaUsage = (): TurnUsage => {
+        const delta = sumNewSessionEntries(sessionManager.getEntries().slice(startEntryCount));
+        return {
+          calls: callsStarted,
+          tokens: delta.tokens,
+          costUsd: delta.costUsd,
+          elapsedMs: performance.now() - runStarted,
+        };
+      };
+
+      const checkBudgetBeforeCall = (): { readonly allow: true } | { readonly allow: false; readonly limit?: BudgetLimit } => {
+        if (request.signal.aborted) {
+          return { allow: false };
+        }
+        const remaining = remainingBudget(request.remainingBudget, currentDeltaUsage());
+        const limit = exhaustedLimit(remaining);
+        if (limit) {
+          stoppedForBudget ??= limit;
+          return { allow: false, limit };
+        }
+        return { allow: true };
+      };
+
+      const wrappedRuntime = wrapModelRuntimeForRun(
+        baseRuntime,
+        checkBudgetBeforeCall,
+        () => {
+          callsStarted++;
+        },
+      );
+
+      const guardExtension: ExtensionFactory = (pi) => {
+        pi.on("tool_call", () => {
+          if (request.signal.aborted) {
+            return { block: true, reason: "Turn aborted by host." };
+          }
+          if (stoppedForBudget) {
+            return { block: true, reason: `Turn paused for ${stoppedForBudget} budget limit.` };
+          }
+          return undefined;
+        });
+      };
+
+      const settingsManager = SettingsManager.inMemory({
+        defaultThinkingLevel: thinkingLevel,
+        cacheWarming: "off",
+        retry: { enabled: retryEnabled, maxRetries: 3, baseDelayMs: 2000 },
+      });
+      const skillDescriptors = buildSkillDescriptors(request.skills);
+      const systemAddendum = buildRoleSystemAddendum(request.role, request.skills, useBoundedGuidance);
+
+      const loader = new DefaultResourceLoader({
+        cwd: threadSessionDir,
+        agentDir,
+        settingsManager,
+        noExtensions: true,
+        disabledBuiltinExtensions: ["mcp"],
+        extensionFactories: [...request.extensions, guardExtension],
+        noSkills: true,
+        skillsOverride: () => ({ skills: skillDescriptors, diagnostics: [] }),
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+        agentsFilesOverride: () => ({ agentsFiles: [] }),
+        systemPromptOverride: () => undefined,
+        appendSystemPromptOverride: () => [systemAddendum],
+      });
+      await loader.reload();
+
+      const customTools = [...request.tools];
+      const { session } = await createAgentSession({
+        modelRuntime: wrappedRuntime,
+        model,
+        thinkingLevel,
+        cwd: threadSessionDir,
+        agentDir,
+        resourceLoader: loader,
+        settingsManager,
+        sessionManager,
+        noTools: "all",
+        tools: customTools.map((tool) => tool.name),
+        customTools,
+      });
+
+      // Apply explicit model & thinking level even when reopening a persisted session.
+      if (session.model?.provider !== model.provider || session.model?.id !== model.id) {
+        await session.setModel(model);
+      }
+      if (session.thinkingLevel !== thinkingLevel) {
+        session.setThinkingLevel(thinkingLevel);
+      }
+
+      let abortSettled: Promise<void> | undefined;
+      const onAbort = () => {
+        abortSettled = session.abort();
+      };
+      request.signal.addEventListener("abort", onAbort, { once: true });
+
+      let promptError: unknown;
+      try {
+        if (!request.signal.aborted) {
+          await session.prompt(request.prompt, { expandPromptTemplates: false });
+        }
+      } catch (error) {
+        promptError = error;
+      } finally {
+        request.signal.removeEventListener("abort", onAbort);
+        if (abortSettled) {
+          await abortSettled.catch(() => {});
+        }
+        await session.waitForIdle().catch(() => {});
+        session.dispose();
+        await baseRuntime.settleCredentialWrites?.().catch(() => {});
+      }
+
+      const delta = sumNewSessionEntries(sessionManager.getEntries().slice(startEntryCount));
+      const resultUsage = {
+        calls: callsStarted,
+        tokens: delta.tokens,
+        costUsd: delta.costUsd,
+      };
+
+      if (stoppedForBudget) {
+        return { ...resultUsage, stoppedForBudget };
+      }
+      if (request.signal.aborted) {
+        return resultUsage;
+      }
+      if (promptError) {
+        // Never rethrow raw provider SDK errors that might contain tokens, headers, or payloads.
+        throw new Error(
+          `Pi ${request.role} session failed for "${model.provider}/${model.id}". Check Pi credentials, model access, and network connectivity.`,
+        );
+      }
+
+      const lastAssistant = delta.assistantMessages.at(-1);
+      if (lastAssistant && (lastAssistant.stopReason === "error" || lastAssistant.stopReason === "aborted")) {
+        throw new Error(
+          `Pi ${request.role} did not complete for "${model.provider}/${model.id}" (${lastAssistant.stopReason}). Check Pi credentials, model access, and quota.`,
+        );
+      }
+
+      return resultUsage;
+    },
+  };
+}
