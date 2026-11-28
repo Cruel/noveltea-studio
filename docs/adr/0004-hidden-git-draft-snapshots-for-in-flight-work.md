@@ -16,4 +16,4 @@ In-flight Story edits across `author_unit`, `merge_and_validate`, `independent_r
 
 - Rewinding or forking any LangGraph checkpoint (including mid-review or approval pause) deterministically restores the exact files from `draftSha` or `commitSha`.
 - Unplanned process crashes mid-turn are handled cleanly at node entry by saving any unexpected dirty worktree diff to a rescue ref and resetting to `draftSha ?? commitSha`.
-- `commit_checkpoint` prunes temporary draft refs once the final commit lands on the Thread branch.
+- Promotion and discard release temporary draft refs in the same Git transaction that retains their commits under `refs/noveltea/history/<sha>`. Rewind retains the old Thread tip before moving the branch. Keep these hidden history refs while any checkpoint store can still refer to their commits.

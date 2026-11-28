@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
@@ -16,7 +16,11 @@ import {
   type PiRunRequest,
   type PiRuntimeProvider,
   type ReviewFeedback,
+  type TurnUsage,
 } from "../src/index.js";
+
+import { forkStudioCheckpoint, requestJson, waitStudioRun, type StudioCheckpoint } from "./studio-test-support.js";
+import { assessNarrative, type NarrativeMetrics } from "./narrative-rubric.js";
 
 const LIVE_ENABLED = process.env.NT_LIVE_TEST === "1";
 const LOOPBACK_HOST = "127.0.0.1";
@@ -37,6 +41,7 @@ const ENABLED_SCENARIOS = new Set(
 );
 const TELEMETRY_DIR = resolve(process.env.NT_LIVE_TELEMETRY_DIR ?? join(repoRoot, ".local/bakeoff"));
 const KEEP_STORIES = process.env.NT_LIVE_KEEP_STORIES === "1";
+const RUBRIC_MODEL = process.env.NT_LIVE_RUBRIC_MODEL?.trim() || `${DEFAULT_PROVIDER}/gpt-6.2-sol`;
 const RUN_ID = new Date().toISOString().replace(/[:.]/g, "-");
 
 /** Historical noveltea-gen autonomous mystery baseline from #1 / #9. */
@@ -47,12 +52,9 @@ const NOVELTEA_GEN_BASELINE = {
   note: "noveltea-gen baseline: 44 min / $6.48 / 0% completion (0/21 live runs completed)",
 } as const;
 
+// Default brief in noveltea-gen/web/test/real-pi-studio-scenario.ts.
 const AUTONOMOUS_MYSTERY_PROMPT =
-  "Write a concise mystery visual novel about an archivist on a stranded train. You can decide unspecified details. " +
-  "Deliver a complete playable Story with Creative Direction, Story Architecture and core Cast/World, " +
-  "2 to 3 sequential Milestones with causal Events, at least one meaningful Choice Point with distinct outcomes, " +
-  "complete player-facing Authored Content dialogue and narration, distinct playable endings, and a final holistic " +
-  "multi-lens Editorial review (review: 'final', reviewOnly: true when no edits are needed) before completing the Turn.";
+  "Write a concise mystery visual novel about an archivist on a stranded train. You can decide unspecified details.";
 
 const FOCUSED_COLLAB_PROMPT =
   "In this existing harbor mystery Story, add one new Character (a wary ferry deckhand named Tavi), " +
@@ -109,9 +111,12 @@ interface ScenarioTelemetry {
   };
   readonly baselineComparison?: {
     readonly baseline: typeof NOVELTEA_GEN_BASELINE;
+    readonly interpretation: string;
+    readonly prompt: string;
     readonly wallTimeRatio: number;
     readonly costRatio: number;
   };
+  readonly narrativeRubric?: Awaited<ReturnType<typeof assessNarrative>>;
   readonly storyDir?: string;
   readonly details?: Record<string, unknown>;
 }
@@ -399,32 +404,6 @@ async function waitForServerOk(
   throw new Error(`Timed out waiting for ${baseUrl}/ok (${lastError}):\n${logs()}`);
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, {
-    ...init,
-    headers: {
-      "content-type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
-  const text = await response.text();
-  if (!response.ok) {
-    throw new Error(`Request ${init?.method ?? "GET"} ${url} failed (${response.status}): ${text}`);
-  }
-  return text ? (JSON.parse(text) as T) : (undefined as T);
-}
-
-async function waitStudioRun(baseUrl: string, threadId: string, body: unknown): Promise<Record<string, unknown>> {
-  const result = await requestJson<Record<string, unknown>>(`${baseUrl}/threads/${threadId}/runs/wait`, {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
-  if ("__error__" in result) {
-    throw new Error(`Studio run failed: ${JSON.stringify(result.__error__)}`);
-  }
-  return result;
-}
-
 for (const modelId of DEFAULT_MODELS) {
   const skipFocused = !LIVE_ENABLED
     ? "Set NT_LIVE_TEST=1 to run the live Milestone 0 bake-off suite."
@@ -621,7 +600,7 @@ for (const modelId of DEFAULT_MODELS) {
 
   test(
     `live bake-off [full autonomous mystery Story] on ${modelId}`,
-    { skip: skipAutonomous, timeout: 28 * 60_000 },
+    { skip: skipAutonomous, timeout: 30 * 60_000 },
     async (t) => {
       const skillsDir = resolveLiveSkillsDir();
       await resolveInstalledSkills({ skillsDir });
@@ -659,8 +638,10 @@ for (const modelId of DEFAULT_MODELS) {
       let errorMessage: string | undefined;
       let telemetryValidation: Record<string, unknown> | undefined;
       let telemetryWordCounts: Record<string, unknown> | undefined;
+      let narrativeRubric: ScenarioTelemetry["narrativeRubric"];
       let recordCount: number | undefined;
       let finalState: Awaited<ReturnType<StoryEngine["startTurn"]>> | undefined;
+      let generationWallTimeMs: number | undefined;
 
       try {
         const state = await engine.startTurn({
@@ -673,6 +654,7 @@ for (const modelId of DEFAULT_MODELS) {
           budget: { maxWallTimeMs: 25 * 60_000, maxModelCalls: 240, maxCostUsd: 5.5 },
         });
         finalState = state;
+        generationWallTimeMs = Math.round(performance.now() - t0);
 
         assert.equal(state.cancelled, false);
         assert.equal(
@@ -725,27 +707,24 @@ for (const modelId of DEFAULT_MODELS) {
           wholeStoryFocus: valJson.summary.readiness.wholeStoryFocus,
         };
 
-        const metricsRes = await runNovelteaNarrative({ subcommand: "metrics" }, { storyRoot });
+        const metricsRes = await runNovelteaNarrative(
+          { subcommand: "metrics" }, { storyRoot, maxOutputBytes: 4 * 1024 * 1024 },
+        );
         assert.equal(metricsRes.exitCode, 0, `metrics failed: ${metricsRes.output}`);
-        const parsedMetrics = JSON.parse(metricsRes.stdout) as {
-          metrics: {
-            contentFootprint?: { totalWordCount?: number; distinctAuthoredContentCount?: number };
-            routes?: unknown[];
-            routeBounds?: Record<string, unknown>;
-          };
-        };
+        assert.equal(metricsRes.truncated, false, "Expected complete native route metrics");
+        const { metrics } = JSON.parse(metricsRes.stdout) as { metrics: NarrativeMetrics };
         telemetryWordCounts = {
-          contentFootprint: parsedMetrics.metrics.contentFootprint,
-          routeCount: parsedMetrics.metrics.routes?.length ?? 0,
-          routeBounds: parsedMetrics.metrics.routeBounds,
+          contentFootprint: metrics.contentFootprint,
+          routeCount: metrics.routes.length,
+          routeBounds: metrics.routeBounds,
         };
         assert.ok(
-          (parsedMetrics.metrics.contentFootprint?.totalWordCount ?? 0) >= 400,
-          `Expected substantive playable prose (>= 400 words), got ${parsedMetrics.metrics.contentFootprint?.totalWordCount}`,
+          (metrics.contentFootprint?.totalWordCount ?? 0) >= 400,
+          `Expected substantive playable prose (>= 400 words), got ${metrics.contentFootprint?.totalWordCount}`,
         );
         assert.ok(
-          (parsedMetrics.metrics.routes?.length ?? 0) >= 2,
-          `Expected branching Story with >= 2 routes, got ${parsedMetrics.metrics.routes?.length}`,
+          metrics.routes.length >= 2,
+          `Expected branching Story with >= 2 routes, got ${metrics.routes.length}`,
         );
 
         const files = await collectStoryMarkdownFiles(storyRoot);
@@ -775,6 +754,13 @@ for (const modelId of DEFAULT_MODELS) {
           assert.equal(feedback.verdict, "pass");
           assert.equal(feedback.blockers.length, 0);
         }
+
+        narrativeRubric = await assessNarrative({
+          runtime: createPiRuntimeProvider({ sessionsDir: join(workRoot, "rubric-sessions"), defaultProvider: DEFAULT_PROVIDER }),
+          roleConfig: { model: RUBRIC_MODEL, thinking: "high" },
+          storyRoot, skillsDir, commitSha: state.commitSha, metrics, files,
+        });
+        assert.deepEqual(narrativeRubric.failures, []);
         passed = true;
       } catch (error) {
         errorMessage = error instanceof Error ? error.message : String(error);
@@ -803,6 +789,7 @@ for (const modelId of DEFAULT_MODELS) {
           recordCount,
           wordCounts: telemetryWordCounts,
           validation: telemetryValidation,
+          narrativeRubric,
           editorialReview: {
             totalSubmitted: obs.reviews.length,
             passCount: obs.reviews.filter((r) => r.verdict === "pass").length,
@@ -812,7 +799,9 @@ for (const modelId of DEFAULT_MODELS) {
           },
           baselineComparison: {
             baseline: NOVELTEA_GEN_BASELINE,
-            wallTimeRatio: Number((wallTimeMs / NOVELTEA_GEN_BASELINE.wallTimeMs).toFixed(3)),
+            interpretation: "Directional only. Same author prompt with a different engine and completion outcomes. Ratios use generation time and cost, excluding certification.",
+            prompt: AUTONOMOUS_MYSTERY_PROMPT,
+            wallTimeRatio: Number(((generationWallTimeMs ?? wallTimeMs) / NOVELTEA_GEN_BASELINE.wallTimeMs).toFixed(3)),
             costRatio: Number((usage.costUsd / NOVELTEA_GEN_BASELINE.costUsd).toFixed(3)),
           },
           ...(KEEP_STORIES ? { storyDir: storyRoot } : {}),
@@ -838,9 +827,7 @@ test(
     const skillsDir = resolveLiveSkillsDir();
     await resolveInstalledSkills({ skillsDir });
     const distEntry = join(engineDir, "dist/index.js");
-    if (!existsSync(distEntry)) {
-      execFileSync("pnpm", ["--filter", "@noveltea/engine", "build"], { cwd: repoRoot, stdio: "inherit" });
-    }
+    execFileSync("pnpm", ["--filter", "@noveltea/engine", "build"], { cwd: repoRoot, stdio: "inherit" });
 
     const hitlModelId = process.env.NT_LIVE_HITL_MODEL?.trim() || DEFAULT_MODELS[0] || "gpt-6.2-sol";
     const modelCfg = rolesForModel(DEFAULT_PROVIDER, hitlModelId);
@@ -852,7 +839,11 @@ test(
 
     const sessionsDir = join(workRoot, "pi-sessions");
     const configPath = join(workRoot, "studio-live-config.mjs");
-    const manifestPath = join(engineDir, "langgraph.json");
+    const manifestPath = join(workRoot, "langgraph.json");
+    const manifest = JSON.parse(await readFile(join(engineDir, "langgraph.json"), "utf8"));
+    manifest.graphs.story = relative(workRoot, join(engineDir, manifest.graphs.story));
+    await writeFile(manifestPath, JSON.stringify(manifest));
+    await symlink(join(engineDir, "node_modules"), join(workRoot, "node_modules"), "dir");
 
     await writeFile(
       configPath,
@@ -880,7 +871,12 @@ export default {
     let passed = false;
     let errorMessage: string | undefined;
     let details: Record<string, unknown> = {};
-    let hitlUsage = { calls: 0, tokens: 0, costUsd: 0, elapsedMs: 0 };
+    const hitlUsage = { calls: 0, tokens: 0, costUsd: 0, elapsedMs: 0 };
+    function countUsage(usage: TurnUsage, baseline?: TurnUsage) {
+      for (const metric of Object.keys(hitlUsage) as Array<keyof TurnUsage>) {
+        hitlUsage[metric] += usage[metric] - (baseline?.[metric] ?? 0);
+      }
+    }
 
     const port = await allocatePort();
     const baseUrl = `http://${LOOPBACK_HOST}:${port}`;
@@ -889,7 +885,7 @@ export default {
       langgraphBin,
       ["dev", "--no-browser", "--no-reload", "--host", LOOPBACK_HOST, "--port", String(port), "--config", manifestPath],
       {
-        cwd: engineDir,
+        cwd: workRoot,
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],
         env: {
@@ -952,6 +948,7 @@ export default {
         values: {
           commitSha?: string;
           draftSha?: string | null;
+          usage: TurnUsage;
           pendingAuthorPrompt?: {
             kind: string;
             draftSha?: string;
@@ -1015,9 +1012,10 @@ export default {
       });
       const approvedState = await requestJson<{
         next: string[];
-        values: { commitSha?: string; pendingAuthorPrompt?: unknown };
+        values: { commitSha: string; usage: TurnUsage };
       }>(`${baseUrl}/threads/${studioThreadId}/state`);
       assert.deepEqual(approvedState.next, []);
+      countUsage(approvedState.values.usage);
       const approvedCommitCount = Number(gitIn(studioStoryRoot, "rev-list", "--count", "HEAD"));
       assert.equal(approvedCommitCount, 2, "Expected exactly 1 clean commit after Foundation approval");
       const foundationPath = foundationPrompt.foundationPath!;
@@ -1025,7 +1023,7 @@ export default {
 
       // Rewind in langgraphjs dev back to the foundation_approval checkpoint and request a revision instead!
       const rewoundFork = await requestJson<{
-        checkpoint: { checkpoint_id: string; checkpoint_ns: string };
+        checkpoint: StudioCheckpoint;
       }>(`${baseUrl}/threads/${studioThreadId}/state`, {
         method: "POST",
         body: JSON.stringify({
@@ -1089,14 +1087,10 @@ export default {
       });
       const rewoundDone = await requestJson<{
         next: string[];
-        values?: { usage?: { calls?: number; tokens?: number; costUsd?: number; elapsedMs?: number } };
+        values: { usage: TurnUsage };
       }>(`${baseUrl}/threads/${studioThreadId}/state`);
       assert.deepEqual(rewoundDone.next, []);
-      const turn1Usage = rewoundDone.values?.usage;
-      hitlUsage.calls += turn1Usage?.calls ?? 0;
-      hitlUsage.tokens += turn1Usage?.tokens ?? 0;
-      hitlUsage.costUsd += turn1Usage?.costUsd ?? 0;
-      hitlUsage.elapsedMs += turn1Usage?.elapsedMs ?? 0;
+      countUsage(rewoundDone.values.usage, studioState.values.usage);
       assert.equal(gitIn(studioStoryRoot, "rev-list", "--count", "HEAD"), "2");
       const revisedCdFiles = await collectStoryMarkdownFiles(studioStoryRoot);
       const revisedCdText = [...revisedCdFiles.entries()]
@@ -1104,6 +1098,37 @@ export default {
         .map(([, body]) => body)
         .join("\n");
       assert.match(revisedCdText, /alpine|weather station/i, "Rewound revision must replace setting with alpine weather station");
+
+      // Fork the very checkpoint used to rewind, even after its draft lost
+      // the active ref and the source Thread moved on to a new Foundation.
+      const rewoundCommit = gitIn(studioStoryRoot, "rev-parse", "HEAD");
+      gitIn(studioStoryRoot, "reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all");
+      gitIn(studioStoryRoot, "gc", "--prune=now");
+      const forkStoryRoot = join(workRoot, "forked-story");
+      const fork = await forkStudioCheckpoint({
+        baseUrl, assistantId, sourceThreadId: studioThreadId, checkpoint: rewoundFork.checkpoint,
+        sourceStoryRoot: studioStoryRoot, targetStoryRoot: forkStoryRoot,
+        resume: {
+          kind: "foundation_approval",
+          decision: "approve",
+          acceptedDecisionIds: firstDecisionId ? [firstDecisionId] : [],
+        },
+      });
+      assert.equal(fork.draftSha, firstFoundationDraftSha);
+      const forkDone = await requestJson<{
+        next: string[];
+        values: { storyRoot: string; commitSha: string; usage: TurnUsage };
+      }>(`${baseUrl}/threads/${fork.threadId}/state`);
+      assert.deepEqual(forkDone.next, []);
+      countUsage(forkDone.values.usage, studioState.values.usage);
+      assert.equal(forkDone.values.storyRoot, forkStoryRoot);
+      assert.equal(gitIn(forkStoryRoot, "rev-parse", "HEAD"), forkDone.values.commitSha);
+      assert.equal(
+        gitIn(forkStoryRoot, "rev-parse", "HEAD^{tree}"),
+        gitIn(studioStoryRoot, "rev-parse", `${approvedState.values.commitSha}^{tree}`),
+      );
+      assert.equal(gitIn(studioStoryRoot, "rev-parse", "HEAD"), rewoundCommit);
+      assert.equal(gitIn(studioStoryRoot, "status", "--porcelain"), "");
 
       // Turn 2 in langgraphjs dev: deliberate Protected canon modification must pause at protected_canon_approval.
       const thread2 = await requestJson<{ thread_id: string }>(`${baseUrl}/threads`, {
@@ -1154,17 +1179,13 @@ export default {
       });
       const protectedDone = await requestJson<{
         next: string[];
-        values?: { usage?: { calls?: number; tokens?: number; costUsd?: number; elapsedMs?: number } };
+        values: { usage: TurnUsage };
       }>(`${baseUrl}/threads/${thread2.thread_id}/state`);
       assert.deepEqual(protectedDone.next, []);
       assert.equal(gitIn(studioStoryRoot, "rev-list", "--count", "HEAD"), "3");
-      const turn2Usage = protectedDone.values?.usage;
-      hitlUsage.calls += turn2Usage?.calls ?? 0;
-      hitlUsage.tokens += turn2Usage?.tokens ?? 0;
-      hitlUsage.costUsd += turn2Usage?.costUsd ?? 0;
-      hitlUsage.elapsedMs += turn2Usage?.elapsedMs ?? 0;
+      countUsage(protectedDone.values.usage);
 
-      // Part B: Live boundary Steering pickup + Thread fork on StoryEngine.
+      // The public Steering queue is exercised through StoryEngine.
       const steerRoot = join(workRoot, "steer-fixture");
       await mkdir(steerRoot, { recursive: true });
       const { storyRoot: steerStoryRoot } = await createHarborFixture(steerRoot, skillsDir);
@@ -1214,10 +1235,7 @@ export default {
         requireFoundationApproval: false,
         budget: { maxWallTimeMs: 5 * 60_000, maxModelCalls: 40, maxCostUsd: 1.5 },
       });
-      hitlUsage.calls += steerState.usage.calls;
-      hitlUsage.tokens += steerState.usage.tokens;
-      hitlUsage.costUsd += steerState.usage.costUsd;
-      hitlUsage.elapsedMs += steerState.usage.elapsedMs;
+      countUsage(steerState.usage);
       assert.equal(steerState.pendingAuthorPrompt, null);
       assert.ok(queuedSteering, "Expected Steering to be queued while Work unit 1 was active");
       assert.equal(steeringRecord?.status, "delivered", "Queued Steering must drain at the next intake_and_plan boundary");
@@ -1228,34 +1246,15 @@ export default {
         .join("\n");
       assert.match(taviContent, /compass/i, "Expected delivered boundary Steering to appear in Tavi's character sheet");
 
-      // Fork from the first committed checkpoint (before Tavi was created) into an isolated worktree.
-      const commits = gitIn(steerStoryRoot, "log", "--reverse", "--format=%H").split("\n").filter(Boolean);
-      assert.ok(commits.length >= 3, `Expected >= 3 commits (base + unit 1 + unit 2), got ${commits.length}`);
-      const unit1CommitSha = commits[1]!;
-      const forkTargetRoot = join(workRoot, "forked-story");
-      const forked = await steerEngine.forkThread({
-        ownerId: "bakeoff-owner",
-        sourceThreadId: "steer-thread",
-        targetThreadId: "steer-thread-fork",
-        targetStoryRoot: forkTargetRoot,
-        commitSha: unit1CommitSha,
-      });
-      assert.equal(forked.commitSha, unit1CommitSha);
-      assert.equal(gitIn(forkTargetRoot, "rev-parse", "HEAD"), unit1CommitSha);
-      assert.equal(gitIn(steerStoryRoot, "rev-parse", "HEAD"), commits.at(-1));
-      const forkedFiles = await collectStoryMarkdownFiles(forkTargetRoot);
-      assert.ok(
-        ![...forkedFiles.keys()].some((p) => /tavi/i.test(p)),
-        "Forked worktree at unit 1 commitSha must not contain unit 2's Tavi file",
-      );
-
       details = {
         hitlModel: hitlModelId,
         foundationApprovalVerified: true,
         studioRewindVerified: true,
         protectedCanonApprovalVerified: true,
         boundarySteeringStatus: steeringRecord?.status,
-        forkCommitSha: forked.commitSha,
+        forkSourceCheckpointId: rewoundFork.checkpoint.checkpoint_id,
+        forkDraftSha: fork.draftSha,
+        forkCommitSha: forkDone.values.commitSha,
       };
       passed = true;
     } catch (error) {

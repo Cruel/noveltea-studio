@@ -8,6 +8,8 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { ACTIVE_NOVELTEA_SKILLS } from "../src/index.js";
 
+import { forkStudioCheckpoint, requestJson, waitStudioRun, type StudioCheckpoint } from "./studio-test-support.js";
+
 const engineDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const langgraphBin = join(engineDir, "node_modules/.bin/langgraphjs");
 
@@ -41,7 +43,7 @@ async function createStudioFixture(t: TestContext) {
   );
   await writeFile(
     join(storyRoot, "creative-direction/harbor.md"),
-    "---\nschema: '0.1'\ntype: creative-direction\nid: creative-direction.harbor\ntitle: harbor\nstatus: draft\ndecisions: []\npremise: A watchkeeper races the tide.\ncentral_conflict: The fleet cannot see the fog bank.\ngenre: Adventure\ntone: Quiet tension\nplayer_experience: Warn the fleet.\nscope: One evening on the quay.\n---\nMara keeps watch until the fleet comes home.\n",
+    "---\nschema: '0.1'\ntype: creative-direction\nid: creative-direction.harbor\ntitle: harbor\nstatus: approved\ndecisions:\n  - id: signal\n    statement: Mara signals by flag.\n    origin: user\n    authority: user-protected\npremise: A watchkeeper races the tide.\ncentral_conflict: The fleet cannot see the fog bank.\ngenre: Adventure\ntone: Quiet tension\nplayer_experience: Warn the fleet.\nscope: One evening on the quay.\n---\nMara keeps watch until the fleet comes home.\n",
   );
   for (const name of ACTIVE_NOVELTEA_SKILLS) {
     await mkdir(join(skillsDir, name), { recursive: true });
@@ -70,7 +72,7 @@ function parseAnswer(prompt) {
   const responsesMatch = /\\nAuthor responses: ([^\\n]+)/.exec(prompt);
   if (!responsesMatch) return undefined;
   const exchanges = JSON.parse(responsesMatch[1]);
-  const last = exchanges[exchanges.length - 1];
+  const last = exchanges.findLast(({ response }) => response?.kind === "question_set");
   return last?.response?.answers?.[0]?.text;
 }
 
@@ -113,6 +115,11 @@ export default {
           path: "characters/mara.md",
           oldText: "Mara watches the harbr.",
           newText: \`Mara watches the harbor by \${answer}.\`,
+        });
+        await callTool(request.tools, "edit", {
+          path: "creative-direction/harbor.md",
+          oldText: "Mara signals by flag.",
+          newText: \`Mara signals by \${answer}.\`,
         });
         return { tokens: 15, costUsd: 0.002 };
       }
@@ -210,33 +217,7 @@ async function waitForServerOk(
   throw new Error(`Timed out waiting for ${baseUrl}/ok (${lastError}):\n${logs()}`);
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, {
-    ...init,
-    headers: {
-      "content-type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
-  const text = await response.text();
-  if (!response.ok) {
-    throw new Error(`Request ${init?.method ?? "GET"} ${url} failed (${response.status}): ${text}`);
-  }
-  return text ? (JSON.parse(text) as T) : (undefined as T);
-}
-
-async function waitRun(baseUrl: string, threadId: string, body: unknown): Promise<Record<string, unknown>> {
-  const result = await requestJson<Record<string, unknown>>(`${baseUrl}/threads/${threadId}/runs/wait`, {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
-  if ("__error__" in result) {
-    throw new Error(`Run failed: ${JSON.stringify(result.__error__)}`);
-  }
-  return result;
-}
-
-test("langgraphjs dev serves the production 6-node Story graph with pause, resume, and rewind", async (t) => {
+test("langgraphjs dev serves the production 6-node Story graph with pause, resume, rewind, and draft fork", async (t) => {
   const manifest = JSON.parse(await readFile(join(engineDir, "langgraph.json"), "utf8")) as {
     graphs: Record<string, string>;
   };
@@ -309,7 +290,7 @@ test("langgraphjs dev serves the production 6-node Story graph with pause, resum
   });
   const threadId = thread.thread_id;
 
-  await waitRun(baseUrl, threadId, {
+  await waitStudioRun(baseUrl, threadId, {
     assistant_id: assistantId,
     input: {
       turn: {
@@ -338,7 +319,7 @@ test("langgraphjs dev serves the production 6-node Story graph with pause, resum
   );
   assert.ok(pausedCheckpointEntry, "Expected history to contain the await_author checkpoint");
 
-  await waitRun(baseUrl, threadId, {
+  await waitStudioRun(baseUrl, threadId, {
     assistant_id: assistantId,
     command: {
       resume: {
@@ -347,6 +328,20 @@ test("langgraphjs dev serves the production 6-node Story graph with pause, resum
       },
     },
   });
+
+  async function approveProtectedCanon() {
+    const state = await requestJson<{
+      checkpoint: StudioCheckpoint;
+      next: string[];
+      values: { draftSha: string; pendingAuthorPrompt: { kind: string } };
+    }>(`${baseUrl}/threads/${threadId}/state`);
+    assert.deepEqual(state.next, ["await_author"]);
+    assert.equal(state.values.pendingAuthorPrompt.kind, "protected_canon_approval");
+    const resume = { kind: "protected_canon_approval", decision: "approve", draftSha: state.values.draftSha } as const;
+    await waitStudioRun(baseUrl, threadId, { assistant_id: assistantId, command: { resume } });
+    return { checkpoint: state.checkpoint, draftSha: state.values.draftSha, resume };
+  }
+  const staged = await approveProtectedCanon();
 
   const completedState = await requestJson<{
     next: string[];
@@ -368,7 +363,7 @@ test("langgraphjs dev serves the production 6-node Story graph with pause, resum
     }),
   });
 
-  await waitRun(baseUrl, threadId, {
+  await waitStudioRun(baseUrl, threadId, {
     assistant_id: assistantId,
     checkpoint: forked.checkpoint,
     command: {
@@ -379,6 +374,7 @@ test("langgraphjs dev serves the production 6-node Story graph with pause, resum
     },
   });
 
+  await approveProtectedCanon();
   const rewoundState = await requestJson<{
     next: string[];
     values: { pendingAuthorPrompt?: { kind: string } | null };
@@ -390,4 +386,23 @@ test("langgraphjs dev serves the production 6-node Story graph with pause, resum
   assert.doesNotMatch(finalMara, /lantern/);
   assert.equal(f.git("rev-list", "--count", "HEAD"), "2");
   assert.equal(f.git("status", "--porcelain"), "");
+
+  const rewoundSha = f.git("rev-parse", "HEAD");
+  f.git("reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all");
+  f.git("gc", "--prune=now");
+  const targetStoryRoot = join(f.root, "forked-story");
+  const fork = await forkStudioCheckpoint({
+    baseUrl, assistantId, sourceThreadId: threadId, checkpoint: staged.checkpoint,
+    sourceStoryRoot: f.storyRoot, targetStoryRoot, resume: staged.resume,
+  });
+  const forkState = await requestJson<{
+    next: string[];
+    values: { storyRoot: string; commitSha: string };
+  }>(`${baseUrl}/threads/${fork.threadId}/state`);
+  assert.deepEqual(forkState.next, []);
+  assert.equal(forkState.values.storyRoot, targetStoryRoot);
+  assert.equal(forkState.values.commitSha, staged.draftSha);
+  assert.match(await readFile(join(targetStoryRoot, "characters/mara.md"), "utf8"), /harbor by lantern/);
+  assert.equal(f.git("rev-parse", "HEAD"), rewoundSha);
+  assert.equal(await readFile(join(f.storyRoot, "characters/mara.md"), "utf8"), finalMara);
 });

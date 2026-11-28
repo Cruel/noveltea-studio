@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
   ACTIVE_NOVELTEA_SKILLS, StoryEngine, runNovelteaNarrative,
@@ -1408,6 +1408,22 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
   assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
   assert.equal(f.git("status", "--porcelain"), "");
+
+  // The proposal and the approved commit are siblings. Expire reflogs as well
+  // so the fork has to rely on a durable ref.
+  f.git("reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all");
+  f.git("gc", "--prune=now");
+  const fork = await reopened.forkThread({
+    ownerId: turn.ownerId,
+    sourceThreadId: turn.threadId,
+    targetThreadId: "foundation-proposal",
+    targetStoryRoot: join(dirname(f.storyRoot), "foundation-proposal"),
+    draftSha: stagedDraftSha,
+  });
+  assert.equal(fork.commitSha, f.base);
+  assert.equal(fork.draftSha, stagedDraftSha);
+  assert.equal(await readFile(join(fork.storyRoot, "creative-direction/lighthouse.md"), "utf8"), foundationMd);
+  assert.equal(f.git("rev-parse", "HEAD"), completed.commitSha);
 
   const validated = await runNovelteaNarrative({ subcommand: "validate" }, { storyRoot: f.storyRoot });
   assert.equal(validated.exitCode, 0);

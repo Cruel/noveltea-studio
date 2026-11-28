@@ -175,9 +175,8 @@ function buildRoleSystemAddendum(
     );
   } else {
     lines.push(
-      "Role: Independent Editorial reviewer (read-only). Inspect the host-pinned diff with git_diff and Story context with noveltea_narrative context --kind review, then call submit_review exactly once.",
-      "Reserve blockers strictly for genuine defects that must be fixed before committing; put optional polish in suggestions.",
-      "After calling submit_review once and receiving confirmation, stop immediately and reply briefly without calling submit_review again.",
+      "Role: Independent reviewer (read-only). Follow the review criteria in the request and record one successful submission using the provided reporting tool specified there.",
+      "If the tool rejects the submission, correct the arguments and retry. After the tool confirms submission, stop immediately and reply briefly.",
     );
   }
 

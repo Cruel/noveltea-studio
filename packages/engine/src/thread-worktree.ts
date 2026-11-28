@@ -77,6 +77,10 @@ export async function openThreadWorktree(storyRoot: string) {
     return `refs/noveltea/rescue/${threadId}/${randomUUID()}`;
   }
 
+  function historyRef(sha: string) {
+    return `refs/noveltea/history/${sha}`;
+  }
+
   async function updateRefs(...commands: string[]) {
     const transaction = exec("git", ["update-ref", "--stdin"], { cwd, env: repositorySubprocessEnv() });
     transaction.child.stdin?.end(`${commands.join("\n")}\n`);
@@ -182,7 +186,11 @@ export async function openThreadWorktree(storyRoot: string) {
       if (!(await matchesTree(actual.commitSha)) && !discarding) {
         ref = await rescueDirtyWorktree(actual.commitSha, threadId);
       }
-      await git("update-ref", "-m", "Reconcile Thread checkpoint", branchRef ?? actual.branchRef, verifiedCommit, actual.commitSha);
+      // Rewinding can remove the old tip and its ancestors from the Thread branch.
+      await updateRefs(
+        `update ${historyRef(actual.commitSha)} ${actual.commitSha}`,
+        `update ${branchRef ?? actual.branchRef} ${verifiedCommit} ${actual.commitSha}`,
+      );
     } else if (!discarding) {
       ref = await rescueDirtyWorktree(verifiedExpected, threadId);
     }
@@ -193,14 +201,23 @@ export async function openThreadWorktree(storyRoot: string) {
     return ref;
   }
 
-  async function deleteRefCommands(refs: readonly string[], excludeRef?: string): Promise<string[]> {
-    const commands: string[] = [];
+  async function readDraftRefs(refs: readonly string[]) {
+    const drafts = new Map<string, string>();
     for (const ref of new Set(refs)) {
-      if (ref === excludeRef) continue;
       const sha = await readRef(ref);
-      if (sha) commands.push(`delete ${ref} ${sha}`);
+      if (sha) drafts.set(ref, sha);
     }
-    return commands;
+    return drafts;
+  }
+
+  function releaseDraftCommands(drafts: ReadonlyMap<string, string>, checkpointSha?: string | null): string[] {
+    const retained = new Set(drafts.values());
+    if (checkpointSha) retained.add(checkpointSha);
+    // Release the mutable slots and retain their commits in one Git transaction.
+    return [
+      ...Array.from(retained, (sha) => `update ${historyRef(sha)} ${sha}`),
+      ...Array.from(drafts, ([ref, sha]) => `delete ${ref} ${sha}`),
+    ];
   }
 
   return {
@@ -213,14 +230,18 @@ export async function openThreadWorktree(storyRoot: string) {
       const previous = await readRef(ref);
       const sha = await snapshotTree(baseSha, message);
       if (previous && previous !== sha) {
-        await updateRefs(`create ${rescueRef(threadId)} ${previous}`, `update ${ref} ${sha} ${previous}`);
+        await updateRefs(
+          `create ${rescueRef(threadId)} ${previous}`,
+          `update ${historyRef(previous)} ${previous}`,
+          `update ${ref} ${sha} ${previous}`,
+        );
       } else if (!previous) {
         await git("update-ref", ref, sha, "");
       }
       return sha;
     },
-    async discardDrafts(refs: readonly string[]) {
-      const commands = await deleteRefCommands(refs);
+    async releaseDrafts(refs: readonly string[], checkpointSha: string | null) {
+      const commands = releaseDraftCommands(await readDraftRefs(refs), checkpointSha);
       if (commands.length > 0) await updateRefs(...commands);
     },
     async checkpoint({ branchRef, commitSha, draftRef, draftSha, threadId, pruneDraftRefs = [], skipEmpty = false, signal }: {
@@ -238,22 +259,25 @@ export async function openThreadWorktree(storyRoot: string) {
       if (actual.branchRef !== branchRef) {
         throw new Error("Thread HEAD no longer matches the Turn checkpoint.");
       }
+      const drafts = await readDraftRefs([draftRef, ...pruneDraftRefs]);
       // The Git transaction may have completed before LangGraph saved this node's result.
       if (actual.commitSha === draftSha) {
         const rescueRef = await reconcile(draftSha, threadId, { branchRef, commitSha: draftSha });
+        await updateRefs(...releaseDraftCommands(drafts, draftSha));
         return { rescueRef, commitSha: draftSha };
       }
       const rescueRef = await reconcile(draftSha, threadId, { branchRef, commitSha });
-      const existingDraftRef = await readRef(draftRef);
-      if (existingDraftRef !== null && existingDraftRef !== draftSha) {
+      const existingDraftSha = drafts.get(draftRef);
+      // A rewind can select a verified snapshot from before the slot was reused.
+      if (existingDraftSha && existingDraftSha !== draftSha &&
+        await readRef(historyRef(draftSha)) !== draftSha) {
         throw new Error("Draft ref no longer points to the verified draft.");
       }
       // A repair requested by a review-only unit may leave the Story unchanged.
       const unchanged = skipEmpty && await matchesTree(commitSha);
       const commands = [
         unchanged ? `verify ${branchRef} ${commitSha}` : `update ${branchRef} ${draftSha} ${commitSha}`,
-        ...(existingDraftRef === draftSha ? [`delete ${draftRef} ${draftSha}`] : []),
-        ...await deleteRefCommands(pruneDraftRefs, draftRef),
+        ...releaseDraftCommands(drafts, draftSha),
       ];
       // Promote the verified commit object: the index already contains its tree.
       signal?.throwIfAborted();
@@ -288,8 +312,9 @@ export async function openThreadWorktree(storyRoot: string) {
       const draftRefs: string[] = [];
       const rollback = async () => {
         await git("worktree", "remove", "--force", realTargetRoot).catch(() => undefined);
-        const commands = await deleteRefCommands(draftRefs).catch(() => [] as string[]);
-        if (commands.length > 0) await updateRefs(...commands).catch(() => undefined);
+        if (verifiedDraft && draftRefs[0]) {
+          await git("update-ref", "-d", draftRefs[0], verifiedDraft).catch(() => undefined);
+        }
         await git("branch", "-D", branchName).catch(() => undefined);
       };
       let targetStory: string;

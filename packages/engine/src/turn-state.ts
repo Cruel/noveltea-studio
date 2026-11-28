@@ -1,0 +1,102 @@
+import { Annotation } from "@langchain/langgraph";
+import { z } from "zod";
+import type { AuthorExchange, AuthorPrompt } from "./author-prompt.js";
+import type { ValidationFeedback } from "./draft-validation.js";
+import type { ReviewFeedback, ReviewLens } from "./editorial-review.js";
+import { ACTIVE_NOVELTEA_SKILLS } from "./skills.js";
+import { turnBudgetSchema, type BudgetLimit, type TurnBudget, type TurnUsage } from "./turn-budget.js";
+import type { TurnPausePrompt } from "./turn-controls.js";
+
+export const threadIdSchema = z.string().regex(/^[a-zA-Z0-9_-]+$/);
+
+export const threadKeySchema = z.object({
+  ownerId: z.string().min(1),
+  threadId: threadIdSchema,
+});
+
+export const startTurnSchema = threadKeySchema.extend({
+  storyRoot: z.string().min(1),
+  objective: z.string().trim().min(1),
+  mode: z.enum(["collaborative", "autonomous"]).default("collaborative"),
+  requireFoundationApproval: z.boolean().default(true),
+  budget: turnBudgetSchema.default({}),
+});
+
+export const MAX_UNIT_TITLE_LENGTH = 72;
+export const unitSchema = z.object({
+  title: z.string().trim().min(1).max(MAX_UNIT_TITLE_LENGTH).regex(/^[^\r\n]+$/).optional()
+    .describe("Optional concise Git commit subject (one line, at most 72 characters)."),
+  objective: z.string().trim().min(1),
+  skills: z.array(z.enum(ACTIVE_NOVELTEA_SKILLS)),
+  review: z.enum(["trivial", "standard", "final"]).optional(),
+  reviewOnly: z.literal(true).optional(),
+  milestone: z.object({
+    id: z.string().trim().regex(/^milestone\.[a-z0-9-]+$/),
+    stage: z.enum(["foundation", "architecture", "interactive", "composition", "review"]),
+  }).optional(),
+});
+export const workUnitReset = {
+  writerSessionId: null,
+  validationRetryCount: 0,
+  reviewRound: 0,
+  approvedProtectedDraftSha: null,
+  approvedFoundationDraftSha: null,
+};
+export type UnitDispatch = z.infer<typeof unitSchema>;
+export type PlanUnit = UnitDispatch & { status: "pending" | "committed" };
+export const continueTurnSchema = z.strictObject({ kind: z.literal("continue"), budget: turnBudgetSchema.optional() });
+
+export type WorkNode = "intake_and_plan" | "author_unit" | "merge_and_validate" | "independent_review" | "commit_checkpoint";
+
+export const emptyUsage: TurnUsage = { calls: 0, tokens: 0, costUsd: 0, elapsedMs: 0 };
+
+export interface LensResult {
+  lens: ReviewLens;
+  feedback?: ReviewFeedback;
+  usage: TurnUsage;
+  stoppedForBudget?: BudgetLimit;
+  rescueRef?: string | null;
+}
+
+export const Turn = Annotation.Root({
+  ownerId: Annotation<string>(),
+  threadId: Annotation<string>(),
+  storyRoot: Annotation<string>(),
+  branchRef: Annotation<string>(),
+  objective: Annotation<string>(),
+  mode: Annotation<"collaborative" | "autonomous">(),
+  requireFoundationApproval: Annotation<boolean>(),
+  commitSha: Annotation<string>(),
+  turnBaseSha: Annotation<string>(),
+  draftSha: Annotation<string | null>(),
+  draftRefs: Annotation<string[]>(),
+  storyHasFoundation: Annotation<boolean>(),
+  plan: Annotation<PlanUnit[]>(),
+  activeUnits: Annotation<(UnitDispatch & { draftStep: string })[]>(),
+  pendingAuthorPrompt: Annotation<AuthorPrompt | TurnPausePrompt | null>(),
+  authorResponses: Annotation<AuthorExchange[]>(),
+  reviewerFeedback: Annotation<ReviewFeedback[]>(),
+  writerSessionId: Annotation<string | null>(),
+  validationRetryCount: Annotation<number>(),
+  validationFeedback: Annotation<ValidationFeedback | null>(),
+  approvedProtectedDraftSha: Annotation<string | null>(),
+  approvedFoundationDraftSha: Annotation<string | null>(),
+  reviewRound: Annotation<number>(),
+  budget: Annotation<TurnBudget>(),
+  usage: Annotation<TurnUsage>(),
+  cancelled: Annotation<boolean>(),
+  rescueRef: Annotation<string | null>(),
+});
+
+export type TurnState = typeof Turn.State;
+export type StartTurnInput = z.input<typeof startTurnSchema>;
+
+export const TurnInput = Annotation.Root({ turn: Annotation<StartTurnInput | null>() });
+export const GraphState = Annotation.Root({
+  ...Turn.spec, ...TurnInput.spec, continueAt: Annotation<WorkNode | null>(),
+  completedLenses: Annotation<Partial<Record<ReviewLens, ReviewFeedback>>>(),
+  lensResults: Annotation<LensResult[], LensResult[] | null>({
+    reducer: (results, update) => update === null ? [] : [...results, ...update],
+    default: () => [],
+  }),
+});

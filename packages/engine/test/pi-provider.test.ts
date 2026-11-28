@@ -394,6 +394,7 @@ import {
   type PiRole,
   type PiRoleConfigs,
 } from "../src/index.js";
+import { assessNarrative } from "./narrative-rubric.js";
 
 interface RecordedModelCall {
   readonly model: Model<Api>;
@@ -663,6 +664,54 @@ function roleFromTools(toolNames: readonly string[]): PiRole {
   if (toolNames.includes("submit_review")) return "reviewer";
   return "author";
 }
+
+test("the Pi reviewer follows the narrative rubric submission contract", async (t) => {
+  const f = await createFixture(t);
+  const model = makeModel("openai-codex", "gpt-6.2-sol");
+  const grade = { score: 2, evidence: "Example evidence for the submission contract." };
+  const criteria = { prose: grade, mystery: grade, branchContinuity: grade, endings: grade };
+  const fake = createFakeModelRuntime([model], (call, index) => {
+    if (index === 0) {
+      return { toolCalls: [{
+        name: "submit_narrative_rubric",
+        arguments: { criteria, endings: [{
+          routeId: "route", eventId: "event.ending", branchId: "event.ending#choice/reveal",
+          contentId: "authored-content.ending", consequence: "The truth becomes public.",
+        }] },
+      }] };
+    }
+    if (index === 1) {
+      return { toolCalls: [{ name: "submit_narrative_rubric", arguments: { criteria, endings: [] } }] };
+    }
+    return { text: "Assessment recorded." };
+  });
+  const result = await assessNarrative({
+    runtime: createPiRuntimeProvider({ modelRuntime: fake.runtime, sessionsDir: f.sessionsDir }),
+    roleConfig: { model: "openai-codex/gpt-6.2-sol" },
+    storyRoot: f.storyRoot,
+    skillsDir: f.skillsDir,
+    commitSha: f.git("rev-parse", "HEAD"),
+    metrics: { routes: [], routeBounds: {}, contentFootprint: { totalWordCount: 0, authoredContent: [] } },
+    files: new Map(),
+  });
+
+  const call = fake.calls[0];
+  assert.ok(call);
+  assert.match(call.systemPrompt, /Independent reviewer \(read-only\)/);
+  assert.doesNotMatch(call.systemPrompt, /\bsubmit_review\b/);
+  assert.ok(call.toolNames.includes("submit_narrative_rubric"));
+  assert.ok(!call.toolNames.includes("submit_review"));
+  const request = call.context.messages.find((message) => message.role === "user");
+  assert.match(JSON.stringify(request?.content), /Use submit_narrative_rubric to record one successful assessment/);
+  assert.match(call.systemPrompt, /If the tool rejects the submission, correct the arguments and retry/);
+  const rejected = fake.calls[1]?.context.messages.at(-1);
+  const accepted = fake.calls[2]?.context.messages.at(-1);
+  assert.equal(rejected?.role, "toolResult");
+  assert.equal(rejected.isError, true);
+  assert.equal(accepted?.role, "toolResult");
+  assert.equal(accepted.isError, false);
+  assert.deepEqual(result.report, { criteria, endings: [] });
+});
 
 test("createPiRuntimeProvider executes a StoryEngine Turn with per-role models, Luna thinking floor, host-resolved skills, zero bash, and usage capture", async (t) => {
   const f = await createFixture(t);

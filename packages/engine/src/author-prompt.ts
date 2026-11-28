@@ -351,3 +351,7 @@ export function responseSchemaForPrompt(prompt: AuthorPrompt) {
 export function parseAuthorResponse(prompt: AuthorPrompt, input: unknown): AuthorResponse {
   return responseSchemaForPrompt(prompt).parse(input);
 }
+
+export function formatAuthorContext(authorResponses: readonly AuthorExchange[]): string {
+  return authorResponses.length ? `\nAuthor responses: ${JSON.stringify(authorResponses)}` : "";
+}
