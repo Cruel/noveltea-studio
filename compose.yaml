@@ -1,0 +1,147 @@
+services:
+  sandbox-image:
+    image: ${NT_SANDBOX_IMAGE:-noveltea-studio-sandbox:local}
+    build:
+      context: .
+      dockerfile: deploy/sandbox.Dockerfile
+      args:
+        ENGINE_SOURCE: studio-init
+      additional_contexts:
+        studio-init: service:init
+    profiles: [build]
+    command: ["true"]
+    network_mode: none
+  init:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+      target: init
+    environment:
+      NT_INIT_MANAGED: "1"
+      STUDIO_DATA_DIR: /data
+    volumes:
+      - noveltea-data:/data
+      - sandbox-runtime:/run/noveltea
+      - noveltea-skills:/opt/noveltea-skills
+      - type: bind
+        source: ${NOVELTEA_SKILLS_DIR:?Set NOVELTEA_SKILLS_DIR}
+        target: /source-skills
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [database]
+  controller:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+      target: controller
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment:
+      NT_INIT_MANAGED: "1"
+      STUDIO_DATA_DIR: /data
+      STUDIO_GIT_CACHE_DIR: /cache
+      NT_SANDBOX_SOCKET: /run/noveltea/controller.sock
+      NT_SANDBOX_TOKEN_FILE: /run/noveltea/token
+      NT_SANDBOX_CACHE_VOLUME: ${COMPOSE_PROJECT_NAME}_noveltea-cache
+      NT_SANDBOX_SKILLS_VOLUME: ${COMPOSE_PROJECT_NAME}_noveltea-skills
+      NT_SANDBOX_IMAGE: ${NT_SANDBOX_IMAGE:-noveltea-studio-sandbox:local}
+      NT_SANDBOX_NAMESPACE: ${COMPOSE_PROJECT_NAME}
+      DOCKER_HOST: unix:///run/docker.sock
+    volumes:
+      - noveltea-data:/data
+      - noveltea-cache:/cache:ro
+      - sandbox-runtime:/run/noveltea
+      - type: bind
+        source: ${NT_DOCKER_SOCKET:?Set rootless NT_DOCKER_SOCKET}
+        target: /run/docker.sock
+        bind:
+          create_host_path: false
+    networks: [database]
+    healthcheck:
+      test: ["CMD", "node", "/app/deploy/health.mjs", "controller"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+  agent:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+      target: agent
+      additional_contexts:
+        noveltea-cli: ${NOVELTEA_CLI_DIR:?Set NOVELTEA_CLI_DIR}
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      controller:
+        condition: service_healthy
+    environment:
+      NT_INIT_MANAGED: "1"
+      STUDIO_AUTH_MODE: oauth
+      STUDIO_DATA_DIR: /data
+      STUDIO_GIT_CACHE_DIR: /cache
+      NOVELTEA_SKILLS_DIR: /opt/noveltea-skills
+      NT_REQUIRE_SANDBOX_TOOLS: "1"
+      NT_SANDBOX_SOCKET: /run/noveltea/controller.sock
+      NT_SANDBOX_TOKEN_FILE: /run/noveltea/token
+      NT_AGENT_RPC_HOST: 0.0.0.0
+      NT_AGENT_RPC_TOKEN: ${NT_AGENT_RPC_TOKEN:?Set NT_AGENT_RPC_TOKEN}
+      NT_PI_CREDENTIAL_KEY: ${NT_PI_CREDENTIAL_KEY:?Set NT_PI_CREDENTIAL_KEY}
+      STUDIO_GIT_OWNER_BYTES: ${STUDIO_GIT_OWNER_BYTES:-5368709120}
+      STUDIO_GIT_GLOBAL_BYTES: ${STUDIO_GIT_GLOBAL_BYTES:-21474836480}
+      STUDIO_GIT_STORY_BYTES: ${STUDIO_GIT_STORY_BYTES:-536870912}
+      STUDIO_GIT_STORY_BLOBS: ${STUDIO_GIT_STORY_BLOBS:-20000}
+    volumes:
+      - noveltea-data:/data
+      - noveltea-cache:/cache
+      - noveltea-skills:/opt/noveltea-skills:ro
+      - sandbox-runtime:/run/noveltea:ro
+    networks: [default, database]
+    healthcheck:
+      test: ["CMD", "node", "/app/deploy/health.mjs", "agent"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+  web:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+      target: web
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      agent:
+        condition: service_healthy
+    environment:
+      NT_INIT_MANAGED: "1"
+      STUDIO_AUTH_MODE: oauth
+      STUDIO_DATA_DIR: /data
+      HOST: 0.0.0.0
+      PORT: "3000"
+      NT_AGENT_RPC_URL: http://agent:3001
+      NT_AGENT_RPC_TOKEN: ${NT_AGENT_RPC_TOKEN:?Set NT_AGENT_RPC_TOKEN}
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:?Set BETTER_AUTH_URL}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?Set BETTER_AUTH_SECRET}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GITLAB_CLIENT_ID: ${GITLAB_CLIENT_ID:-}
+      GITLAB_CLIENT_SECRET: ${GITLAB_CLIENT_SECRET:-}
+    volumes:
+      - noveltea-data:/data
+    ports:
+      - "${STUDIO_BIND_ADDRESS:-127.0.0.1}:${STUDIO_PORT:-3000}:3000"
+    networks: [default, database]
+    healthcheck:
+      test: ["CMD", "node", "/app/deploy/health.mjs", "web"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+networks:
+  database:
+    internal: true
+volumes:
+  noveltea-data:
+  noveltea-cache:
+  noveltea-skills:
+  sandbox-runtime:

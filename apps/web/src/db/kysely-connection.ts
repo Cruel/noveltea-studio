@@ -29,7 +29,7 @@ export interface SharedDatabase<DB> {
   close(): Promise<void>
 }
 export type DatabaseOptions = (
-  | { backend: 'sqlite'; path: string; busyTimeoutMs?: number; contentionBudgetMs?: number }
+  | { backend: 'sqlite'; path: string; fileMustExist?: boolean; busyTimeoutMs?: number; contentionBudgetMs?: number }
   | { backend: 'postgres'; connection: Omit<PoolConfig, 'max'>; poolSize?: number }
 ) & { maxAttempts?: number }
 
@@ -83,9 +83,9 @@ export function openSchemaConnection<DB = StudioDb>(options: DatabaseOptions): {
     const timeout = bounded(options.busyTimeoutMs ?? 500, 'busyTimeoutMs', 0, 5000)
     if (options.path !== ':memory:') {
       if (!isAbsolute(options.path)) throw new Error('Studio database path must be absolute')
-      mkdirSync(dirname(options.path), { recursive: true, mode: 0o700 })
+      if (!options.fileMustExist) mkdirSync(dirname(options.path), { recursive: true, mode: 0o700 })
     }
-    const sqlite = new Database(options.path, { timeout })
+    const sqlite = new Database(options.path, { timeout, fileMustExist: options.fileMustExist ?? false })
     sqliteHandle = sqlite
     try {
       if (options.path !== ':memory:') {

@@ -29,7 +29,7 @@ export function readAuthConfig(env: NodeJS.ProcessEnv = process.env, host = env.
   for (const provider of ['github', 'gitlab'] as const) {
     const clientId = env[provider.toUpperCase() + '_CLIENT_ID']
     const clientSecret = env[provider.toUpperCase() + '_CLIENT_SECRET']
-    if (clientId !== undefined || clientSecret !== undefined) {
+    if (clientId || clientSecret) {
       if (!clientId?.trim() || !clientSecret?.trim()) throw new Error('Incomplete OAuth credentials for ' + provider)
       providers[provider] = { clientId, clientSecret }
     }

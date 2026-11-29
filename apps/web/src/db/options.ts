@@ -21,7 +21,7 @@ export function loadStudioEnv(role?: 'agent-worker') {
   if (envLoaded) return
   envLoaded = true
   // Split processes receive explicit, disjoint environment allowlists.
-  if (role === 'agent-worker' || process.env.NT_AGENT_RPC_URL !== undefined || process.env.NT_AGENT_RPC_TOKEN !== undefined) return
+  if (process.env.NT_INIT_MANAGED === '1' || role === 'agent-worker' || process.env.NT_AGENT_RPC_URL !== undefined || process.env.NT_AGENT_RPC_TOKEN !== undefined) return
   const repoRoot =
     findRepoRoot(process.cwd()) ??
     findRepoRoot(dirname(fileURLToPath(import.meta.url)))

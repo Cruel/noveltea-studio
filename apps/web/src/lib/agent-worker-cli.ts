@@ -1,7 +1,7 @@
 import { lstat, readFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { databaseOptions, loadStudioEnv } from '../db/options'
-import { openMigratedDatabase } from '../db/migrations'
+import { openRuntimeDatabase } from '../db/migrations'
 import { readAgentWorkerConfig } from './auth-config'
 import { createEmbeddedServices } from './worker-services.server'
 import { createAgentWorkerServer } from './agent-worker-rpc.server'
@@ -32,7 +32,7 @@ async function main() {
   const port = Number(process.env.NT_AGENT_RPC_PORT ?? 3001)
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid agent worker port.')
   await checkSandbox()
-  const connection = await openMigratedDatabase(options)
+  const connection = await openRuntimeDatabase(options)
   try {
     const services = await createEmbeddedServices(connection, options, 'oauth')
     await services.turns.recoverInterruptedThreads()

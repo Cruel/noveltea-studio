@@ -38,7 +38,7 @@
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.2",
     "kysely": "0.29.7",
-    "lucide-react": "^1.66.0",
+    "lucide-react": "^1.82.0",
     "pg": "^8.23.1",
     "react": "19.2.0",
     "react-dom": "19.2.0",

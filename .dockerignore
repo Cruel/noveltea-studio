@@ -1,0 +1,13 @@
+.git
+**/.git
+**/node_modules
+**/dist
+**/.output
+**/.local
+**/.tanstack
+**/.vite
+**/.env
+**/.env.*
+**/*.sqlite*
+**/*.db*
+**/*.tsbuildinfo

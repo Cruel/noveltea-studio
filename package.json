@@ -13,6 +13,7 @@
     "typecheck": "pnpm --filter @noveltea/engine build && pnpm -r typecheck",
     "test": "pnpm --filter @noveltea/engine build && pnpm -r test",
     "check": "pnpm typecheck && pnpm test && pnpm build",
-    "dev": "pnpm --filter @noveltea/engine build && pnpm --filter @noveltea/studio dev"
+    "dev": "pnpm --filter @noveltea/engine build && pnpm --filter @noveltea/studio dev",
+    "cert:compose": "node deploy/certify-compose.mjs"
   }
 }

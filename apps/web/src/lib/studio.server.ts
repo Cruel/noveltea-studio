@@ -1,5 +1,6 @@
-import { openMigratedDatabase } from '../db/migrations'
-import { databaseOptions } from '../db/options'
+import { openRuntimeDatabase } from '../db/migrations'
+import { assertCheckpointerReady } from './checkpointer.server'
+import { databaseOptions, studioDataDir } from '../db/options'
 import { StudioStore } from '../db/studio-store'
 import { getRequest } from '@tanstack/react-start/server'
 import { readAuthConfig, readAgentRpcConfig } from './auth-config'
@@ -13,8 +14,9 @@ import { threadEventResponse } from './turn-http.server'
 async function initializeStudio() {
   const options = databaseOptions()
   const config = readAuthConfig()
-  const connection = await openMigratedDatabase(options)
+  const connection = await openRuntimeDatabase(options)
   try {
+    if (process.env.NT_INIT_MANAGED === '1') await assertCheckpointerReady(options, studioDataDir())
     const store = new StudioStore(connection.shared)
     const auth = config.mode === 'oauth' ? createStudioAuth(connection.db, config) : undefined
     const hosting = createGitHosting(config, store, auth)

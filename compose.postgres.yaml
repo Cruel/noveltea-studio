@@ -1,0 +1,46 @@
+x-app-db: &app-db
+  DATABASE_URL: postgres://studio_app:${STUDIO_POSTGRES_PASSWORD:?Set STUDIO_POSTGRES_PASSWORD}@postgres:5432/studio
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: studio
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      STUDIO_POSTGRES_PASSWORD: ${STUDIO_POSTGRES_PASSWORD:?Set STUDIO_POSTGRES_PASSWORD}
+      STUDIO_CONTROLLER_PASSWORD: ${STUDIO_CONTROLLER_PASSWORD:?Set STUDIO_CONTROLLER_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./deploy/postgres-init.sh:/docker-entrypoint-initdb.d/10-studio.sh:ro
+    networks: [database]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d studio"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+  init:
+    environment:
+      <<: *app-db
+      NT_COMPOSE_CONTROLLER_GRANT: "1"
+    depends_on:
+      postgres:
+        condition: service_healthy
+  controller:
+    environment:
+      DATABASE_URL: postgres://studio_controller:${STUDIO_CONTROLLER_PASSWORD:?Set STUDIO_CONTROLLER_PASSWORD}@postgres:5432/studio
+    volumes: !override
+      - noveltea-cache:/cache:ro
+      - sandbox-runtime:/run/noveltea
+      - type: bind
+        source: ${NT_DOCKER_SOCKET:?Set rootless NT_DOCKER_SOCKET}
+        target: /run/docker.sock
+        bind:
+          create_host_path: false
+    tmpfs: [/data]
+  agent:
+    environment: *app-db
+  web:
+    environment: *app-db
+    volumes: !reset []
+volumes:
+  postgres-data:

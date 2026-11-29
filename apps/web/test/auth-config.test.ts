@@ -12,6 +12,8 @@ test('OAuth boot rejects incomplete configuration and enables only configured pr
   const config = readAuthConfig(env, '0.0.0.0')
   assert.equal(config.mode, 'oauth')
   if (config.mode === 'oauth') assert.deepEqual(Object.keys(config.providers), ['github'])
+  const compose = readAuthConfig({ ...env, GITLAB_CLIENT_ID: '', GITLAB_CLIENT_SECRET: '' }, '0.0.0.0')
+  if (compose.mode === 'oauth') assert.deepEqual(Object.keys(compose.providers), ['github'])
   for (const change of [{ BETTER_AUTH_URL: 'http://studio.example' }, { BETTER_AUTH_SECRET: 'weak' },
     { GITLAB_CLIENT_ID: 'partial' }, { NT_PI_CREDENTIAL_KEY: 'bad' }, { GITHUB_CLIENT_SECRET: undefined }]) {
     assert.throws(() => readAuthConfig({ ...env, ...change }))
