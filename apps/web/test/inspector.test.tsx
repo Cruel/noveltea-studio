@@ -5,8 +5,12 @@ import { recordHighlights, applyInspectorEvent, type Catalog } from '../src/lib/
 
 import { JSDOM } from 'jsdom'
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost', pretendToBeVisual: true })
-Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
-  Element: dom.window.Element, Node: dom.window.Node, MutationObserver: dom.window.MutationObserver,
+class ResizeObserverStub { observe() {} unobserve() {} disconnect() {} }
+class DOMMatrixStub { m41 = 0; m42 = 0; a = 1; d = 1 }
+Object.assign(globalThis, { window: dom.window, document: dom.window.document, localStorage: dom.window.localStorage,
+  HTMLElement: dom.window.HTMLElement, SVGElement: dom.window.SVGElement, Element: dom.window.Element, Node: dom.window.Node,
+  MouseEvent: dom.window.MouseEvent, MutationObserver: dom.window.MutationObserver, ResizeObserver: ResizeObserverStub,
+  DOMMatrix: DOMMatrixStub, DOMMatrixReadOnly: DOMMatrixStub,
   getComputedStyle: dom.window.getComputedStyle.bind(dom.window), requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
   cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window) })
 const { Inspector, Outline, Explorer, Diff } = await import('../src/components/story-inspector')
@@ -23,9 +27,9 @@ const catalog: Catalog = {
   files: [{ path: 'milestones/one.md', size: 100 }, { path: 'authored-content/text.md', size: 150, wordCount: 42 }], diagnostics: [], readiness: { foundation: 'passed' }, approvedReadiness: {},
   totalWordCount: 42, routes: [{ id: 'route', wordCount: 42, totalMinutes: 3 }], stagedPaths: [], verifiedPaths: [], milestoneIds: [],
 }
-test('Story inspector has four tabs and Outline groups native records and activity', () => {
+test('Story inspector has five tabs and Outline groups native records and activity', () => {
   const html = renderToStaticMarkup(<Inspector />)
-  for (const tab of ['Outline', 'Explorer', 'Diff', 'Timeline']) assert.match(html, new RegExp(tab))
+  for (const tab of ['Outline', 'Explorer', 'Graph', 'Diff', 'Timeline']) assert.match(html, new RegExp(tab))
   const activity = applyInspectorEvent({ milestoneIds: ['milestone.one'] }, {
     type: 'draft_snapshotted', ownerId: 'owner', threadId: 'thread', draftSha: 'draft', changedPaths: ['authored-content/text.md'],
   })
@@ -99,5 +103,7 @@ test('Inspector ignores cross-Thread intents, follows a renamed record and repor
     assert.equal(screen.queryByRole('heading', { name: 'Renamed record' }), null)
     view.rerender(ui(undefined, { threadId: 'thread', paths: [renamed], pinned: false }))
     await waitFor(() => assert.equal(screen.getByRole('tab', { name: 'Explorer' }).getAttribute('aria-selected'), 'true'))
+    view.rerender(ui({ threadId: 'thread', tab: 'graph', recordId: 'milestone.one', focusToken: 2 }))
+    await waitFor(() => assert.equal(screen.getByRole('tab', { name: 'Graph' }).getAttribute('aria-selected'), 'true'))
   } finally { cleanup(); client.clear(); globalThis.fetch = originalFetch }
 })

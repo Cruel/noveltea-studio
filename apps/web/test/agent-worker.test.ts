@@ -1,21 +1,35 @@
 import assert from 'node:assert/strict'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { execFile } from 'node:child_process'
+import { createHmac } from 'node:crypto'
 import { test } from 'node:test'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite'
 import { openMigratedDatabase } from '../src/db/migrations'
 import { StudioStore } from '../src/db/studio-store'
 import { KyselySteeringStore } from '../src/db/steering-store'
+import { createStudioAuth } from '../src/lib/auth.server'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
 import { EmbeddedTurnService } from '../src/lib/embedded-turn-service.server'
 import { SettingsService } from '../src/lib/settings.server'
 import { GitHosting } from '../src/lib/git-hosting.server'
 import { PublicationService } from '../src/lib/publication.server'
 import { PiVault } from '../src/lib/pi-credentials.server'
+import { StudioClientError } from '../src/lib/session.server'
 import { AgentRpcClient } from '../src/lib/remote-turn-service.server'
 import { workerFixture } from './worker-fixture'
+
+const exec = promisify(execFile)
+const git = async (cwd: string, ...args: string[]) => (await exec('git', args, { cwd })).stdout.trim()
+const commit = async (cwd: string, subject: string) => {
+  await git(cwd, 'add', '.')
+  await git(cwd, '-c', 'user.name=Test', '-c', 'user.email=test@local.invalid', 'commit', '-m', subject)
+  return git(cwd, 'rev-parse', 'HEAD')
+}
 
 test('Worker authenticates requests, scopes every resource, forwards SSE without polling, and keeps Pi credentials private', { timeout: 30_000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'studio-worker-'))
@@ -125,4 +139,249 @@ test('Worker authenticates requests, scopes every resource, forwards SSE without
   assert.ok((await worker.catalog('alice')).models.length)
   assert.equal((await worker.piCredentials('alice', credentialRequest({ action: 'remove', provider: 'openai' }))).status, 200)
   assert.deepEqual((await worker.catalog('alice')).models, [])
+})
+
+test('getStoryGraph maintains embedded and agent-worker RPC parity for scopes, historical revisions, owner isolation, and 404/409/413 errors', { timeout: 45_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'studio-graph-parity-'))
+  const previousEnv = {
+    STUDIO_DATA_DIR: process.env.STUDIO_DATA_DIR,
+    NT_AGENT_RPC_URL: process.env.NT_AGENT_RPC_URL,
+    NT_AGENT_RPC_TOKEN: process.env.NT_AGENT_RPC_TOKEN,
+    PI_OFFLINE: process.env.PI_OFFLINE,
+  }
+  const repo = join(root, 'repo')
+  await mkdir(repo)
+  await git(repo, 'init', '-b', 'main')
+  await cp(join(homedir(), 'dev/noveltea-skills/skills/nt-catalog/examples/harbor-note'), join(repo, 'story'), { recursive: true })
+  const baseSha = await commit(repo, 'Harbor Note Base')
+
+  // 1. Embedded mode through callable server function getStoryGraph
+  const embeddedDataDir = join(root, 'embedded-data')
+  process.env.STUDIO_DATA_DIR = embeddedDataDir
+  delete process.env.NT_AGENT_RPC_URL
+  delete process.env.NT_AGENT_RPC_TOKEN
+  process.env.PI_OFFLINE = '1'
+  const { readAuthorizedStoryGraph, studioServices } = await import('../src/lib/studio.server')
+  const { ownerBoundary, storyGraphInput } = await import('../src/lib/studio.functions')
+  const services = await studioServices()
+  const localStory = await services.repos.createStory('local-admin', { title: 'Harbor Note', sourceKind: 'local', repoPath: repo, storySubdir: 'story' })
+  const [localThread] = await services.store.listThreads('local-admin', localStory.id)
+  assert.ok(localThread)
+  const adaPath = join(localThread.worktreePath, 'story/characters/ada.md')
+  await writeFile(adaPath, (await readFile(adaPath, 'utf8')).replace('title: Ada', 'title: Captain Ada'))
+  const headSha = await commit(localThread.worktreePath, 'Rename Ada')
+
+  const g = globalThis as Record<symbol, AsyncLocalStorage<unknown>>
+  const eventKey = Symbol.for('tanstack-start:event-storage')
+  g[eventKey] ??= new AsyncLocalStorage()
+  const boundaryServer = (ownerBoundary as unknown as { options: { server: (args: { next: () => Promise<unknown> }) => Promise<unknown> } }).options.server
+  const callStoryGraph = async (raw: Parameters<typeof storyGraphInput.parse>[0]) => {
+    const request = new Request('http://127.0.0.1/_serverFn/getStoryGraph')
+    const event: { request: Request; requestUrl: URL; responseState?: { status?: number } } = {
+      request, requestUrl: new URL(request.url),
+    }
+    try {
+      const value = await g[eventKey]!.run(event, () => boundaryServer({
+        next: () => readAuthorizedStoryGraph(storyGraphInput.parse(raw), request.signal),
+      })) as Awaited<ReturnType<typeof readAuthorizedStoryGraph>>
+      return { ok: true as const, value, status: event.responseState?.status ?? 200 }
+    } catch (error) {
+      assert.ok(error instanceof Response, 'Expected thrown Response from ownerBoundary, got: ' + String(error))
+      return { ok: false as const, status: error.status, responseStatus: event.responseState?.status, body: await error.json() }
+    }
+  }
+
+  // 2. Agent-worker RPC mode over real HTTP workerFixture + real OAuth sessions in child process
+  const workerDataDir = join(root, 'worker-data')
+  await mkdir(workerDataDir, { recursive: true })
+  const db = await openMigratedDatabase({ backend: 'sqlite', path: join(workerDataDir, 'studio.sqlite') })
+  const saver = SqliteSaver.fromConnString(join(workerDataDir, 'checkpoints.sqlite'))
+  const oauthConfig = {
+    mode: 'oauth' as const,
+    baseURL: 'http://127.0.0.1:3000',
+    secret: 'test-secret-for-studio-0123456789-abcdef',
+    providers: { github: { clientId: 'test-id', clientSecret: 'test-secret' } },
+  }
+  const auth = createStudioAuth(db.db, oauthConfig)
+  const authCtx = await auth.$context
+  const store = new StudioStore(db.shared)
+  async function seedUser(name: string) {
+    const created = await authCtx.internalAdapter.createUser({ name, email: name + '@example.test', emailVerified: true }, { method: 'test' })
+    const session = await authCtx.internalAdapter.createSession(created.id, false)
+    assert.ok(session)
+    const sig = createHmac('sha256', oauthConfig.secret).update(session.token).digest('base64')
+    const cookie = authCtx.authCookies.sessionToken.name + '=' + encodeURIComponent(session.token + '.' + sig)
+    await store.ensureUser({ id: created.id, name, email: name + '@example.test', role: 'author' })
+    return { id: created.id, cookie }
+  }
+  const alice = await seedUser('alice')
+  const bob = await seedUser('bob')
+  const hosting = new GitHosting({}, async () => { throw new Error('Unexpected Git access') })
+  const repos = new StoryRepoManager(store, workerDataDir, 'local', hosting)
+  const vault = new PiVault(db.shared, Buffer.alloc(32, 7))
+  const turns = new EmbeddedTurnService(store, repos, new SettingsService(store, owner => vault.catalog(owner)), {
+    runtime: { async run() { throw new Error('Unexpected agent invocation') } }, checkpointer: saver,
+    steeringStore: new KyselySteeringStore(db.shared),
+  })
+  const workerStory = await repos.createStory(alice.id, { title: 'Harbor Note', sourceKind: 'local', repoPath: repo, storySubdir: 'story' })
+  const [workerThread] = await store.listThreads(alice.id, workerStory.id)
+  assert.ok(workerThread)
+  const workerAda = join(workerThread.worktreePath, 'story/characters/ada.md')
+  await writeFile(workerAda, (await readFile(workerAda, 'utf8')).replace('title: Ada', 'title: Captain Ada'))
+  const workerHeadSha = await commit(workerThread.worktreePath, 'Rename Ada')
+
+  let forcedError: StudioClientError | null = null
+  const origWorkerGraph = turns.inspector.graph.bind(turns.inspector)
+  t.mock.method(turns.inspector, 'graph', async (...args: Parameters<typeof origWorkerGraph>) => {
+    if (forcedError) throw forcedError
+    return origWorkerGraph(...args)
+  })
+  const worker = await workerFixture({ store, repos, turns, inspector: turns.inspector,
+    publication: new PublicationService(store, repos, turns, hosting), vault })
+
+  t.after(async () => {
+    await worker.close(); saver.db.close(); await db.shared.close()
+    await rm(root, { recursive: true, force: true })
+    for (const [k, v] of Object.entries(previousEnv)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  })
+
+  // Embedded real Git checks
+  const embFocused = await callStoryGraph({ threadId: localThread.id, id: 'milestone.note-decided', scope: 'focused' })
+  const embRelated = await callStoryGraph({ threadId: localThread.id, id: 'milestone.note-decided', scope: 'related' })
+  const embHistorical = await callStoryGraph({ threadId: localThread.id, id: 'milestone.note-decided', scope: 'related', revision: baseSha })
+  assert.equal(embFocused.ok, true)
+  assert.equal(embRelated.ok, true)
+  assert.equal(embHistorical.ok, true)
+  assert.equal(embFocused.value.revision, headSha)
+  assert.ok(embRelated.value.records.length > embFocused.value.records.length)
+  assert.equal(embRelated.value.records.find(r => r.id === 'character.ada')?.title, 'Captain Ada')
+  assert.equal(embHistorical.value.revision, baseSha)
+  assert.equal(embHistorical.value.records.find(r => r.id === 'character.ada')?.title, 'Ada')
+
+  // RPC direct owner isolation check
+  await assert.rejects(
+    worker.inspector.graph({ ownerId: bob.id, threadId: workerThread.id }, { id: 'milestone.note-decided', scope: 'focused' }),
+    error => error instanceof Response && error.status === 404,
+  )
+
+  // Embedded 404 (real unknown record & revision) + 409/413 parity via ownerBoundary
+  const emb404Record = await callStoryGraph({ threadId: localThread.id, id: 'missing.record', scope: 'focused' })
+  const emb404Rev = await callStoryGraph({ threadId: localThread.id, id: 'milestone.note-decided', scope: 'focused', revision: 'f'.repeat(40) })
+  assert.equal(emb404Record.ok, false)
+  assert.equal(emb404Record.status, 404)
+  assert.equal(emb404Record.responseStatus, 404)
+  assert.deepEqual(emb404Record.body, { error: 'Story record not found' })
+  assert.equal(emb404Rev.ok, false)
+  assert.equal(emb404Rev.status, 404)
+  assert.equal(emb404Rev.responseStatus, 404)
+  assert.deepEqual(emb404Rev.body, { error: 'Revision is not in this Thread history' })
+
+  const origEmbGraph = services.inspector.graph.bind(services.inspector)
+  const conflictMsg = 'Native Context Manifest was truncated. Switch to Focused scope or choose another record.'
+  const limitMsg = 'Story relationship evidence exceeds the 2048-edge graph limit.'
+  const embMock = t.mock.method(services.inspector, 'graph', async () => { throw new StudioClientError(409, conflictMsg) })
+  const emb409 = await callStoryGraph({ threadId: localThread.id, id: 'milestone.note-decided', scope: 'related' })
+  embMock.mock.mockImplementation(async () => { throw new StudioClientError(413, limitMsg) })
+  const emb413 = await callStoryGraph({ threadId: localThread.id, id: 'milestone.note-decided', scope: 'related' })
+  embMock.mock.mockImplementation(origEmbGraph)
+  assert.equal(emb409.ok, false)
+  assert.equal(emb409.status, 409)
+  assert.equal(emb409.responseStatus, 409)
+  assert.deepEqual(emb409.body, { error: conflictMsg })
+  assert.equal(emb413.ok, false)
+  assert.equal(emb413.status, 413)
+  assert.equal(emb413.responseStatus, 413)
+  assert.deepEqual(emb413.body, { error: limitMsg })
+
+  // Run real server function boundary in a separate process configured with NT_AGENT_RPC_URL (split web -> agent-worker RPC)
+  const probeScript = `
+    import { AsyncLocalStorage } from 'node:async_hooks';
+    import { readAuthorizedStoryGraph } from './src/lib/studio.server.ts';
+    import { ownerBoundary, storyGraphInput } from './src/lib/studio.functions.ts';
+    const g = globalThis;
+    const eventKey = Symbol.for('tanstack-start:event-storage');
+    g[eventKey] ??= new AsyncLocalStorage();
+    const boundary = ownerBoundary.options.server;
+    async function call(data, cookie = process.env.PROBE_ALICE_COOKIE) {
+      const headers = cookie ? { cookie } : {};
+      const request = new Request('http://127.0.0.1:3000/_serverFn/getStoryGraph', { headers });
+      const event = { request, requestUrl: new URL(request.url) };
+      try {
+        const value = await g[eventKey].run(event, () => boundary({ next: () => readAuthorizedStoryGraph(storyGraphInput.parse(data), request.signal) }));
+        return { ok: true, status: event.responseState?.status ?? 200, value };
+      } catch (error) {
+        if (!(error instanceof Response)) throw error;
+        return { ok: false, status: error.status, responseStatus: event.responseState?.status, body: await error.json() };
+      }
+    }
+    const mode = process.env.PROBE_MODE;
+    const threadId = process.env.PROBE_THREAD;
+    const baseSha = process.env.PROBE_BASE;
+    if (mode === 'normal') {
+      const out = {
+        focused: await call({ threadId, id: 'milestone.note-decided', scope: 'focused' }),
+        related: await call({ threadId, id: 'milestone.note-decided', scope: 'related' }),
+        historical: await call({ threadId, id: 'milestone.note-decided', scope: 'related', revision: baseSha }),
+        missingRecord: await call({ threadId, id: 'missing.record', scope: 'focused' }),
+        missingRevision: await call({ threadId, id: 'milestone.note-decided', scope: 'focused', revision: 'f'.repeat(40) }),
+        otherOwner: await call({ threadId, id: 'milestone.note-decided', scope: 'focused' }, process.env.PROBE_BOB_COOKIE),
+      };
+      console.log(JSON.stringify(out));
+    } else {
+      console.log(JSON.stringify(await call({ threadId, id: 'milestone.note-decided', scope: 'related' })));
+    }
+  `
+  const runRpcProbe = async (mode: string) => {
+    const { stdout } = await exec(process.execPath, ['--input-type=module', '--import', 'tsx', '-e', probeScript], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        STUDIO_DATA_DIR: workerDataDir,
+        STUDIO_AUTH_MODE: 'oauth',
+        BETTER_AUTH_URL: oauthConfig.baseURL,
+        BETTER_AUTH_SECRET: oauthConfig.secret,
+        GITHUB_CLIENT_ID: oauthConfig.providers.github.clientId,
+        GITHUB_CLIENT_SECRET: oauthConfig.providers.github.clientSecret,
+        NT_AGENT_RPC_URL: worker.url,
+        NT_AGENT_RPC_TOKEN: worker.token,
+        PROBE_MODE: mode,
+        PROBE_THREAD: workerThread.id,
+        PROBE_BASE: baseSha,
+        PROBE_ALICE_COOKIE: alice.cookie,
+        PROBE_BOB_COOKIE: bob.cookie,
+      },
+    })
+    return JSON.parse(stdout.trim())
+  }
+
+  const rpcNormal = await runRpcProbe('normal')
+  assert.equal(rpcNormal.focused.ok, true)
+  assert.equal(rpcNormal.related.ok, true)
+  assert.equal(rpcNormal.historical.ok, true)
+  assert.equal(rpcNormal.focused.value.revision, workerHeadSha)
+  assert.deepEqual(rpcNormal.focused.value.records.map((r: { id: string }) => r.id), embFocused.value.records.map(r => r.id))
+  assert.deepEqual(rpcNormal.related.value.records.map((r: { id: string }) => r.id), embRelated.value.records.map(r => r.id))
+  assert.deepEqual(rpcNormal.focused.value.edges, embFocused.value.edges)
+  assert.deepEqual(rpcNormal.related.value.edges, embRelated.value.edges)
+  assert.equal(rpcNormal.historical.value.revision, baseSha)
+  assert.equal(rpcNormal.historical.value.records.find((r: { id: string }) => r.id === 'character.ada')?.title, 'Ada')
+  assert.equal(rpcNormal.otherOwner.ok, false)
+  assert.equal(rpcNormal.otherOwner.status, 404)
+  assert.equal(rpcNormal.otherOwner.responseStatus, 404)
+
+  // Identical 404/409/413 HTTP status & author-visible message parity
+  assert.deepEqual(rpcNormal.missingRecord, emb404Record)
+  assert.deepEqual(rpcNormal.missingRevision, emb404Rev)
+
+  forcedError = new StudioClientError(409, conflictMsg)
+  const rpc409 = await runRpcProbe('error')
+  assert.deepEqual(rpc409, emb409)
+
+  forcedError = new StudioClientError(413, limitMsg)
+  const rpc413 = await runRpcProbe('error')
+  assert.deepEqual(rpc413, emb413)
+  forcedError = null
 })

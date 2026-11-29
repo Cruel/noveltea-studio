@@ -9,6 +9,7 @@ import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from './ui/select'
 import { CheckpointTimeline } from './checkpoint-timeline'
+import { StoryRelationshipGraph } from './story-relationship-graph'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
 import type { ThreadView } from '../lib/turn-service'
 import { getStagedDiff, getThreadView, postFork, postResume } from '../lib/turn-client'
@@ -142,10 +143,16 @@ export function Diff({ diff }: { diff: StoryDiff }) {
   </div>
 }
 
-const tabs = [{ id: 'outline', name: 'Outline', Icon: BookOpen }, { id: 'explorer', name: 'Explorer', Icon: FileText }, { id: 'diff', name: 'Diff', Icon: GitCompare }, { id: 'timeline', name: 'Timeline', Icon: History }] as const
-type InspectorProps = { threadId?: string; selection?: InspectorSelection; traceHighlight?: TraceHighlight; onFocusGraph?: (recordId: string) => void; onForked?: (id: string) => Promise<void> }
-export function Inspector({ threadId, selection, traceHighlight, onFocusGraph, onForked }: InspectorProps = {}) {
-  return threadId ? <ConnectedInspector key={threadId} threadId={threadId} selection={selection?.threadId === threadId ? selection : undefined} traceHighlight={traceHighlight?.threadId === threadId ? traceHighlight : undefined} onFocusGraph={onFocusGraph} onForked={onForked} /> :
+const tabs = [
+  { id: 'outline', name: 'Outline', Icon: BookOpen },
+  { id: 'explorer', name: 'Explorer', Icon: FileText },
+  { id: 'graph', name: 'Graph', Icon: Network },
+  { id: 'diff', name: 'Diff', Icon: GitCompare },
+  { id: 'timeline', name: 'Timeline', Icon: History },
+] as const
+type InspectorProps = { storyId?: string; threadId?: string; selection?: InspectorSelection; traceHighlight?: TraceHighlight; onFocusGraph?: (recordId: string) => void; onForked?: (id: string) => Promise<void> }
+export function Inspector({ storyId, threadId, selection, traceHighlight, onFocusGraph, onForked }: InspectorProps = {}) {
+  return threadId ? <ConnectedInspector key={threadId} storyId={storyId} threadId={threadId} selection={selection?.threadId === threadId ? selection : undefined} traceHighlight={traceHighlight?.threadId === threadId ? traceHighlight : undefined} onFocusGraph={onFocusGraph} onForked={onForked} /> :
     <InspectorTabs tab="outline" setTab={() => {}}><div className="empty">Select a Thread to inspect its Story.</div></InspectorTabs>
 }
 function InspectorTabs({ tab, setTab, children }: { tab: InspectorTab; setTab: (tab: InspectorTab) => void; children: React.ReactNode }) {
@@ -157,11 +164,13 @@ function InspectorTabs({ tab, setTab, children }: { tab: InspectorTab; setTab: (
 }
 
 /** One catalog query and transient activity overlay, independent of tab presentation. */
-function ConnectedInspector({ threadId, selection, traceHighlight, onFocusGraph, onForked }: InspectorProps & { threadId: string }) {
+function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFocusGraph, onForked }: InspectorProps & { threadId: string }) {
   const client = useQueryClient()
   const [tab, setTab] = useState<InspectorTab>('outline')
   const [selected, select] = useState<string>()
   const [selectedRecord, setSelectedRecord] = useState<string>()
+  const [graphFocusRequest, setGraphFocusRequest] = useState<{ recordId: string; token: number } | null>(null)
+  const localFocusToken = useRef(0)
   const [fileRevision, setFileRevision] = useState<string>()
   const [selectionRevision, setRevision] = useState<InspectorRevision>()
   const approval = typeof selectionRevision === 'object' ? selectionRevision : undefined
@@ -204,8 +213,11 @@ function ConnectedInspector({ threadId, selection, traceHighlight, onFocusGraph,
     }, enabled: tab === 'diff' && Boolean(diffRevision), retry: false, staleTime: approval ? 0 : undefined })
   useEffect(() => {
     if (selection) {
-      setTab(selection.tab === 'graph' ? 'outline' : selection.tab)
+      setTab(selection.tab)
       if (selection.tab === 'diff') setRevision(selection.revision)
+      if (selection.tab === 'graph' && selection.recordId) {
+        setGraphFocusRequest({ recordId: selection.recordId, token: selection.focusToken ?? ++localFocusToken.current })
+      }
       select(selection.path)
       setSelectedRecord(selection.recordId)
       setFileRevision(selection.tab === 'explorer' && typeof selection.revision === 'string' ? selection.revision : undefined)
@@ -293,9 +305,31 @@ function ConnectedInspector({ threadId, selection, traceHighlight, onFocusGraph,
           client.invalidateQueries({ queryKey: ['checkpoint-timeline', threadId] })])
       }} /> : <PanelSkeleton label="Loading checkpoints…" /> : !catalog ? <PanelSkeleton label="Loading Story…" /> : <>
       <div className="story-revision muted">{tab === 'explorer' && historicalFile ? 'Selected revision · ' + fileRevision?.slice(0, 8) : (catalog.draftSha ? 'Staged draft' : 'Committed revision') + ' · ' + catalog.revision.slice(0, 8)}</div>
-      {tab === 'outline' && <Outline catalog={catalog} highlights={recordHighlights(catalog, activity)} traceHighlight={traceHighlight} onFocusGraph={onFocusGraph} open={path => { select(path); setSelectedRecord(catalog.records.find(r => r.path === path)?.id); setFileRevision(undefined); setTab('explorer') }} />}
+      {tab === 'outline' && <Outline catalog={catalog} highlights={recordHighlights(catalog, activity)} traceHighlight={traceHighlight} onFocusGraph={recordId => {
+        if (onFocusGraph) { onFocusGraph(recordId); return }
+        setSelectedRecord(recordId)
+        setGraphFocusRequest({ recordId, token: ++localFocusToken.current })
+        setTab('graph')
+      }} open={path => { select(path); setSelectedRecord(catalog.records.find(r => r.path === path)?.id); setFileRevision(undefined); setTab('explorer') }} />}
       {tab === 'explorer' && (selected || selectedRecord) && !explorerPath && <p className="hint">This record or file is no longer available in the current revision.</p>}
       {tab === 'explorer' && <Explorer files={catalog.files} selected={explorerPath} select={path => { select(path); setSelectedRecord(catalog.records.find(r => r.path === path)?.id); setFileRevision(undefined) }} markdown={file.error ? '' : file.data?.markdown} />}
+      {tab === 'graph' && <StoryRelationshipGraph
+        storyId={storyId ?? threadId}
+        threadId={threadId}
+        catalog={catalog}
+        highlights={recordHighlights(catalog, activity)}
+        traceHighlight={traceHighlight}
+        selectedRecordId={selectedRecord}
+        focusRequest={graphFocusRequest}
+        onFocusHandled={token => setGraphFocusRequest(current => current?.token === token ? null : current)}
+        onFocusChange={setSelectedRecord}
+        onOpenInExplorer={record => {
+          select(record.path)
+          setSelectedRecord(record.id)
+          setFileRevision(undefined)
+          setTab('explorer')
+        }}
+      />}
       {tab === 'diff' && <div className="story-inspector-body"><Select items={revisionOptions} value={revision ?? ''} onValueChange={value => setRevision(value || undefined)}>
         <SelectTrigger className="w-full min-w-0" aria-label="Diff revision"><SelectValue /></SelectTrigger>
         <SelectContent>{revisionOptions.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>

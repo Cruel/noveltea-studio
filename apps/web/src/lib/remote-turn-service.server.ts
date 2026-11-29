@@ -5,6 +5,7 @@ import type { TurnService, StartRequest, ResumeRequest, ForkRequest, ServiceEven
 import type { StudioStore } from '../db/studio-store'
 import { resolveRemoteAccess, type GitHosting } from './git-hosting.server'
 import type { CreateStory } from './story-repo.server'
+import type { StoryGraphRequest } from './story-inspector'
 import type { PublishRequest } from './publication'
 import { authError } from './session.server'
 
@@ -22,15 +23,19 @@ export class AgentRpcClient {
         return authError(503, 'Agent worker authentication failed.')
       }
       return response
-    } catch {
+    } catch (error) {
+      if (signal?.aborted) throw error
       throw authError(503, 'Agent worker unavailable.')
     }
   }
-  async call<K extends WorkerOperation>(name: K, ownerId: string, ...args: unknown[]): Promise<WorkerResult<K>> {
-    const response = await this.response(name, ownerId, args)
+  async callWithSignal<K extends WorkerOperation>(name: K, ownerId: string, signal: AbortSignal | undefined, ...args: unknown[]): Promise<WorkerResult<K>> {
+    const response = await this.response(name, ownerId, args, signal)
     if (!response.ok) throw response
     const result = await response.json() as { value: WorkerResult<K> }
     return result.value
+  }
+  async call<K extends WorkerOperation>(name: K, ownerId: string, ...args: unknown[]): Promise<WorkerResult<K>> {
+    return this.callWithSignal(name, ownerId, undefined, ...args)
   }
 }
 
@@ -134,6 +139,10 @@ export function remoteWorkerClients(rpc: AgentRpcClient, store: StudioStore, hos
       file: (key: ThreadKey, path: string, revision?: string) => rpc.call('file', key.ownerId, key.threadId, path, revision ?? null),
       diff: (key: ThreadKey, revision?: string) => rpc.call('diff', key.ownerId, key.threadId, revision ?? null),
       context: (key: ThreadKey, record: string, revision?: string) => rpc.call('context', key.ownerId, key.threadId, record, revision ?? null),
+      graph: (key: ThreadKey, input: StoryGraphRequest, signal?: AbortSignal) => rpc.callWithSignal(
+        'graph', key.ownerId, signal, key.threadId,
+        { id: input.id, ...(input.scope ? { scope: input.scope } : {}), ...(input.revision ? { revision: input.revision } : {}) },
+      ),
       checkpoints: (key: ThreadKey) => rpc.call('checkpoints', key.ownerId, key.threadId),
     },
     publication: {

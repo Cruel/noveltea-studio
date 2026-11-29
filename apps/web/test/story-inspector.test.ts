@@ -8,7 +8,9 @@ import { join } from 'node:path'
 import { openMigratedDatabase } from '../src/db/migrations'
 import { StudioStore } from '../src/db/studio-store'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
-import { StoryInspectorService } from '../src/lib/story-inspector.server'
+import { StoryInspectorService, validateStoryGraphManifest } from '../src/lib/story-inspector.server'
+import { StudioClientError } from '../src/lib/session.server'
+import type { StoryRecord } from '../src/lib/story-inspector'
 import type { ThreadInspection } from '@noveltea/engine'
 
 const git = async (cwd: string, ...args: string[]) => (await promisify(execFile)('git', args, { cwd })).stdout.trim()
@@ -169,6 +171,205 @@ test('paginated Git history includes commits predating attachment and rejects fo
     await assert.rejects(inspector.history({ ...key, ownerId: 'other' }, head, 0))
     await assert.rejects(inspector.history(key, first, 0), /revision changed/)
     await assert.rejects(inspector.history(key, head, -1), /offset/)
+  } finally {
+    await connection.shared.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('validateStoryGraphManifest enforces protocol, bounds, canonical records, deduplication, and 404/409/413 statuses', () => {
+  const revision = 'a'.repeat(40)
+  const contractRevision = 'contract-rev-1'
+  const records: StoryRecord[] = [
+    { id: 'milestone.a', type: 'milestone', title: 'A', status: 'draft', path: 'milestones/a.md' },
+    { id: 'event.b', type: 'event', title: 'B', status: 'draft', path: 'events/b.md' },
+    { id: 'character.c', type: 'character', title: 'C', status: 'draft', path: 'characters/c.md' },
+    { id: 'fact.unadmitted', type: 'fact', title: 'Unadmitted', status: 'draft', path: 'facts/unadmitted.md' },
+  ]
+  const catalog = { contractRevision, records }
+  const validEnvelope = (overrides: Record<string, unknown> = {}) => ({
+    protocolVersion: 1,
+    success: true,
+    exitCode: 0,
+    diagnostics: [],
+    manifest: {
+      contractRevision,
+      scope: 'related',
+      bounded: { truncated: false, maxFiles: 128 },
+      unresolved: [],
+      files: [
+        {
+          id: 'milestone.a',
+          path: 'milestones/a.md',
+          inclusions: [
+            { code: 'requested-id', sourceId: 'milestone.a', targetId: 'milestone.a' },
+            { code: 'milestone-realization', sourceId: 'milestone.a', targetId: 'event.b' },
+          ],
+        },
+        {
+          id: 'event.b',
+          path: 'events/b.md',
+          inclusions: [
+            { code: 'milestone-realization', sourceId: 'milestone.a', targetId: 'event.b' },
+            { code: 'declared-prerequisite', sourceId: 'event.b', targetId: 'milestone.a' },
+            { code: 'event-state-reference', sourceId: 'event.b', targetId: 'character.c' },
+            { code: 'event-state-reference', sourceId: 'event.b', targetId: 'fact.unadmitted' },
+          ],
+        },
+        {
+          id: 'character.c',
+          path: 'characters/c.md',
+          inclusions: [
+            { code: 'event-state-reference', sourceId: 'event.b', targetId: 'character.c' },
+          ],
+        },
+      ],
+      ...overrides,
+    },
+  })
+
+  const graph = validateStoryGraphManifest(validEnvelope(), catalog, 'milestone.a', 'related', revision)
+  assert.equal(graph.revision, revision)
+  assert.equal(graph.selectedId, 'milestone.a')
+  assert.equal(graph.scope, 'related')
+  assert.equal(graph.maxFiles, 128)
+  assert.deepEqual(graph.records.map(r => r.id), ['milestone.a', 'event.b', 'character.c'])
+  // Self-provenance dropped, unadmitted endpoint dropped, duplicates collapsed, opposite direction preserved.
+  assert.deepEqual(graph.edges, [
+    { source: 'milestone.a', target: 'event.b', code: 'milestone-realization' },
+    { source: 'event.b', target: 'milestone.a', code: 'declared-prerequisite' },
+    { source: 'event.b', target: 'character.c', code: 'event-state-reference' },
+  ])
+
+  // In-progress draft Stories with validation diagnostics (success: false, exitCode: 1) still yield valid graphs when manifest is valid
+  const draftGraph = validateStoryGraphManifest(
+    { ...validEnvelope(), success: false, exitCode: 1, diagnostics: [{ code: 'creative-direction-count', message: 'Missing Creative Direction' }] },
+    catalog, 'milestone.a', 'related', revision, 1,
+  )
+  assert.deepEqual(draftGraph.edges, graph.edges)
+
+  const expectStatus = (status: number, fn: () => unknown) => {
+    assert.throws(fn, error => error instanceof StudioClientError && error.status === status)
+  }
+  // 404 unknown selectedId
+  expectStatus(404, () => validateStoryGraphManifest(validEnvelope(), catalog, 'missing.id', 'related', revision))
+  // 409 malformed envelopes (bad protocol, inconsistent success/exitCode, fatal exitCode 2, mismatched exitCode, bad diagnostics)
+  expectStatus(409, () => validateStoryGraphManifest(null, catalog, 'milestone.a', 'related', revision))
+  expectStatus(409, () => validateStoryGraphManifest({ ...validEnvelope(), protocolVersion: 2 }, catalog, 'milestone.a', 'related', revision))
+  expectStatus(409, () => validateStoryGraphManifest({ ...validEnvelope(), success: false, exitCode: 0 }, catalog, 'milestone.a', 'related', revision))
+  expectStatus(409, () => validateStoryGraphManifest({ ...validEnvelope(), success: true, exitCode: 1 }, catalog, 'milestone.a', 'related', revision))
+  expectStatus(409, () => validateStoryGraphManifest({ ...validEnvelope(), success: false, exitCode: 2 }, catalog, 'milestone.a', 'related', revision))
+  expectStatus(409, () => validateStoryGraphManifest(validEnvelope(), catalog, 'milestone.a', 'related', revision, 1))
+  expectStatus(409, () => validateStoryGraphManifest({ ...validEnvelope(), diagnostics: 'bad' }, catalog, 'milestone.a', 'related', revision))
+  // 409 wrong contractRevision & scope mismatch
+  expectStatus(409, () => validateStoryGraphManifest(validEnvelope({ contractRevision: 'wrong' }), catalog, 'milestone.a', 'related', revision))
+  expectStatus(409, () => validateStoryGraphManifest(validEnvelope({ scope: 'focused' }), catalog, 'milestone.a', 'related', revision))
+  // 409 truncated manifests
+  expectStatus(409, () => validateStoryGraphManifest(validEnvelope({ bounded: { truncated: true, maxFiles: 128 } }), catalog, 'milestone.a', 'related', revision))
+  expectStatus(409, () => validateStoryGraphManifest(validEnvelope({ scope: 'focused', bounded: { truncated: true, maxFiles: 128 } }), catalog, 'milestone.a', 'focused', revision))
+  // 409 bounds: maxFiles > 128, files.length > 128, inclusions.length > 256
+  expectStatus(409, () => validateStoryGraphManifest(validEnvelope({ bounded: { truncated: false, maxFiles: 129 } }), catalog, 'milestone.a', 'related', revision))
+  expectStatus(409, () => validateStoryGraphManifest(validEnvelope({
+    files: [{ id: 'milestone.a', path: 'milestones/a.md', inclusions: Array.from({ length: 257 }, (_, i) => ({ code: 'c' + i, sourceId: 'milestone.a', targetId: 'event.b' })) }],
+  }), catalog, 'milestone.a', 'related', revision))
+  // 409 omitted focus
+  expectStatus(409, () => validateStoryGraphManifest(validEnvelope({
+    files: [{ id: 'event.b', path: 'events/b.md', inclusions: [] }],
+  }), catalog, 'milestone.a', 'related', revision))
+  // 409 non-canonical record / mismatched path / duplicate record
+  expectStatus(409, () => validateStoryGraphManifest(validEnvelope({
+    files: [
+      { id: 'milestone.a', path: 'milestones/a.md', inclusions: [] },
+      { id: 'event.ghost', path: 'events/ghost.md', inclusions: [] },
+    ],
+  }), catalog, 'milestone.a', 'related', revision))
+  expectStatus(409, () => validateStoryGraphManifest(validEnvelope({
+    files: [
+      { id: 'milestone.a', path: 'milestones/wrong.md', inclusions: [] },
+    ],
+  }), catalog, 'milestone.a', 'related', revision))
+  expectStatus(409, () => validateStoryGraphManifest(validEnvelope({
+    files: [
+      { id: 'milestone.a', path: 'milestones/a.md', inclusions: [] },
+      { id: 'milestone.a', path: 'milestones/a.md', inclusions: [] },
+    ],
+  }), catalog, 'milestone.a', 'related', revision))
+  // 413 > 2048 deduplicated admitted edges across valid <= 128 files & <= 256 inclusions/file
+  const manyRecords: StoryRecord[] = Array.from({ length: 16 }, (_, i) => ({
+    id: `event.n${i}`, type: 'event', title: `N${i}`, status: 'draft', path: `events/n${i}.md`,
+  }))
+  const manyFiles = manyRecords.map((rec, i) => ({
+    id: rec.id,
+    path: rec.path,
+    inclusions: Array.from({ length: 130 }, (_, j) => ({
+      code: `link-${j}`,
+      sourceId: rec.id,
+      targetId: manyRecords[(i + 1) % manyRecords.length]!.id,
+    })),
+  }))
+  expectStatus(413, () => validateStoryGraphManifest({
+    protocolVersion: 1, success: true, exitCode: 0, diagnostics: [],
+    manifest: { contractRevision, scope: 'related', bounded: { truncated: false, maxFiles: 128 }, unresolved: [], files: manyFiles },
+  }, { contractRevision, records: manyRecords }, 'event.n0', 'related', revision))
+})
+
+test('StoryInspectorService.graph returns distinct focused vs related neighborhoods, binds historical revisions, deduplicates in-flight calls, and enforces owner isolation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'studio-inspector-graph-'))
+  const connection = await openMigratedDatabase({ backend: 'sqlite', path: ':memory:' })
+  try {
+    const store = new StudioStore(connection.shared)
+    const owner = await store.ensureUser({ id: 'owner', name: 'Owner', email: 'owner@local.invalid', role: 'author' })
+    const other = await store.ensureUser({ id: 'other', name: 'Other', email: 'other@local.invalid', role: 'author' })
+    const repo = join(dir, 'repo')
+    await mkdir(repo)
+    await git(repo, 'init', '-b', 'main')
+    await cp(join(homedir(), 'dev/noveltea-skills/skills/nt-catalog/examples/harbor-note'), join(repo, 'story'), { recursive: true })
+    const base = await commit(repo, 'Harbor Note Base')
+    const repos = new StoryRepoManager(store, join(dir, 'data'))
+    const story = await repos.createStory(owner.id, { title: 'Harbor Note', sourceKind: 'local', repoPath: repo, storySubdir: 'story' })
+    const [thread] = await store.listThreads(owner.id, story.id)
+    const key = { ownerId: owner.id, threadId: thread!.id }
+    const worktree = thread!.worktreePath
+    // Create a second commit in the Thread worktree changing Ada's title
+    const adaPath = join(worktree, 'story/characters/ada.md')
+    const adaBefore = await readFile(adaPath, 'utf8')
+    await writeFile(adaPath, adaBefore.replace('title: Ada', 'title: Captain Ada'))
+    const head = await commit(worktree, 'Rename Ada')
+
+    const inspector = new StoryInspectorService(repos, async () => null)
+    const focused = await inspector.graph(key, { id: 'milestone.note-decided', scope: 'focused' })
+    const related = await inspector.graph(key, { id: 'milestone.note-decided', scope: 'related' })
+    assert.equal(focused.revision, head)
+    assert.equal(focused.scope, 'focused')
+    assert.equal(focused.selectedId, 'milestone.note-decided')
+    assert.equal(related.revision, head)
+    assert.equal(related.scope, 'related')
+    assert.ok(related.records.length > focused.records.length)
+    assert.ok(related.edges.length > focused.edges.length)
+    assert.ok(focused.edges.every(e => e.source !== e.target))
+    assert.equal(related.records.find(r => r.id === 'character.ada')?.title, 'Captain Ada')
+
+    // Historical revision binding reads exact historical commit
+    const historical = await inspector.graph(key, { id: 'milestone.note-decided', scope: 'related', revision: base })
+    assert.equal(historical.revision, base)
+    assert.equal(historical.records.find(r => r.id === 'character.ada')?.title, 'Ada')
+
+    // In-flight deduplication and revision-keyed caching return equal results
+    const [a, b] = await Promise.all([
+      inspector.graph(key, { id: 'event.share-note', scope: 'focused' }),
+      inspector.graph(key, { id: 'event.share-note', scope: 'focused' }),
+    ])
+    assert.deepEqual(a, b)
+
+    // Pre-aborted signal rejects promptly
+    const abort = new AbortController()
+    abort.abort()
+    await assert.rejects(inspector.graph(key, { id: 'arc.warn-harbor', scope: 'focused' }, abort.signal), { name: 'AbortError' })
+
+    // 404 unknown record, 404 unknown revision, owner isolation
+    await assert.rejects(inspector.graph(key, { id: 'missing.record', scope: 'focused' }), error => error instanceof StudioClientError && error.status === 404)
+    await assert.rejects(inspector.graph(key, { id: 'milestone.note-decided', scope: 'focused', revision: 'f'.repeat(40) }), error => error instanceof StudioClientError && error.status === 404)
+    await assert.rejects(inspector.graph({ ...key, ownerId: other.id }, { id: 'milestone.note-decided', scope: 'focused' }))
   } finally {
     await connection.shared.close()
     await rm(dir, { recursive: true, force: true })

@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -170,3 +171,18 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .story-split-patch { background: var(--muted); font: 12px/1.5 monospace; overflow-wrap: anywhere; }
 .split-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .split-row > span, .split-header { white-space: pre-wrap; padding: 0 4px; }
+.story-graph-panel { flex: 1; min-height: 0; }
+.story-graph-canvas { width: 100%; height: 420px; min-height: 320px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--background); }
+.story-graph-canvas .react-flow { --xy-background-color: var(--background); --xy-background-pattern-dots-color-default: var(--border); --xy-controls-button-background-color: var(--card); --xy-controls-button-background-color-hover: var(--muted); --xy-controls-button-color: var(--foreground); --xy-controls-button-color-hover: var(--foreground); --xy-controls-button-border-color: var(--border); --xy-edge-stroke-default: var(--muted-foreground); --xy-edge-stroke-selected-default: var(--primary); --xy-edge-label-background-color: var(--card); --xy-edge-label-color: var(--foreground); }
+.story-graph-canvas .react-flow__node.story-graph-node { width: 210px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--card-foreground); font-size: 12px; box-shadow: 0 1px 2px oklch(0 0 0 / 0.08); }
+.story-graph-canvas .react-flow__node.story-graph-node-focused { border-width: 2px; border-color: var(--primary); }
+.story-graph-canvas .react-flow__node.story-graph-node-selected { box-shadow: 0 0 0 2px var(--ring); }
+.story-graph-canvas .react-flow__node.story-graph-node-working { border-color: var(--working); border-style: dashed; background: var(--working-bg); }
+.story-graph-canvas .react-flow__node.story-graph-node-staged { border-color: var(--staged); border-style: dashed; background: var(--staged-bg); }
+.story-graph-canvas .react-flow__node.story-graph-node-verified { border-color: var(--verified); background: var(--verified-bg); }
+.story-graph-canvas .react-flow__node.story-graph-node-trace { outline: 2px solid var(--accent-foreground); outline-offset: 2px; }
+.story-graph-canvas .react-flow__node.story-graph-node-trace-pinned { outline: 2px solid var(--primary); outline-offset: 2px; }
+.story-graph-canvas .react-flow__edge.story-graph-edge-incident .react-flow__edge-path { stroke: var(--primary); stroke-width: 2.5px; }
+.story-graph-canvas .react-flow__edge.story-graph-edge-dimmed { opacity: 0.32; }
+.story-graph-canvas .react-flow__edge-text { fill: var(--foreground); font-size: 10px; }
+.story-graph-canvas .react-flow__edge-textbg { fill: var(--card); }

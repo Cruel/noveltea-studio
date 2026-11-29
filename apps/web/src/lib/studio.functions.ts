@@ -2,18 +2,22 @@ import { createMiddleware, createServerFn } from '@tanstack/react-start'
 import { z } from 'zod'
 import { getRequest, setResponseStatus } from '@tanstack/react-start/server'
 import { NoResultError } from 'kysely'
-import { authError } from './session.server'
-import { studioContext } from './studio.server'
+import { authError, StudioClientError } from './session.server'
+import { readAuthorizedStoryGraph, studioContext } from './studio.server'
 import { ownerSettingsSchema, threadSettingsSchema } from './settings'
 
-const ownerBoundary = createMiddleware({ type: 'function' }).server(async ({ next }) => {
+export const ownerBoundary = createMiddleware({ type: 'function' }).server(async ({ next }) => {
   try { return await next() }
   catch (error) {
-    const response = error instanceof NoResultError ? authError(404, 'Resource not found') : error
+    const response = error instanceof StudioClientError ? authError(error.status, error.message)
+      : error instanceof NoResultError ? authError(404, 'Resource not found') : error
     if (response instanceof Response) setResponseStatus(response.status)
     throw response
   }
 })
+function requestSignal() {
+  try { return getRequest().signal } catch { return undefined }
+}
 const id = z.string().uuid()
 const title = z.string().trim().min(1).max(200)
 export const storyInput = z.discriminatedUnion('sourceKind', [
@@ -134,6 +138,14 @@ export const getStoryContext = createServerFn({ method: 'GET' }).middleware([own
   const { user, inspector } = await studioContext()
   return inspector.context({ ownerId: user.id, threadId: data.threadId }, data.id, data.revision)
 })
+export const storyGraphInput = z.object({
+  threadId: id,
+  id: z.string().min(1).max(256),
+  scope: z.enum(['focused', 'related']).default('focused'),
+  revision: inspectorRevision,
+})
+export const getStoryGraph = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).validator(storyGraphInput).handler(({ data }) =>
+  readAuthorizedStoryGraph(data, requestSignal()))
 
 export const getStoryCheckpoints = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).validator(id).handler(async ({ data }) => {
   const { user, inspector } = await studioContext()

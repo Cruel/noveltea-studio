@@ -5,21 +5,108 @@ import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { runNovelteaNarrative, type ThreadKey, type ThreadInspection } from '@noveltea/engine'
 import type { StoryRepoManager } from './story-repo.server'
-import type { Catalog, StoryDiff, StoryRecord, StoryContext, StoryCheckpoint, StoryHistoryPage } from './story-inspector'
+import type { Catalog, GraphScope, StoryDiff, StoryGraph, StoryGraphEdge, StoryGraphRequest, StoryRecord, StoryContext, StoryCheckpoint, StoryHistoryPage } from './story-inspector'
 import { StudioClientError } from './session.server'
 
 const exec = promisify(execFile)
 const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/
 const MAX_BLOB = 512 * 1024
 const MAX_SNAPSHOT = 32 * 1024 * 1024
+const MAX_GRAPH_FILES = 128
+const MAX_FILE_INCLUSIONS = 256
+const MAX_GRAPH_EDGES = 2048
 const safePath = (path: string) => path.length > 0 && path.length <= 1024 && !/[\x00-\x1f\x7f\uFFFD]/.test(path) && !path.includes('\\') &&
   path.split('/').every(p => p && p !== '.' && p !== '..' && !p.startsWith('.'))
 const markdownPath = (path: string) => safePath(path) && path.endsWith('.md')
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+
+function abortError(signal?: AbortSignal) {
+  if (signal?.reason instanceof Error) return signal.reason
+  return new DOMException('Request aborted', 'AbortError')
+}
+
+export function validateStoryGraphManifest(
+  response: unknown,
+  catalog: { contractRevision: string; records: readonly StoryRecord[] },
+  selectedId: string,
+  scope: GraphScope,
+  revision: string,
+  expectedExitCode?: number,
+): StoryGraph {
+  const catalogById = new Map(catalog.records.map(record => [record.id, record]))
+  if (!catalogById.has(selectedId)) throw new StudioClientError(404, 'Story record not found')
+  if (!isPlainObject(response) || response.protocolVersion !== 1 ||
+      typeof response.success !== 'boolean' ||
+      typeof response.exitCode !== 'number' || !Number.isSafeInteger(response.exitCode) ||
+      (response.success ? response.exitCode !== 0 : response.exitCode !== 1) ||
+      (expectedExitCode !== undefined && response.exitCode !== expectedExitCode) ||
+      !Array.isArray(response.diagnostics) || !isPlainObject(response.manifest)) {
+    throw new StudioClientError(409, 'Native Context Manifest returned an invalid protocol envelope.')
+  }
+  const manifest = response.manifest
+  if (typeof manifest.contractRevision !== 'string' || !manifest.contractRevision ||
+      manifest.contractRevision !== catalog.contractRevision) {
+    throw new StudioClientError(409, 'Native Context Manifest contract revision does not match the validated Story catalog.')
+  }
+  if (manifest.scope !== scope || !Array.isArray(manifest.files) || !Array.isArray(manifest.unresolved) ||
+      !isPlainObject(manifest.bounded)) {
+    throw new StudioClientError(409, 'Native Context Manifest is malformed.')
+  }
+  if (manifest.bounded.truncated === true) {
+    throw new StudioClientError(409, scope === 'related'
+      ? 'Native Context Manifest was truncated. Switch to Focused scope or choose another record.'
+      : 'Native Context Manifest was truncated. Choose another record to inspect its neighborhood.')
+  }
+  const maxFiles = manifest.bounded.maxFiles
+  if (manifest.bounded.truncated !== false || typeof maxFiles !== 'number' ||
+      !Number.isSafeInteger(maxFiles) || maxFiles < 1 || maxFiles > MAX_GRAPH_FILES ||
+      manifest.files.length > MAX_GRAPH_FILES || manifest.files.length > maxFiles) {
+    throw new StudioClientError(409, 'Native Context Manifest exceeds the supported file bounds.')
+  }
+  const admitted = new Map<string, StoryRecord>()
+  const parsedFiles: { id: string; inclusions: unknown[] }[] = []
+  for (const rawFile of manifest.files) {
+    if (!isPlainObject(rawFile) || typeof rawFile.id !== 'string' || typeof rawFile.path !== 'string' ||
+        !markdownPath(rawFile.path) || !Array.isArray(rawFile.inclusions) || rawFile.inclusions.length > MAX_FILE_INCLUSIONS) {
+      throw new StudioClientError(409, 'Native Context Manifest contains an invalid or noncanonical Story record.')
+    }
+    const canonical = catalogById.get(rawFile.id)
+    if (!canonical || canonical.path !== rawFile.path || admitted.has(rawFile.id)) {
+      throw new StudioClientError(409, 'Native Context Manifest contains an invalid or noncanonical Story record.')
+    }
+    admitted.set(rawFile.id, canonical)
+    parsedFiles.push({ id: rawFile.id, inclusions: rawFile.inclusions })
+  }
+  if (!admitted.has(selectedId)) {
+    throw new StudioClientError(409, 'Native Context Manifest omitted the requested Story record.')
+  }
+  const edges = new Map<string, StoryGraphEdge>()
+  for (const file of parsedFiles) {
+    for (const rawInclusion of file.inclusions) {
+      if (!isPlainObject(rawInclusion) || typeof rawInclusion.code !== 'string' ||
+          !/^[a-z][a-z0-9-]*$/.test(rawInclusion.code) ||
+          typeof rawInclusion.sourceId !== 'string' || typeof rawInclusion.targetId !== 'string') {
+        throw new StudioClientError(409, 'Native Context Manifest has invalid relationship evidence.')
+      }
+      if (rawInclusion.sourceId === rawInclusion.targetId) continue
+      if (!admitted.has(rawInclusion.sourceId) || !admitted.has(rawInclusion.targetId)) continue
+      const edgeKey = JSON.stringify([rawInclusion.sourceId, rawInclusion.targetId, rawInclusion.code])
+      if (!edges.has(edgeKey)) {
+        if (edges.size >= MAX_GRAPH_EDGES) {
+          throw new StudioClientError(413, 'Story relationship evidence exceeds the 2048-edge graph limit.')
+        }
+        edges.set(edgeKey, { source: rawInclusion.sourceId, target: rawInclusion.targetId, code: rawInclusion.code })
+      }
+    }
+  }
+  return { revision, selectedId, scope, maxFiles, records: [...admitted.values()], edges: [...edges.values()] }
+}
 
 type Entry = { path: string; size: number; oid: string }
 type NativeRecord = { path: string; metadata: { id?: string; type?: string; title?: string; status?: string } }
 type NativeValidation = {
-  success: boolean; catalog?: { records: NativeRecord[] }
+  success: boolean; catalog?: { contractRevision?: string; records: NativeRecord[] }
   diagnostics: Catalog['diagnostics']
   readiness?: { design?: { stages?: Record<string, { minimum: string }> }; approved?: { stages?: Record<string, { minimum: string }> } }
 }
@@ -33,15 +120,19 @@ function gitEnv() {
 
 class RevisionReader {
   constructor(readonly cwd: string, readonly subdir: string) {}
+  async gitWithSignal(signal: AbortSignal | undefined, ...args: string[]) {
+    if (signal?.aborted) throw abortError(signal)
+    return (await exec('git', ['--literal-pathspecs', ...args], { cwd: this.cwd, env: gitEnv(), maxBuffer: 16 * 1024 * 1024, timeout: 30_000, signal })).stdout
+  }
   async git(...args: string[]) {
-    return (await exec('git', ['--literal-pathspecs', ...args], { cwd: this.cwd, env: gitEnv(), maxBuffer: 16 * 1024 * 1024, timeout: 30_000 })).stdout
+    return this.gitWithSignal(undefined, ...args)
   }
   get scope() { return this.subdir || '.' }
   relative(path: string) {
     return this.subdir ? path.startsWith(this.subdir + '/') ? path.slice(this.subdir.length + 1) : '' : path
   }
-  async entries(revision: string): Promise<Entry[]> {
-    const raw = await this.git('ls-tree', '-r', '-l', '-z', revision, '--', this.scope)
+  async entries(revision: string, signal?: AbortSignal): Promise<Entry[]> {
+    const raw = await this.gitWithSignal(signal, 'ls-tree', '-r', '-l', '-z', revision, '--', this.scope)
     return raw.split('\0').filter(Boolean).flatMap(line => {
       const tab = line.indexOf('\t')
       const [mode, kind, oid, bytes] = line.slice(0, tab).trim().split(/\s+/)
@@ -50,12 +141,12 @@ class RevisionReader {
         ? [{ path, oid: oid!, size: Number(bytes) }] : []
     })
   }
-  async blob(entry: Entry) {
+  async blob(entry: Entry, signal?: AbortSignal) {
     if (entry.size > MAX_BLOB) throw new StudioClientError(413, 'Story file exceeds the inspector size limit')
-    return this.git('cat-file', 'blob', entry.oid)
+    return this.gitWithSignal(signal, 'cat-file', 'blob', entry.oid)
   }
-  async withSnapshot<T>(revision: string, fn: (root: string, entries: Entry[]) => Promise<T>) {
-    const entries = await this.entries(revision)
+  async withSnapshot<T>(revision: string, fn: (root: string, entries: Entry[]) => Promise<T>, signal?: AbortSignal) {
+    const entries = await this.entries(revision, signal)
     if (entries.length > 10000 || entries.reduce((sum, e) => sum + e.size, 0) > MAX_SNAPSHOT)
       throw new StudioClientError(413, 'Story exceeds the inspector snapshot limit')
     const root = await mkdtemp(join(tmpdir(), 'studio-inspector-'))
@@ -63,10 +154,11 @@ class RevisionReader {
       // Materialize only regular Git blobs. Never follow repository symlinks,
       // checkout hooks, filters or mutable worktree files.
       for (let i = 0; i < entries.length; i += 16) {
+        if (signal?.aborted) throw abortError(signal)
         await Promise.all(entries.slice(i, i + 16).map(async entry => {
           const path = join(root, entry.path)
           await mkdir(dirname(path), { recursive: true })
-          await writeFile(path, await this.blob(entry), { flag: 'wx' })
+          await writeFile(path, await this.blob(entry, signal), { flag: 'wx' })
         }))
       }
       return await fn(root, entries)
@@ -109,8 +201,9 @@ class RevisionReader {
   }
 }
 
-async function native<T>(root: string, subcommand: 'validate' | 'metrics' | 'context', args: string[] = []): Promise<T> {
-  const result = await runNovelteaNarrative({ subcommand, args }, { storyRoot: root, maxOutputBytes: 16 * 1024 * 1024 })
+async function native<T>(root: string, subcommand: 'validate' | 'metrics' | 'context', args: string[] = [], signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) throw abortError(signal)
+  const result = await runNovelteaNarrative({ subcommand, args }, { storyRoot: root, maxOutputBytes: 16 * 1024 * 1024, signal })
   if (result.truncated) throw new Error('Native Story inspector response exceeds the limit')
   const value = JSON.parse(result.stdout)
   if (value.protocolVersion !== 1 || value.exitCode !== result.exitCode || !Array.isArray(value.diagnostics))
@@ -119,11 +212,19 @@ async function native<T>(root: string, subcommand: 'validate' | 'metrics' | 'con
 }
 const stages = (view?: { stages?: Record<string, { minimum: string }> }) =>
   Object.fromEntries(Object.entries(view?.stages ?? {}).map(([key, stage]) => [key, stage.minimum]))
+const canonicalRecords = (records: readonly NativeRecord[], indexed: ReadonlySet<string>, wordCounts?: ReadonlyMap<string, number>): StoryRecord[] =>
+  records.flatMap(({ path, metadata }) =>
+    indexed.has(path) && metadata?.id && metadata.type
+      ? [{ id: metadata.id, type: metadata.type, title: metadata.title ?? metadata.id, status: metadata.status ?? 'unknown', path, ...(wordCounts ? { wordCount: wordCounts.get(path) } : {}) }]
+      : [])
+
+type GraphCacheEntry = { promise: Promise<StoryGraph>; controller: AbortController; waiters: number; settled: boolean }
 
 /** All revisions come from the authorized Thread, never from a caller's Git ref.
  * Historical selection must be on its first-parent commit lineage. */
 export class StoryInspectorService {
   private readonly catalogs = new Map<string, Promise<Omit<Catalog, 'milestoneIds'>>>()
+  private readonly graphs = new Map<string, GraphCacheEntry>()
   constructor(private readonly repos: Pick<StoryRepoManager, 'resolveThread'>,
     private readonly inspect: (key: ThreadKey, includeHistory?: boolean) => Promise<ThreadInspection | null>) {}
   private async source(key: ThreadKey) {
@@ -182,9 +283,7 @@ export class StoryInspectorService {
       if (!validation.catalog || !Array.isArray(validation.catalog.records)) throw new Error('Native CLI did not return a Story catalog')
       const indexed = new Set(entries.map(e => e.path))
       const content = new Map(metrics.metrics?.contentFootprint?.authoredContent.map(e => [e.path, e.wordCount]) ?? [])
-      const records: StoryRecord[] = validation.catalog.records.flatMap(({ path, metadata }) =>
-        indexed.has(path) && metadata?.id && metadata.type ? [{ id: metadata.id, type: metadata.type, title: metadata.title ?? metadata.id,
-          status: metadata.status ?? 'unknown', path, wordCount: content.get(path) }] : [])
+      const records = canonicalRecords(validation.catalog.records, indexed, content)
       return { revision, commitSha, draftSha, records, files: entries.map(({ path, size }) => ({ path, size, wordCount: content.get(path) })),
         diagnostics: validation.diagnostics.map(({ code, message, path }) => ({ code, message, ...(path && indexed.has(path) ? { path } : {}) })),
         valid: validation.success, readiness: stages(validation.readiness?.design), approvedReadiness: stages(validation.readiness?.approved),
@@ -228,5 +327,85 @@ export class StoryInspectorService {
       if (!validation.catalog?.records.some(record => record.metadata?.id === id)) throw new StudioClientError(404, 'Story record not found')
       return native<StoryContext>(root, 'context', ['--kind', 'review', '--id', id, '--scope', 'related'])
     })
+  }
+  async graph(key: ThreadKey, input: StoryGraphRequest, signal?: AbortSignal): Promise<StoryGraph> {
+    if (signal?.aborted) throw abortError(signal)
+    const id = input.id
+    const scope: GraphScope = input.scope ?? 'focused'
+    if (typeof id !== 'string' || id.length < 1 || id.length > 256) throw new StudioClientError(400, 'Invalid Story record ID')
+    if (scope !== 'focused' && scope !== 'related') throw new StudioClientError(400, 'Invalid Story graph scope')
+    const source = await this.source(key)
+    const { revision: selected } = await this.select(source, input.revision)
+    if (signal?.aborted) throw abortError(signal)
+    const cacheKey = JSON.stringify([key.ownerId, key.threadId, selected, id, scope])
+    let entry = this.graphs.get(cacheKey)
+    if (entry) {
+      // Refresh insertion order for bounded LRU eviction.
+      this.graphs.delete(cacheKey)
+      this.graphs.set(cacheKey, entry)
+    } else {
+      const controller = new AbortController()
+      const created: GraphCacheEntry = {
+        controller, waiters: 0, settled: false,
+        promise: this.readGraph(source.reader, selected, id, scope, controller.signal),
+      }
+      entry = created
+      this.graphs.set(cacheKey, created)
+      if (this.graphs.size > 64) this.graphs.delete(this.graphs.keys().next().value!)
+      void created.promise.then(
+        () => { created.settled = true },
+        () => { if (this.graphs.get(cacheKey) === created) this.graphs.delete(cacheKey) },
+      )
+    }
+    const active = entry
+    active.waiters++
+    if (!signal) {
+      try { return await active.promise }
+      finally { active.waiters-- }
+    }
+    return new Promise<StoryGraph>((resolve, reject) => {
+      const onAbort = () => {
+        active.waiters--
+        if (!active.settled && active.waiters <= 0) {
+          active.controller.abort(abortError(signal))
+          if (this.graphs.get(cacheKey) === active) this.graphs.delete(cacheKey)
+        }
+        reject(abortError(signal))
+      }
+      if (signal.aborted) { onAbort(); return }
+      signal.addEventListener('abort', onAbort, { once: true })
+      active.promise.then(
+        value => { signal.removeEventListener('abort', onAbort); active.waiters--; resolve(value) },
+        error => { signal.removeEventListener('abort', onAbort); active.waiters--; reject(error) },
+      )
+    })
+  }
+  private async readGraph(reader: RevisionReader, revision: string, id: string, scope: GraphScope, signal?: AbortSignal): Promise<StoryGraph> {
+    return reader.withSnapshot(revision, async (root, entries) => {
+      if (signal?.aborted) throw abortError(signal)
+      const valResult = await runNovelteaNarrative({ subcommand: 'validate' }, { storyRoot: root, maxOutputBytes: 16 * 1024 * 1024, signal })
+      if (valResult.truncated) throw new StudioClientError(409, 'Native Story validation exceeded output limit.')
+      let validation: NativeValidation
+      try { validation = JSON.parse(valResult.stdout) as NativeValidation }
+      catch { throw new StudioClientError(409, 'Native CLI did not return a valid Story catalog.') }
+      if (!isPlainObject(validation) || (validation as { protocolVersion?: unknown }).protocolVersion !== 1 ||
+          (validation as { exitCode?: unknown }).exitCode !== valResult.exitCode || !Array.isArray(validation.diagnostics) ||
+          !validation.catalog || typeof validation.catalog.contractRevision !== 'string' ||
+          !validation.catalog.contractRevision || !Array.isArray(validation.catalog.records)) {
+        throw new StudioClientError(409, 'Native CLI did not return a valid Story catalog.')
+      }
+      const indexed = new Set(entries.map(e => e.path))
+      const records = canonicalRecords(validation.catalog.records, indexed)
+      if (!records.some(record => record.id === id)) throw new StudioClientError(404, 'Story record not found')
+      const result = await runNovelteaNarrative(
+        { subcommand: 'context', args: ['--kind', 'review', '--id', id, '--scope', scope] },
+        { storyRoot: root, maxOutputBytes: 16 * 1024 * 1024, signal },
+      )
+      if (result.truncated) throw new StudioClientError(409, 'Native Context Manifest exceeded output limit.')
+      let parsed: unknown
+      try { parsed = JSON.parse(result.stdout) }
+      catch { throw new StudioClientError(409, 'Native Context Manifest returned an invalid protocol envelope.') }
+      return validateStoryGraphManifest(parsed, { contractRevision: validation.catalog.contractRevision, records }, id, scope, revision, result.exitCode)
+    }, signal)
   }
 }

@@ -46,7 +46,7 @@ const envelope = z.strictObject({ ownerId: owner, args: z.array(z.unknown()).max
 const key = (ownerId: string, threadId: string) => ({ ownerId, threadId })
 
 // Explicit allowlist: no reflective invocation or arbitrary worktree paths.
-function operations(s: WorkerServices, ownerId: string, providerFor = defaultGitProvider) {
+function operations(s: WorkerServices, ownerId: string, providerFor = defaultGitProvider, signal?: AbortSignal) {
   const access = remoteAccess(providerFor)
   const op = <T extends z.ZodType, R>(schema: T, fn: (args: z.output<T>) => R) =>
     (args: unknown) => fn(schema.parse(args))
@@ -69,6 +69,7 @@ function operations(s: WorkerServices, ownerId: string, providerFor = defaultGit
     file: op(z.tuple([thread, z.string().min(1).max(1024), revision.nullable()]), ([id, path, rev]) => s.inspector.file(key(ownerId, id), path, rev ?? undefined)),
     diff: op(z.tuple([thread, revision.nullable()]), ([id, rev]) => s.inspector.diff(key(ownerId, id), rev ?? undefined)),
     context: op(z.tuple([thread, z.string().min(1).max(256), revision.nullable()]), ([id, record, rev]) => s.inspector.context(key(ownerId, id), record, rev ?? undefined)),
+    graph: op(z.tuple([thread, z.strictObject({ id: z.string().min(1).max(256), scope: z.enum(['focused', 'related']).optional(), revision })]), ([id, input]) => s.inspector.graph(key(ownerId, id), input, signal)),
     checkpoints: op(z.tuple([thread]), ([id]) => s.inspector.checkpoints(key(ownerId, id))),
     preview: op(z.tuple([thread, access.nullable()]), ([id, remote]) => s.publication.preview(key(ownerId, id), remote ?? undefined)),
     publish: op(z.tuple([thread, z.strictObject({ commitSha: commitShaSchema, confirmProtectedCanon: z.boolean() }), access.nullable()]), ([id, input, remote]) => s.publication.publish(key(ownerId, id), input, remote ?? undefined)),
@@ -129,7 +130,7 @@ export function createAgentWorkerServer(services: WorkerServices, token: string,
           method, ...(method === 'POST' ? { body: body ?? '' } : {}),
         })))
       } else {
-        const allowed = operations(services, ownerId, providerFor)
+        const allowed = operations(services, ownerId, providerFor, abort.signal)
         if (!Object.hasOwn(allowed, name)) { await send(authError(404, 'Unknown worker operation')); return }
         const result = await allowed[name as WorkerOperation](args)
         await send(Response.json({ value: result ?? null }, { headers: { 'Cache-Control': 'no-store' } }))

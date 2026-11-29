@@ -50,3 +50,15 @@ export type StoryContext = { success: boolean; exitCode: number; diagnostics: Ca
     id: string; path: string; inclusions: { code: string; sourceId: string; targetId: string; pointer?: string }[]
   }[]
 } }
+
+export type GraphScope = 'focused' | 'related'
+export type StoryGraphEdge = { source: string; target: string; code: string }
+export type StoryGraph = {
+  revision: string
+  selectedId: string
+  scope: GraphScope
+  maxFiles: number
+  records: StoryRecord[]
+  edges: StoryGraphEdge[]
+}
+export type StoryGraphRequest = { id: string; scope?: GraphScope; revision?: string }

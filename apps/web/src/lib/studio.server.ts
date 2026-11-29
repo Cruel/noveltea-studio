@@ -10,6 +10,7 @@ import { SettingsService } from './settings.server'
 import { createGitHosting } from './git-hosting.server'
 import { AgentRpcClient, remoteWorkerClients } from './remote-turn-service.server'
 import { threadEventResponse } from './turn-http.server'
+import type { StoryGraphRequest } from './story-inspector'
 
 async function initializeStudio() {
   const options = databaseOptions()
@@ -54,4 +55,9 @@ export async function studioContext(request?: Request) {
   const { store, config, auth } = services
   const user = await requireUser(store, config, auth, request ?? (config.mode === 'oauth' ? getRequest() : undefined))
   return { ...services, user }
+}
+
+export async function readAuthorizedStoryGraph(data: StoryGraphRequest & { threadId: string }, signal?: AbortSignal) {
+  const { user, inspector } = await studioContext()
+  return inspector.graph({ ownerId: user.id, threadId: data.threadId }, { id: data.id, scope: data.scope, revision: data.revision }, signal)
 }
