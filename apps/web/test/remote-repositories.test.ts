@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, mkdir, rm, writeFile, readFile, stat, symlink } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, writeFile, readFile, stat, symlink, readdir } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -178,6 +178,9 @@ test('quota eviction protects Thread metadata, unpushed branches and retained No
     })
     const create = () => manager.createStory('bob', { sourceKind: 'github', title: 'Second', remoteRepoId: '10', storySubdir: 'story' })
     await assert.rejects(create(), status(413))
+    await f.manager.archiveThread('alice', thread.id)
+    await assert.rejects(create(), status(413))
+    assert.equal((await f.manager.resolveThread('alice', thread.id)).storyRoot, join(thread.worktreePath, 'story'))
     await f.manager.removeThreadWorktree('alice', thread.id)
     await f.store.deleteThread('alice', thread.id)
     await assert.rejects(create(), status(413))
@@ -188,6 +191,11 @@ test('quota eviction protects Thread metadata, unpushed branches and retained No
     await create()
     await assert.rejects(stat(story.repoPath), { code: 'ENOENT' })
     assert.equal((await f.store.getStory('alice', story.id)).id, story.id)
+    // Rehydration must preserve the Story ID and pin a fresh attachment.
+    const restored = await f.manager.createThread('alice', story.id, 'Restored')
+    assert.equal(restored.storyId, story.id)
+    assert.equal(restored.baseSha, f.firstSha)
+    assert.equal(await readFile(join(restored.worktreePath, 'story', 'record.md'), 'utf8'), 'initial')
   } finally { await f.close() }
 })
 
@@ -241,5 +249,29 @@ test('GitHub and GitLab smart HTTP Git credentials are ephemeral, including on f
       assert.match(body, /reconnect/i)
       assert.ok(!body.includes(f.token))
     }
+  } finally { await f.close() }
+})
+
+test('owner disk, global disk and Story blob limits are independently enforced without orphan cache entries', async () => {
+  const f = await fixture()
+  try {
+    const input = { sourceKind: 'github' as const, title: 'Quota', remoteRepoId: '10', storySubdir: 'story' }
+    const defaults = { ownerBytes: 1e8, globalBytes: 1e8, storyBytes: 1e6, storyBlobs: 100 }
+    for (const limit of [{ ownerBytes: 1 }, { globalBytes: 1 }]) {
+      const manager = new StoryRepoManager(f.store, f.dir, 'oauth', f.hosting, {
+        workspaceDir: f.workspace, limits: { ...defaults, ...limit },
+      })
+      await assert.rejects(manager.createStory('alice', input), status(413))
+      assert.deepEqual(await readdir(join(f.workspace, 'remotes', 'alice')), [])
+    }
+    await writeFile(join(f.source, 'story', 'second.md'), 'another blob')
+    await commit(f.source); await git(f.source, 'push', f.bare, 'main')
+    const manager = new StoryRepoManager(f.store, f.dir, 'oauth', f.hosting, {
+      workspaceDir: f.workspace, limits: { ...defaults, storyBlobs: 1 },
+    })
+    await assert.rejects(manager.createStory('alice', input), status(413))
+    await assert.rejects(manager.createStory('alice', { ...input, storySubdir: 'missing' }), status(400))
+    assert.deepEqual(await readdir(join(f.workspace, 'remotes', 'alice')), [])
+    assert.deepEqual(await f.store.listStories('alice'), [])
   } finally { await f.close() }
 })

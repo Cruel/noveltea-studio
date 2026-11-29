@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, realpath, rm, rmdir, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import type { Selectable } from 'kysely'
@@ -83,17 +83,23 @@ export class StoryRepoManager {
   }
 
   private async clone(ownerId: string, path: string, kind: GitProvider, remoteRepoId: string, subdir: string) {
-    const { repo, provider, token } = await this.hosting.select(ownerId, kind, remoteRepoId)
+    const { repo, provider } = await this.hosting.select(ownerId, kind, remoteRepoId)
     await this.cache.enforce(ownerId, path)
     await this.prepareParent(path)
     await mkdir(path, { mode: 0o700 })
     try {
+      const { token } = await this.hosting.access(ownerId, kind)
       await remoteGit(resolve(path, '..'), kind, token, 'clone', '--no-checkout', '--no-recurse-submodules', '--branch', repo.defaultBranch, '--', provider.cloneURL(repo), path)
       await this.validateRemote(path, repo, subdir)
       await this.cache.enforce(ownerId, path)
       return repo
     } catch (error) {
       await rm(path, { recursive: true, force: true })
+      // Rejected attachments have no Story row; don't leave quota-charged
+      // UUID directories behind on every invalid subdirectory or failed clone.
+      await rmdir(resolve(path, '..')).catch((e: NodeJS.ErrnoException) => {
+        if (!['ENOENT', 'ENOTEMPTY'].includes(e.code ?? '')) throw e
+      })
       throw error
     }
   }
@@ -108,7 +114,7 @@ export class StoryRepoManager {
   }
 
   private async refreshRemote(ownerId: string, story: Stories, kind: GitProvider) {
-    const { provider, repo, token } = await this.hosting.select(ownerId, kind, story.remoteRepoId!)
+    const { provider, repo } = await this.hosting.select(ownerId, kind, story.remoteRepoId!)
     if (repo.fullName !== story.remoteFullName || repo.defaultBranch !== story.defaultBranch)
       throw authError(409, 'Repository identity or default branch changed. Reconnect the Story.')
     // Fetch into an isolated object store first, using the existing objects as
@@ -122,6 +128,7 @@ export class StoryRepoManager {
       await git(incoming, 'init', '--bare')
       const objects = await git(story.repoPath, 'rev-parse', '--path-format=absolute', '--git-path', 'objects')
       await writeFile(join(incoming, 'objects', 'info', 'alternates'), objects + '\n')
+      const { token } = await this.hosting.access(ownerId, kind)
       await remoteGit(incoming, kind, token, 'fetch', '--no-tags', '--no-auto-maintenance', '--no-recurse-submodules',
         '--', provider.cloneURL(repo), '+refs/heads/' + repo.defaultBranch + ':' + ref)
       const { checkoutBytes } = await this.validateRemote(incoming, repo, story.storySubdir)
@@ -248,34 +255,37 @@ export class StoryRepoManager {
 
   private async createThreadLocked(ownerId: string, storyId: string, name: string) {
     const story = await this.store.getStory(ownerId, storyId)
+    const threadTitle = title(name)
     this.assertStoryAllowed(story)
     const remote = story.sourceKind === 'github' || story.sourceKind === 'gitlab'
-    if (remote) {
-      const kind = story.sourceKind as GitProvider
-      const exists = await lstat(story.repoPath).then(() => true, e => { if (e.code === 'ENOENT') return false; throw e })
-      if (!exists) {
-        if ((await this.store.listThreads(ownerId, story.id, true)).length)
-          throw authError(409, 'Remote cache is missing but Thread history exists; restore the workspace before continuing.')
-        const repo = await this.clone(ownerId, story.repoPath, kind, story.remoteRepoId!, story.storySubdir)
-        if (repo.fullName !== story.remoteFullName || repo.defaultBranch !== story.defaultBranch) {
-          await rm(story.repoPath, { recursive: true, force: true })
-          throw authError(409, 'Repository identity or default branch changed. Reconnect the Story.')
-        }
-      } else {
-        if (await realpath(story.repoPath) !== story.repoPath || !(await lstat(story.repoPath)).isDirectory())
-          throw new Error('Remote repository path mismatch')
-        await this.refreshRemote(ownerId, story, kind)
-      }
-      await this.cache.enforce(ownerId, story.repoPath)
-    }
-    if (story.sourceKind === 'managed' && await realpath(story.repoPath) !== story.repoPath)
-      throw new Error('Managed repository path mismatch')
-    const thread = await this.attach(ownerId, story, title(name))
+    let restored = false
+    let thread: ThreadInput | undefined
     try {
+      if (remote) {
+        const kind = story.sourceKind as GitProvider
+        const exists = await lstat(story.repoPath).then(() => true, e => { if (e.code === 'ENOENT') return false; throw e })
+        if (!exists) {
+          if ((await this.store.listThreads(ownerId, story.id, true)).length)
+            throw authError(409, 'Remote cache is missing but Thread history exists; restore the workspace before continuing.')
+          const repo = await this.clone(ownerId, story.repoPath, kind, story.remoteRepoId!, story.storySubdir)
+          restored = true
+          if (repo.fullName !== story.remoteFullName || repo.defaultBranch !== story.defaultBranch)
+            throw authError(409, 'Repository identity or default branch changed. Reconnect the Story.')
+        } else {
+          if (await realpath(story.repoPath) !== story.repoPath || !(await lstat(story.repoPath)).isDirectory())
+            throw new Error('Remote repository path mismatch')
+          await this.refreshRemote(ownerId, story, kind)
+        }
+        await this.cache.enforce(ownerId, story.repoPath)
+      }
+      if (story.sourceKind === 'managed' && await realpath(story.repoPath) !== story.repoPath)
+        throw new Error('Managed repository path mismatch')
+      thread = await this.attach(ownerId, story, threadTitle)
       if (remote) await this.cache.enforce(ownerId, story.repoPath)
       return await this.store.createThread(ownerId, thread)
     } catch (error) {
-      await this.rollbackAttachment(story, thread)
+      if (thread) await this.rollbackAttachment(story, thread)
+      if (restored) await rm(resolve(story.repoPath, '..'), { recursive: true, force: true })
       throw error
     }
   }
