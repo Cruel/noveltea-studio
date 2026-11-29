@@ -225,7 +225,7 @@ export class EmbeddedTurnService implements TurnService {
     try { return await mutate() } finally { this.lifecycle.delete(id) }
   }
 
-  private async idleMutation(key: ThreadKey, mutate: () => Promise<unknown>) {
+  private async idleMutation<T>(key: ThreadKey, mutate: () => Promise<T>): Promise<T> {
     // Acquire the same exclusion as launch before the first await; hold it
     // through all Git, checkpoint and application-store cleanup.
     const id = keyOf(key)
@@ -236,28 +236,32 @@ export class EmbeddedTurnService implements TurnService {
       if (inspection && ['active', 'paused', 'interrupted'].includes(inspection.status)) {
         throw new Error('Settle or cancel the unfinished Turn first')
       }
-      await mutate()
+      return await mutate()
     } finally {
       this.running.delete(id)
       this.changed(key)
     }
   }
 
-  async archiveThread(key: ThreadKey) {
+  /** Shared exclusion for Publication and any other idle Thread operation. */
+  async withIdleThread<T>(key: ThreadKey, mutate: () => Promise<T>): Promise<T> {
     await this.store.getThread(key.ownerId, key.threadId)
-    await this.withLifecycle(key, () => this.idleMutation(key, () => this.repos.archiveThread(key.ownerId, key.threadId)))
+    return this.withLifecycle(key, () => this.idleMutation(key, mutate))
+  }
+
+  async archiveThread(key: ThreadKey) {
+    await this.withIdleThread(key, () => this.repos.archiveThread(key.ownerId, key.threadId))
   }
 
   async deleteThread(key: ThreadKey) {
-    await this.store.getThread(key.ownerId, key.threadId)
-    await this.withLifecycle(key, () => this.idleMutation(key, async () => {
+    await this.withIdleThread(key, async () => {
       // Refuse dirty worktrees before destroying any execution history. Keep
       // application identity until both other stores have been cleaned so a
       // partial failure can be retried through the same owner-scoped service.
       await this.repos.removeThreadWorktree(key.ownerId, key.threadId)
       await this.engine.deleteThreadCheckpoints(key)
       await this.store.deleteThread(key.ownerId, key.threadId)
-    }))
+    })
   }
 
   async forkThread(input: ForkRequest) {

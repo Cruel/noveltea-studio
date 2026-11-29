@@ -15,6 +15,7 @@ import { Route as LoginRouteImport } from './routes/login'
 import { Route as ApiPiCredentialsRouteImport } from './routes/api/pi-credentials'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
 import { Route as ApiThreadsThreadIdEventsRouteImport } from './routes/api/threads/$threadId.events'
+import { Route as ApiThreadsThreadIdPublicationRouteImport } from './routes/api/threads/$threadId.publication'
 import { Route as ApiThreadsThreadIdTurnRouteImport } from './routes/api/threads/$threadId.turn'
 
 const IndexRoute = IndexRouteImport.update({
@@ -48,6 +49,12 @@ const ApiThreadsThreadIdEventsRoute =
     path: '/api/threads/$threadId/events',
     getParentRoute: () => rootRouteImport,
   } as any)
+const ApiThreadsThreadIdPublicationRoute =
+  ApiThreadsThreadIdPublicationRouteImport.update({
+    id: '/api/threads/$threadId/publication',
+    path: '/api/threads/$threadId/publication',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiThreadsThreadIdTurnRoute = ApiThreadsThreadIdTurnRouteImport.update({
   id: '/api/threads/$threadId/turn',
   path: '/api/threads/$threadId/turn',
@@ -61,6 +68,7 @@ export interface FileRoutesByFullPath {
   '/api/pi-credentials': typeof ApiPiCredentialsRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/threads/$threadId/events': typeof ApiThreadsThreadIdEventsRoute
+  '/api/threads/$threadId/publication': typeof ApiThreadsThreadIdPublicationRoute
   '/api/threads/$threadId/turn': typeof ApiThreadsThreadIdTurnRoute
 }
 export interface FileRoutesByTo {
@@ -70,6 +78,7 @@ export interface FileRoutesByTo {
   '/api/pi-credentials': typeof ApiPiCredentialsRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/threads/$threadId/events': typeof ApiThreadsThreadIdEventsRoute
+  '/api/threads/$threadId/publication': typeof ApiThreadsThreadIdPublicationRoute
   '/api/threads/$threadId/turn': typeof ApiThreadsThreadIdTurnRoute
 }
 export interface FileRoutesById {
@@ -80,6 +89,7 @@ export interface FileRoutesById {
   '/api/pi-credentials': typeof ApiPiCredentialsRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/threads/$threadId/events': typeof ApiThreadsThreadIdEventsRoute
+  '/api/threads/$threadId/publication': typeof ApiThreadsThreadIdPublicationRoute
   '/api/threads/$threadId/turn': typeof ApiThreadsThreadIdTurnRoute
 }
 export interface FileRouteTypes {
@@ -91,6 +101,7 @@ export interface FileRouteTypes {
     | '/api/pi-credentials'
     | '/api/auth/$'
     | '/api/threads/$threadId/events'
+    | '/api/threads/$threadId/publication'
     | '/api/threads/$threadId/turn'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -100,6 +111,7 @@ export interface FileRouteTypes {
     | '/api/pi-credentials'
     | '/api/auth/$'
     | '/api/threads/$threadId/events'
+    | '/api/threads/$threadId/publication'
     | '/api/threads/$threadId/turn'
   id:
     | '__root__'
@@ -109,6 +121,7 @@ export interface FileRouteTypes {
     | '/api/pi-credentials'
     | '/api/auth/$'
     | '/api/threads/$threadId/events'
+    | '/api/threads/$threadId/publication'
     | '/api/threads/$threadId/turn'
   fileRoutesById: FileRoutesById
 }
@@ -119,6 +132,7 @@ export interface RootRouteChildren {
   ApiPiCredentialsRoute: typeof ApiPiCredentialsRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiThreadsThreadIdEventsRoute: typeof ApiThreadsThreadIdEventsRoute
+  ApiThreadsThreadIdPublicationRoute: typeof ApiThreadsThreadIdPublicationRoute
   ApiThreadsThreadIdTurnRoute: typeof ApiThreadsThreadIdTurnRoute
 }
 
@@ -166,6 +180,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiThreadsThreadIdEventsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/threads/$threadId/publication': {
+      id: '/api/threads/$threadId/publication'
+      path: '/api/threads/$threadId/publication'
+      fullPath: '/api/threads/$threadId/publication'
+      preLoaderRoute: typeof ApiThreadsThreadIdPublicationRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/threads/$threadId/turn': {
       id: '/api/threads/$threadId/turn'
       path: '/api/threads/$threadId/turn'
@@ -183,6 +204,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiPiCredentialsRoute: ApiPiCredentialsRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiThreadsThreadIdEventsRoute: ApiThreadsThreadIdEventsRoute,
+  ApiThreadsThreadIdPublicationRoute: ApiThreadsThreadIdPublicationRoute,
   ApiThreadsThreadIdTurnRoute: ApiThreadsThreadIdTurnRoute,
 }
 export const routeTree = rootRouteImport

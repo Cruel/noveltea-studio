@@ -12,6 +12,12 @@ import { StudioStore } from '../src/db/studio-store'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
 import { GitHosting, GitHubHostingProvider, GitLabHostingProvider, repositoryToken } from '../src/lib/git-hosting.server'
 import type { StudioAuth } from '../src/lib/auth.server'
+import { EmbeddedTurnService } from '../src/lib/embedded-turn-service.server'
+import { SettingsService } from '../src/lib/settings.server'
+import { KyselySteeringStore } from '../src/db/steering-store'
+import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite'
+import { PublicationService } from '../src/lib/publication.server'
+import { threadPublicationResponse } from '../src/lib/publication-http.server'
 import { diskBytes } from '../src/lib/remote-cache.server'
 
 const git = async (cwd: string, ...args: string[]) => (await promisify(execFile)('git', args, { cwd })).stdout.trim()
@@ -34,10 +40,15 @@ async function fixture(httpGit = false) {
   const firstSha = await commit(source)
   const bare = join(origin, 'org', 'repo.git')
   await git(origin, 'clone', '--bare', source, bare)
+  if (httpGit) await git(bare, 'config', 'http.receivepack', 'true')
   const token = 'sensitive-token-test'
   const requests: string[] = []
   const gitAuth: string[] = []
   let denyGit = false
+  const reviews = new Map<string, { number: number; branch: string; target: string; open: boolean; draft: boolean }>()
+  let createCount = 0
+  let loseCreateResponse = false
+  let pauseLookup: (() => Promise<void>) | undefined
   const server = createServer((req, res) => {
     requests.push(req.url!)
     if (req.url!.startsWith('/git/')) {
@@ -72,8 +83,41 @@ async function fixture(httpGit = false) {
     }
     if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(401); res.end(); return }
     const path = new URL(req.url!, 'http://localhost').pathname
+    const reviewAPI = /^(\/repos\/org\/repo\/pulls|\/api\/v4\/projects\/10\/merge_requests)(?:\/(\d+))?$/.exec(path)
+    if (reviewAPI) {
+      void (async () => {
+        if (pauseLookup) { const pause = pauseLookup; pauseLookup = undefined; await pause() }
+        const kind = path.startsWith('/repos') ? 'github' : 'gitlab'
+        const url = new URL(req.url!, 'http://localhost')
+        const body = req.method === 'POST' ? JSON.parse(await new Promise<string>(resolve => {
+          let raw = ''; req.on('data', chunk => raw += chunk); req.on('end', () => resolve(raw))
+        })) : null
+        const branch = body ? (kind === 'github' ? body.head : body.source_branch) :
+          (kind === 'github' ? url.searchParams.get('head')?.split(':').at(-1) : url.searchParams.get('source_branch'))
+        const existing = [...reviews.values()].filter(r => r.branch === branch || r.number === Number(reviewAPI[2]))
+        if (body) {
+          if (existing.length) { res.writeHead(422); res.end(); return }
+          assert.equal(kind === 'github' ? body.draft : body.title.startsWith('Draft:'), true)
+          const r = { number: ++createCount, branch, target: kind === 'github' ? body.base : body.target_branch, open: true, draft: true }
+          reviews.set(kind + ':' + branch, r)
+          existing.push(r)
+          if (loseCreateResponse) { loseCreateResponse = false; res.destroy(); return }
+        }
+        const records = await Promise.all(existing.map(async r => {
+          const sha = await git(bare, 'rev-parse', 'refs/heads/' + r.branch)
+          return kind === 'github' ? { number: r.number, html_url: 'https://github.com/org/repo/pull/' + r.number, state: r.open ? 'open' : 'closed', draft: r.draft,
+            head: { ref: r.branch, sha, repo: { id: 10 } }, base: { ref: r.target, repo: { id: 10 } } }
+            : { iid: r.number, web_url: 'https://gitlab.com/org/repo/-/merge_requests/' + r.number, state: r.open ? 'opened' : 'closed', draft: r.draft,
+              source_branch: r.branch, target_branch: r.target, source_project_id: 10, target_project_id: 10, sha }
+        }))
+        if (reviewAPI[2] && !records.length) { res.writeHead(404); res.end(); return }
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify(body || reviewAPI[2] ? records[0] : records))
+      })().catch(() => { res.writeHead(500); res.end() })
+      return
+    }
     const body = path === '/user/installations' ? { total_count: 2, installations: [
-      { id: 1, permissions: { contents: 'write' } }, { id: 2, permissions: { contents: 'read' } },
+      { id: 1, permissions: { contents: 'write', pull_requests: 'write' } }, { id: 2, permissions: { contents: 'read' } },
     ] } : path === '/user/installations/1/repositories' ? { total_count: 2, repositories: [
       { id: 10, full_name: 'org/repo', default_branch: 'main', permissions: { push: true } },
       { id: 11, full_name: 'org/no-push', default_branch: 'main', permissions: { push: false } },
@@ -95,7 +139,14 @@ async function fixture(httpGit = false) {
   const store = new StudioStore(db.shared)
   for (const id of ['alice', 'bob']) await store.ensureUser({ id, name: id, email: id + '@local.invalid', role: 'author' })
   const manager = new StoryRepoManager(store, join(dir, 'data'), 'oauth', hosting, { workspaceDir: workspace, sandbox: true })
-  return { dir, source, bare, workspace, token, hosting, store, manager, firstSha, requests, gitAuth, denyGit() { denyGit = true },
+  return { dir, source, bare, workspace, token, hosting, store, manager, firstSha, requests, gitAuth, db, reviews, get createCount() { return createCount }, loseCreateResponse() { loseCreateResponse = true },
+    holdReviewLookup() {
+      let started!: () => void, release!: () => void
+      const ready = new Promise<void>(resolve => { started = resolve })
+      const gate = new Promise<void>(resolve => { release = resolve })
+      pauseLookup = () => { started(); return gate }
+      return { ready, release }
+    }, denyGit() { denyGit = true },
     async close() { await db.shared.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }) } }
 }
 
@@ -274,4 +325,163 @@ test('owner disk, global disk and Story blob limits are independently enforced w
     assert.deepEqual(await readdir(join(f.workspace, 'remotes', 'alice')), [])
     assert.deepEqual(await f.store.listStories('alice'), [])
   } finally { await f.close() }
+})
+
+const direction = (statement = 'Set on the harbor.') => `---
+schema: '0.1'
+type: creative-direction
+id: creative-direction.harbor
+title: Harbor
+status: draft
+decisions:
+  - id: setting
+    statement: ${statement}
+    origin: user
+    authority: user-protected
+premise: A watchkeeper races the tide.
+central_conflict: The fleet cannot see the fog bank.
+genre: Adventure
+tone: Quiet tension
+player_experience: Warn the fleet.
+scope: One evening on the quay.
+---
+Mara keeps watch.
+`
+
+test('Draft Publication reconciles an ambiguous create and republishes the same review after explicit confirmation', async () => {
+  const f = await fixture(true)
+  const saver = SqliteSaver.fromConnString(':memory:')
+  try {
+    await rm(join(f.source, 'story/record.md'))
+    await mkdir(join(f.source, 'story/creative-direction'))
+    await writeFile(join(f.source, 'story/creative-direction/harbor.md'), direction())
+    await commit(f.source)
+    await git(f.source, 'push', f.bare, 'main')
+    const turns = new EmbeddedTurnService(f.store, f.manager, new SettingsService(f.store), {
+      runtime: { async run() { throw new Error('Unexpected agent invocation') } },
+      checkpointer: saver, steeringStore: new KyselySteeringStore(f.db.shared),
+    })
+    const service = new PublicationService(f.store, f.manager, turns, f.hosting)
+    for (const kind of ['github', 'gitlab'] as const) {
+      const story = await f.manager.createStory('alice', { sourceKind: kind, title: kind, remoteRepoId: '10', storySubdir: 'story' })
+      const [thread] = await f.store.listThreads('alice', story.id)
+      const key = { ownerId: 'alice', threadId: thread!.id }
+      const path = join(thread!.worktreePath, 'story/creative-direction/harbor.md')
+      await writeFile(path, direction('Set on Mars.'))
+      const head = await commit(thread!.worktreePath)
+      const held = f.holdReviewLookup()
+      const pendingPreview = service.preview(key)
+      await held.ready
+      try {
+        await assert.rejects(turns.startTurn({ ...key, objective: 'Must not start mid-Publication' }), /already running/)
+        await assert.rejects(service.publish(key, { commitSha: head, confirmProtectedCanon: true }), status(409))
+      } finally { held.release() }
+      const preview = await pendingPreview
+      assert.equal(preview.commitSha, head)
+      assert.equal(preview.protection, 'checked')
+      assert.equal(preview.protectedFindings.length, 1)
+      assert.deepEqual(preview.blockers, [])
+      await assert.rejects(service.publish(key, { commitSha: head, confirmProtectedCanon: false }), status(409))
+      assert.equal(await git(f.bare, 'branch', '--list', thread!.branchName), '')
+      f.loseCreateResponse()
+      const before = f.createCount
+      await assert.rejects(service.publish(key, { commitSha: head, confirmProtectedCanon: true }), status(502))
+      assert.equal(f.createCount, before + 1)
+      assert.equal((await f.store.getPublication('alice', key.threadId))?.phase, 'pending')
+      // A new service instance has no in-memory publication state.
+      const recovered = new PublicationService(f.store, f.manager, turns, f.hosting)
+      const linked = await recovered.publish(key, { commitSha: head, confirmProtectedCanon: true })
+      assert.equal(linked.linked?.number, before + 1)
+      assert.equal(f.createCount, before + 1)
+      assert.equal(await git(f.bare, 'rev-parse', thread!.branchName), head)
+      await writeFile(path, direction('Set on Venus.'))
+      const next = await commit(thread!.worktreePath)
+      await assert.rejects(service.publish(key, { commitSha: head, confirmProtectedCanon: true }), status(409))
+      const updated = await service.publish(key, { commitSha: next, confirmProtectedCanon: true })
+      assert.equal(updated.linked?.number, linked.linked?.number)
+      assert.equal(updated.linked?.headSha, next)
+      const persisted = await f.store.getPublication('alice', key.threadId)
+      assert.equal(persisted?.phase, 'linked')
+      assert.equal(persisted?.headSha, next)
+      assert.equal(persisted?.number, linked.linked?.number)
+      assert.equal(f.createCount, before + 1)
+      const wrongOwner = await threadPublicationResponse(service, { ...key, ownerId: 'bob' },
+        new Request('http://localhost/publication', { method: 'POST', body: JSON.stringify({ commitSha: next, confirmProtectedCanon: true }) }))
+      assert.equal(wrongOwner.status, 409)
+      const review = f.reviews.get(kind + ':' + thread!.branchName)!
+      review.draft = false
+      await assert.rejects(service.publish(key, { commitSha: next, confirmProtectedCanon: true }), status(409))
+      review.draft = true; review.open = false
+      await assert.rejects(service.publish(key, { commitSha: next, confirmProtectedCanon: true }), status(409))
+      assert.equal(await git(f.bare, 'rev-parse', thread!.branchName), next)
+      review.open = true
+      const external = join(f.dir, 'external-' + kind)
+      await git(f.dir, 'clone', '--branch', thread!.branchName, f.bare, external)
+      await writeFile(join(external, 'outside.txt'), 'External author edit')
+      const externalHead = await commit(external)
+      await git(external, 'push', 'origin', thread!.branchName)
+      await writeFile(path, direction('Set on Jupiter.'))
+      const divergent = await commit(thread!.worktreePath)
+      assert.match((await service.preview(key)).blockers.join(' '), /diverged/)
+      await assert.rejects(service.publish(key, { commitSha: divergent, confirmProtectedCanon: true }), status(409))
+      assert.equal(await git(f.bare, 'rev-parse', thread!.branchName), externalHead)
+      const config = await readFile(join(story.repoPath, '.git/config'), 'utf8')
+      assert.ok(!config.includes(f.token) && !config.includes('extraheader'))
+      assert.ok(f.gitAuth.includes(kind === 'github' ? 'x-access-token' : 'oauth2'))
+    }
+  } finally { saver.db.close(); await f.close() }
+})
+
+test('Publication refuses invalid native history and structural errors, but verifies a genuinely empty baseline', async () => {
+  const f = await fixture()
+  const saver = SqliteSaver.fromConnString(':memory:')
+  try {
+    const turns = new EmbeddedTurnService(f.store, f.manager, new SettingsService(f.store), {
+      runtime: { async run() { throw new Error('Unexpected agent invocation') } },
+      checkpointer: saver, steeringStore: new KyselySteeringStore(f.db.shared),
+    })
+    const service = new PublicationService(f.store, f.manager, turns, f.hosting)
+    // The first baseline contains malformed Story Markdown. Fixing the current
+    // revision cannot retroactively certify its historical Protected canon.
+    const invalidStory = await f.manager.createStory('alice', { sourceKind: 'github', title: 'Invalid baseline', remoteRepoId: '10', storySubdir: 'story' })
+    const [invalidThread] = await f.store.listThreads('alice', invalidStory.id)
+    const invalidKey = { ownerId: 'alice', threadId: invalidThread!.id }
+    await rm(join(invalidThread!.worktreePath, 'story/record.md'))
+    await mkdir(join(invalidThread!.worktreePath, 'story/creative-direction'))
+    await writeFile(join(invalidThread!.worktreePath, 'story/creative-direction/harbor.md'), direction())
+    const invalidHead = await commit(invalidThread!.worktreePath)
+    const invalid = await service.preview(invalidKey)
+    assert.equal(invalid.protection, 'unverified')
+    assert.ok(invalid.diagnostics.some(d => d.code === 'baseline-invalid'))
+    await assert.rejects(service.publish(invalidKey, { commitSha: invalidHead, confirmProtectedCanon: true }), status(409))
+    assert.equal(await git(f.bare, 'branch', '--list', invalidThread!.branchName), '')
+
+    await rm(join(f.source, 'story/record.md'))
+    await writeFile(join(f.source, 'story/.gitkeep'), '')
+    await commit(f.source)
+    await git(f.source, 'push', f.bare, 'main')
+    for (const kind of ['github', 'gitlab'] as const) {
+      const story = await f.manager.createStory('alice', { sourceKind: kind, title: 'Empty baseline', remoteRepoId: '10', storySubdir: 'story' })
+      const [thread] = await f.store.listThreads('alice', story.id)
+      const key = { ownerId: 'alice', threadId: thread!.id }
+      const directory = join(thread!.worktreePath, 'story/creative-direction')
+      await mkdir(directory)
+      const path = join(directory, 'harbor.md')
+      await writeFile(path, direction().replace('tone: Quiet tension', 'invalid: Quiet tension'))
+      const broken = await commit(thread!.worktreePath)
+      const blocked = await service.preview(key)
+      assert.ok(blocked.diagnostics.some(d => d.severity === 'error'))
+      assert.match(blocked.blockers.join(' '), /structural validation/)
+      await assert.rejects(service.publish(key, { commitSha: broken, confirmProtectedCanon: true }), status(409))
+      assert.equal(await git(f.bare, 'branch', '--list', thread!.branchName), '')
+      await writeFile(path, direction())
+      const valid = await commit(thread!.worktreePath)
+      const preview = await service.preview(key)
+      assert.equal(preview.protection, 'checked')
+      assert.deepEqual(preview.protectedFindings, [])
+      assert.deepEqual(preview.blockers, [])
+      const published = await service.publish(key, { commitSha: valid, confirmProtectedCanon: false })
+      assert.equal(published.linked?.headSha, valid)
+    }
+  } finally { saver.db.close(); await f.close() }
 })

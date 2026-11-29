@@ -14,6 +14,7 @@ import { requireUser } from './session.server'
 import { SettingsService } from './settings.server'
 import { createGitHosting } from './git-hosting.server'
 import { PiVault } from './pi-credentials.server'
+import { PublicationService } from './publication.server'
 import { StoryRepoManager } from './story-repo.server'
 
 async function initializeStudio() {
@@ -48,7 +49,8 @@ async function initializeStudio() {
       steeringStore: new KyselySteeringStore(connection.shared),
     })
     const inspector = turns.inspector
-    return { store, repos, turns, settings, inspector, config, auth, hosting, vault }
+    const publication = new PublicationService(store, repos, turns, hosting)
+    return { store, repos, turns, settings, inspector, config, auth, hosting, vault, publication }
   } catch (error) {
     await connection.shared.close()
     throw error

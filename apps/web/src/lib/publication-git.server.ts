@@ -1,0 +1,112 @@
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { runNovelteaNarrative } from '@noveltea/engine'
+import { z } from 'zod'
+import type { GitProvider } from './auth-config'
+import type { PublicationPreview } from './publication'
+import { remoteGit } from './remote-git.server'
+import { authError } from './session.server'
+
+const exec = promisify(execFile)
+export const commitShaSchema = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/)
+const sha = commitShaSchema
+const diagnostic = z.object({ code: z.string(), message: z.string(), severity: z.string(), path: z.string().optional() })
+const finding = z.object({
+  decisionId: z.string(), message: z.string(), baselineSha: sha,
+  before: z.object({ statement: z.string() }), after: z.object({ statement: z.string() }).nullable(),
+})
+const reportSchema = z.object({
+  protocolVersion: z.literal(1), exitCode: z.union([z.literal(0), z.literal(1)]), success: z.boolean(),
+  diagnostics: z.array(diagnostic),
+  summary: z.object({
+    authorization: z.object({ status: z.string() }),
+    protection: z.object({ status: z.string(), base: sha.optional(), findings: z.array(finding) }),
+  }).optional(),
+})
+export type PublicationRevision = { worktreePath: string; storyRoot: string; baseSha: string; remoteBranch: string }
+export type PublicationCredentials = { provider: GitProvider; cloneURL: string; token: string }
+
+async function git(cwd: string, ...args: string[]) {
+  const env = { PATH: process.env.PATH, HOME: '/nonexistent', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+  return (await exec('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env, timeout: 30_000, maxBuffer: 16 * 1024 * 1024 })).stdout.trim()
+}
+const conflict = (message: string) => authError(409, message)
+
+export async function pinnedHead(revision: PublicationRevision, expected?: string) {
+  const head = sha.parse(await git(revision.worktreePath, 'rev-parse', '--verify', 'HEAD^{commit}'))
+  if (expected && head !== expected) throw conflict('Thread revision changed; refresh the Publish Sheet.')
+  if (await git(revision.worktreePath, 'symbolic-ref', '--short', 'HEAD') !== revision.remoteBranch)
+    throw conflict('Thread branch changed.')
+  return head
+}
+
+async function assertClean(revision: PublicationRevision, head: string) {
+  await pinnedHead(revision, head)
+  if (await git(revision.worktreePath, 'status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching'))
+    throw conflict('Uncommitted or ignored files remain in the Thread worktree.')
+  const entries = await git(revision.worktreePath, 'ls-tree', '-r', '-z', head)
+  if (entries.split('\0').some(entry => /^(120000|160000) /.test(entry) || /(?:\t|\/)\.gitmodules$/.test(entry)))
+    throw conflict('Publication cannot include symbolic links or submodules.')
+}
+
+export async function preflightRevision(revision: PublicationRevision, commitSha: string): Promise<Pick<PublicationPreview, 'diagnostics' | 'protection' | 'protectedFindings' | 'blockers'>> {
+  await assertClean(revision, commitSha)
+  const blockers: string[] = []
+  if (revision.baseSha === commitSha) blockers.push('No committed changes to publish.')
+  const baseVerified = await git(revision.worktreePath, 'merge-base', '--is-ancestor', revision.baseSha, commitSha).then(() => true, () => false)
+  if (!baseVerified) blockers.push('Thread history no longer descends from its pinned baseline.')
+  let report: z.infer<typeof reportSchema> | undefined
+  try {
+    const result = await runNovelteaNarrative({ subcommand: 'validate', args: ['--base', revision.baseSha, '--summary'] },
+      { storyRoot: revision.storyRoot, maxOutputBytes: 16 * 1024 * 1024 })
+    if (!result.truncated) {
+      const parsed = reportSchema.parse(JSON.parse(result.stdout))
+      if (parsed.exitCode === result.exitCode && parsed.success === (result.exitCode === 0)) report = parsed
+    }
+  } catch { /* Native errors and incomplete reports never grant authority. */ }
+  await assertClean(revision, commitSha)
+  const diagnostics = report?.diagnostics ?? []
+  const protection = report?.summary?.protection
+  const authorization = report?.summary?.authorization.status
+  const protectedFindings = protection?.findings ?? []
+  // The native CLI checks an empty, committed Story baseline too (zero checked
+  // decisions). Missing/invalid Git history is never treated as an empty baseline.
+  const checked = baseVerified && protection?.status === 'checked' && protection.base === revision.baseSha &&
+    protectedFindings.every(f => f.baselineSha === revision.baseSha) &&
+    !diagnostics.some(d => d.code === 'protected-record-unverified' || d.code === 'duplicate-id') &&
+    (authorization === 'unchanged' && protectedFindings.length === 0 || authorization === 'approval-required' && protectedFindings.length > 0)
+  if (!checked) blockers.push('Native Protected canon verification is unavailable or indeterminate.')
+  if (diagnostics.some(d => d.severity === 'error' || !['warning', 'info'].includes(d.severity)) ||
+      !report || (report.exitCode !== 0 && !protectedFindings.length))
+    blockers.push('Native structural validation did not pass.')
+  return { diagnostics, protection: checked ? 'checked' : 'unverified', protectedFindings, blockers }
+}
+
+async function remoteHead(revision: PublicationRevision, credentials: PublicationCredentials) {
+  const ref = 'refs/heads/' + revision.remoteBranch
+  const result = await remoteGit(revision.worktreePath, credentials.provider, credentials.token,
+    'ls-remote', '--heads', '--', credentials.cloneURL, ref)
+  if (!result) return null
+  const [head, remoteRef, ...extra] = result.split(/\s+/)
+  if (remoteRef !== ref || extra.length || !sha.safeParse(head).success) throw conflict('Remote branch identity could not be verified.')
+  return head!
+}
+
+export async function verifyRemoteBranch(revision: PublicationRevision, credentials: PublicationCredentials, head: string) {
+  const remote = await remoteHead(revision, credentials)
+  if (remote && remote !== head && !await git(revision.worktreePath, 'merge-base', '--is-ancestor', remote, head).then(() => true, () => false))
+    throw conflict('Remote Publication branch diverged. Studio will never force-push.')
+  return remote
+}
+
+export async function pushPublication(revision: PublicationRevision, credentials: PublicationCredentials, head: string) {
+  await assertClean(revision, head)
+  const remote = await verifyRemoteBranch(revision, credentials, head)
+  if (remote !== head) {
+    // A normal fast-forward push also rejects divergence arising after inspection.
+    await remoteGit(revision.worktreePath, credentials.provider, credentials.token,
+      'push', '--', credentials.cloneURL, head + ':refs/heads/' + revision.remoteBranch)
+  }
+  if (await remoteHead(revision, credentials) !== head) throw conflict('Remote push outcome is uncertain; refresh and retry.')
+  await git(revision.worktreePath, 'update-ref', 'refs/remotes/origin/' + revision.remoteBranch, head)
+}

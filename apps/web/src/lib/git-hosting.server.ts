@@ -1,3 +1,4 @@
+import type { DraftReview } from './publication'
 import type { AuthConfig, GitProvider } from './auth-config'
 import type { StudioStore } from '../db/studio-store'
 import type { StudioAuth } from './auth.server'
@@ -8,6 +9,8 @@ export interface GitHostingProvider {
   kind: GitProvider
   listRepositories(token: string): Promise<RemoteRepository[]>
   cloneURL(repository: RemoteRepository): string
+  findDraftReview(token: string, repo: RemoteRepository, branch: string, number?: number): Promise<DraftReview | null>
+  createDraftReview(token: string, repo: RemoteRepository, branch: string, title: string): Promise<DraftReview>
 }
 type HostOptions = { apiURL?: string; gitURL?: string }
 function reconnect(kind: GitProvider) {
@@ -23,7 +26,7 @@ export async function repositoryToken(auth: StudioAuth, store: Pick<StudioStore,
   } catch { throw reconnect(kind) }
 }
 type GitHubRepo = { id: number; full_name: string; default_branch: string; archived?: boolean; permissions?: { push?: boolean } }
-type Installation = { id: number; suspended_at?: string; permissions?: { contents?: string } }
+type Installation = { id: number; suspended_at?: string; permissions?: { contents?: string; pull_requests?: string } }
 type GitLabRepo = { id: number; path_with_namespace: string; default_branch: string; archived?: boolean; empty_repo?: boolean }
 function repository(id: number, fullName: string, defaultBranch: string): RemoteRepository | undefined {
   if (!Number.isSafeInteger(id) || id <= 0 || typeof fullName !== 'string' ||
@@ -31,29 +34,82 @@ function repository(id: number, fullName: string, defaultBranch: string): Remote
       !fullName.includes('/') || typeof defaultBranch !== 'string' || !defaultBranch || defaultBranch.startsWith('-')) return
   return { id: String(id), fullName, defaultBranch }
 }
-async function request<T>(kind: GitProvider, base: string, token: string, path: string): Promise<{ body: T; next: string | null }> {
+async function request<T>(kind: GitProvider, base: string, token: string, path: string, body?: object): Promise<{ body: T; next: string | null }> {
   try {
     const response = await fetch(base + path, {
-      headers: { Authorization: 'Bearer ' + token, Accept: 'application/json', 'User-Agent': 'NovelTea-Studio',
+      ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+      headers: { ...(body && { 'Content-Type': 'application/json' }), Authorization: 'Bearer ' + token, Accept: 'application/json', 'User-Agent': 'NovelTea-Studio',
         ...(kind === 'github' ? { 'X-GitHub-Api-Version': '2022-11-28' } : {}) },
       redirect: 'error', signal: AbortSignal.timeout(15000),
     })
     if (response.status === 401) throw reconnect(kind)
     if (response.status === 403) throw authError(403, 'Repository access denied. Check account permissions.')
-    if (!response.ok) throw authError(502, 'Git host repository lookup failed.')
+    if (response.status === 404 && path.match(/\/(pulls|merge_requests)\/\d+$/)) throw authError(409, 'Linked Draft review no longer exists.')
+    if (!response.ok) throw authError(502, 'Git host request failed. Retry to reconcile any pending Publication.')
     return { body: await response.json() as T, next: response.headers.get('x-next-page') }
   } catch (error) {
     if (error instanceof Response) throw error
-    throw authError(502, 'Git host repository lookup failed.')
+    throw authError(502, 'Git host request failed. Retry to reconcile any pending Publication.')
   }
 }
 function cloneURL(base: string, repo: RemoteRepository) {
   return base + '/' + repo.fullName.split('/').map(encodeURIComponent).join('/') + '.git'
 }
+type GitHubReview = { number: number; html_url: string; state: string; draft: boolean;
+  head: { ref: string; sha: string; repo: { id: number } | null }; base: { ref: string; repo: { id: number } | null } }
+type GitLabReview = { iid: number; web_url: string; state: string; draft: boolean; work_in_progress?: boolean;
+  source_branch: string; target_branch: string; source_project_id: number; target_project_id: number; sha: string }
+
+function reviewIdentity(repo: RemoteRepository, branch: string, source: unknown, target: unknown, head: unknown, base: unknown) {
+  if (String(source) !== repo.id || String(target) !== repo.id || head !== branch || base !== repo.defaultBranch)
+    throw authError(409, 'Draft review source or target changed; reconcile it on the Git host.')
+}
+function reviewView(kind: GitProvider, repo: RemoteRepository, number: number, url: string, headSha: string, open: boolean, draft: boolean): DraftReview {
+  const expected = kind === 'github' ? 'https://github.com/' + repo.fullName + '/pull/' + number :
+    'https://gitlab.com/' + repo.fullName + '/-/merge_requests/' + number
+  if (!Number.isSafeInteger(number) || number < 1 || url !== expected || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(headSha))
+    throw authError(409, 'Git host returned an unverifiable Draft review.')
+  return { number, url, headSha, open, draft }
+}
+function githubReview(repo: RemoteRepository, branch: string, raw: GitHubReview) {
+  reviewIdentity(repo, branch, raw.head?.repo?.id, raw.base?.repo?.id, raw.head?.ref, raw.base?.ref)
+  return reviewView('github', repo, raw.number, raw.html_url, raw.head.sha, raw.state === 'open', raw.draft === true)
+}
+function gitlabReview(repo: RemoteRepository, branch: string, raw: GitLabReview) {
+  reviewIdentity(repo, branch, raw.source_project_id, raw.target_project_id, raw.source_branch, raw.target_branch)
+  return reviewView('gitlab', repo, raw.iid, raw.web_url, raw.sha, raw.state === 'opened', raw.draft === true || raw.work_in_progress === true)
+}
+function uniqueReview<T>(reviews: T[]) {
+  if (reviews.length > 1) throw authError(409, 'Multiple reviews exist for the Publication branch; reconcile them on the Git host.')
+  return reviews[0]
+}
+
 export class GitHubHostingProvider implements GitHostingProvider {
   readonly kind = 'github'
   constructor(private readonly options: HostOptions = {}) {}
   cloneURL(repo: RemoteRepository) { return cloneURL(this.options.gitURL ?? 'https://github.com', repo) }
+  private get api() { return this.options.apiURL ?? 'https://api.github.com' }
+  private reviewPath(repo: RemoteRepository) { return '/repos/' + repo.fullName.split('/').map(encodeURIComponent).join('/') + '/pulls' }
+  async findDraftReview(token: string, repo: RemoteRepository, branch: string, number?: number) {
+    const path = this.reviewPath(repo)
+    if (number !== undefined) {
+      const { body } = await request<GitHubReview>(this.kind, this.api, token, path + '/' + number)
+      if (body.number !== number) throw authError(409, 'Linked Draft review identity changed.')
+      return githubReview(repo, branch, body)
+    }
+    const query = new URLSearchParams({ state: 'all', head: repo.fullName.split('/')[0] + ':' + branch, per_page: '100' })
+    const { body } = await request<GitHubReview[]>(this.kind, this.api, token, path + '?' + query)
+    // A full page is ambiguous, so never create another review in that case.
+    if (body.length >= 100) throw authError(409, 'Too many reviews to reconcile safely.')
+    const raw = uniqueReview(body.filter(r => String(r.head?.repo?.id) === repo.id && r.head.ref === branch))
+    return raw ? githubReview(repo, branch, raw) : null
+  }
+  async createDraftReview(token: string, repo: RemoteRepository, branch: string, title: string) {
+    const { body } = await request<GitHubReview>(this.kind, this.api, token, this.reviewPath(repo), {
+      title, head: branch, base: repo.defaultBranch, draft: true, body: 'Verified NovelTea Studio Story revision. Draft for author review.',
+    })
+    return githubReview(repo, branch, body)
+  }
   async listRepositories(token: string) {
     const api = this.options.apiURL ?? 'https://api.github.com'
     const get = <T>(path: string) => request<T>(this.kind, api, token, path)
@@ -61,7 +117,7 @@ export class GitHubHostingProvider implements GitHostingProvider {
     for (let page = 1; page <= 100; page++) {
       const { body } = await get<{ installations: Installation[]; total_count: number }>('/user/installations?per_page=100&page=' + page)
       for (const installation of body.installations) {
-        if (installation.suspended_at || installation.permissions?.contents !== 'write' || !Number.isSafeInteger(installation.id)) continue
+        if (installation.suspended_at || installation.permissions?.contents !== 'write' || installation.permissions?.pull_requests !== 'write' || !Number.isSafeInteger(installation.id)) continue
         for (let p = 1; p <= 100; p++) {
           const { body: repos } = await get<{ repositories: GitHubRepo[]; total_count: number }>('/user/installations/' + installation.id + '/repositories?per_page=100&page=' + p)
           for (const raw of repos.repositories) {
@@ -81,6 +137,28 @@ export class GitLabHostingProvider implements GitHostingProvider {
   readonly kind = 'gitlab'
   constructor(private readonly options: HostOptions = {}) {}
   cloneURL(repo: RemoteRepository) { return cloneURL(this.options.gitURL ?? 'https://gitlab.com', repo) }
+  private get api() { return this.options.apiURL ?? 'https://gitlab.com/api/v4' }
+  private reviewPath(repo: RemoteRepository) { return '/projects/' + encodeURIComponent(repo.id) + '/merge_requests' }
+  async findDraftReview(token: string, repo: RemoteRepository, branch: string, number?: number) {
+    const path = this.reviewPath(repo)
+    if (number !== undefined) {
+      const { body } = await request<GitLabReview>(this.kind, this.api, token, path + '/' + number)
+      if (body.iid !== number) throw authError(409, 'Linked Draft review identity changed.')
+      return gitlabReview(repo, branch, body)
+    }
+    const query = new URLSearchParams({ state: 'all', scope: 'all', source_branch: branch, per_page: '100' })
+    const { body, next } = await request<GitLabReview[]>(this.kind, this.api, token, path + '?' + query)
+    if (next || body.length >= 100) throw authError(409, 'Too many reviews to reconcile safely.')
+    const raw = uniqueReview(body.filter(r => String(r.source_project_id) === repo.id && r.source_branch === branch))
+    return raw ? gitlabReview(repo, branch, raw) : null
+  }
+  async createDraftReview(token: string, repo: RemoteRepository, branch: string, title: string) {
+    const { body } = await request<GitLabReview>(this.kind, this.api, token, this.reviewPath(repo), {
+      title: 'Draft: ' + title, source_branch: branch, target_branch: repo.defaultBranch, remove_source_branch: false,
+      description: 'Verified NovelTea Studio Story revision. Draft for author review.',
+    })
+    return gitlabReview(repo, branch, body)
+  }
   async listRepositories(token: string) {
     const all = new Map<string, RemoteRepository>()
     for (let page = 1; page <= 100; page++) {

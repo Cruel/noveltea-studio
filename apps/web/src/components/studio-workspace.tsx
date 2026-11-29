@@ -1,6 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Archive, BookOpen, FolderGit2, Folder, GitBranch, GitFork, MessageSquare, Pencil, Plus, Settings, Trash2 } from 'lucide-react'
+import { PublishSheet } from './publish-sheet'
+import { getThreadView } from '../lib/turn-client'
 import { ThreadChat } from './thread-chat'
 import { Button } from './ui/button'
 import { SettingsPanel } from './settings-panel'
@@ -31,6 +33,11 @@ export function StudioWorkspace() {
   const story = data?.stories.find(s => s.id === storyId) ?? data?.stories[0]
   const threads = data?.threads.filter(t => t.storyId === story?.id) ?? []
   const thread = threads.find(t => t.id === threadId) ?? threads[0]
+  // Observe the existing ThreadChat query without issuing another request.
+  const threadView = useQuery({ queryKey: ['thread', thread?.id], enabled: false,
+    queryFn: ({ signal }) => getThreadView(thread!.id, false, signal) }).data
+  const publicationDisabled = !!threadView?.busy || !!threadView?.inspection &&
+    !['completed', 'cancelled'].includes(threadView.inspection.status)
 
   // Preserve the selected Thread across a page reload, including an active
   // non-default Thread. The transcript itself is always fetched from the server.
@@ -90,6 +97,8 @@ export function StudioWorkspace() {
         <section className="chat" aria-label="Chat">
           <div className="chat-header"><div><strong>{thread?.title ?? 'No Thread selected'}</strong><div className="muted">{story?.title ?? 'Story workspace'}</div></div>
             {thread && <div className="actions">
+              {(story?.sourceKind === 'github' || story?.sourceKind === 'gitlab') &&
+                <PublishSheet key={thread.id} threadId={thread.id} provider={story.sourceKind} disabled={busy || publicationDisabled} />}
               <Button variant="ghost" size="sm" aria-label="Thread settings" onClick={() => setThreadSettingsId(v => v === thread.id ? null : thread.id)}><Settings />{thread.defaultMode === 'autonomous' ? 'Autonomous' : 'Collaborative'}</Button>
               <Button variant="ghost" size="icon-sm" aria-label="Rename Thread" disabled={busy} onClick={() => openForm('rename', thread.title)}><Pencil /></Button>
               <Button variant="ghost" size="icon-sm" aria-label="Archive Thread" disabled={busy} onClick={() => mutation.mutate(() => archiveThread({ data: thread.id }))}><Archive /></Button>

@@ -1,5 +1,5 @@
 import type { SharedDatabase, WriteGuard } from './kysely-connection'
-import type { StudioDb, Stories, Threads, Users, ThreadMessages, ThreadSteering } from './studio-db'
+import type { StudioDb, Stories, Threads, Users, ThreadMessages, ThreadSteering, Publications } from './studio-db'
 import type { OwnerSettings as OwnerPreferences, ThreadSettings } from '../lib/settings'
 import { storedStudioJson, studioTimestamp } from './kysely-values'
 
@@ -87,6 +87,21 @@ export class StudioStore {
   deleteThread(ownerId: string, id: string) {
     return this.db.withWriteTransaction([guard(ownerId, 'thread', id)], async tx =>
       tx.deleteFrom('threads').where('ownerId', '=', ownerId).where('id', '=', id).returning('id').executeTakeFirstOrThrow())
+  }
+
+  getPublication(ownerId: string, threadId: string) {
+    return this.db.read.selectFrom('publications').selectAll().where('ownerId', '=', ownerId)
+      .where('threadId', '=', threadId).executeTakeFirst()
+  }
+
+  savePublication(ownerId: string, input: Omit<Publications, 'ownerId' | 'createdAt' | 'updatedAt'>) {
+    return this.db.withWriteTransaction([guard(ownerId, 'thread', input.threadId)], async tx => {
+      const timestamp = now()
+      const { id, threadId, ...changes } = input
+      return tx.insertInto('publications').values({ ...input, ownerId, createdAt: timestamp, updatedAt: timestamp })
+        .onConflict(c => c.columns(['ownerId', 'threadId']).doUpdateSet({ ...changes, updatedAt: timestamp }))
+        .returningAll().executeTakeFirstOrThrow()
+    })
   }
 
   getSettings(ownerId: string) {
