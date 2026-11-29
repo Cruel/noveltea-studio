@@ -366,6 +366,42 @@ test('StoryInspectorService.graph returns distinct focused vs related neighborho
     abort.abort()
     await assert.rejects(inspector.graph(key, { id: 'arc.warn-harbor', scope: 'focused' }, abort.signal), { name: 'AbortError' })
 
+    // Hold the native read at its existing private seam until both callers have
+    // joined the same entry, then abort just one. The actual surviving read is native.
+    const read = inspector['readGraph'].bind(inspector)
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let reads = 0
+    inspector['readGraph'] = async (...args) => {
+      reads++
+      await gate
+      return read(...args)
+    }
+    const firstAbort = new AbortController()
+    const otherAbort = new AbortController()
+    const input = { id: 'arc.warn-harbor', scope: 'related' as const }
+    const first = inspector.graph(key, input, firstAbort.signal)
+    const second = inspector.graph(key, input, otherAbort.signal)
+    const rejected = assert.rejects(first, { name: 'AbortError' })
+    try {
+      const cacheKey = JSON.stringify([key.ownerId, key.threadId, head, input.id, input.scope])
+      for (let i = 0; i < 200 && inspector['graphs'].get(cacheKey)?.waiters !== 2; i++)
+        await new Promise(resolve => setTimeout(resolve, 10))
+      const entry = inspector['graphs'].get(cacheKey)!
+      assert.equal(entry.waiters, 2)
+      assert.equal(reads, 1)
+      firstAbort.abort()
+      await rejected
+      assert.equal(entry.waiters, 1)
+      assert.equal(entry.controller.signal.aborted, false)
+      release()
+      const surviving = await second
+      assert.equal(surviving.selectedId, input.id)
+      assert.equal(entry.waiters, 0)
+      assert.deepEqual(await inspector.graph(key, input), surviving)
+      assert.equal(reads, 1)
+    } finally { release(); inspector['readGraph'] = read }
+
     // 404 unknown record, 404 unknown revision, owner isolation
     await assert.rejects(inspector.graph(key, { id: 'missing.record', scope: 'focused' }), error => error instanceof StudioClientError && error.status === 404)
     await assert.rejects(inspector.graph(key, { id: 'milestone.note-decided', scope: 'focused', revision: 'f'.repeat(40) }), error => error instanceof StudioClientError && error.status === 404)

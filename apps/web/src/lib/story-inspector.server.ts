@@ -351,9 +351,11 @@ export class StoryInspectorService {
       }
       entry = created
       this.graphs.set(cacheKey, created)
-      if (this.graphs.size > 64) this.graphs.delete(this.graphs.keys().next().value!)
+      // Never evict in-flight work: another caller must still join it.
+      // Trim settled entries after the operation completes.
+      this.trimGraphCache()
       void created.promise.then(
-        () => { created.settled = true },
+        () => { created.settled = true; this.trimGraphCache() },
         () => { if (this.graphs.get(cacheKey) === created) this.graphs.delete(cacheKey) },
       )
     }
@@ -364,8 +366,16 @@ export class StoryInspectorService {
       finally { active.waiters-- }
     }
     return new Promise<StoryGraph>((resolve, reject) => {
-      const onAbort = () => {
+      let finished = false
+      const release = () => {
+        if (finished) return false
+        finished = true
+        signal.removeEventListener('abort', onAbort)
         active.waiters--
+        return true
+      }
+      const onAbort = () => {
+        if (!release()) return
         if (!active.settled && active.waiters <= 0) {
           active.controller.abort(abortError(signal))
           if (this.graphs.get(cacheKey) === active) this.graphs.delete(cacheKey)
@@ -375,10 +385,16 @@ export class StoryInspectorService {
       if (signal.aborted) { onAbort(); return }
       signal.addEventListener('abort', onAbort, { once: true })
       active.promise.then(
-        value => { signal.removeEventListener('abort', onAbort); active.waiters--; resolve(value) },
-        error => { signal.removeEventListener('abort', onAbort); active.waiters--; reject(error) },
+        value => { if (release()) resolve(value) },
+        error => { if (release()) reject(error) },
       )
     })
+  }
+  private trimGraphCache() {
+    for (const [key, entry] of this.graphs) {
+      if (this.graphs.size <= 64) break
+      if (entry.settled) this.graphs.delete(key)
+    }
   }
   private async readGraph(reader: RevisionReader, revision: string, id: string, scope: GraphScope, signal?: AbortSignal): Promise<StoryGraph> {
     return reader.withSnapshot(revision, async (root, entries) => {
