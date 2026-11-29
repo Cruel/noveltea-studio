@@ -43,9 +43,10 @@ test('Live local Pi browser smoke: Discovery, Foundation, authoring, Diff and Th
     const models = page.getByRole('combobox', { name: 'Model', exact: true })
     await models.first().waitFor()
     const model = process.env.NT_LIVE_WEB_MODEL ?? 'openai-codex/gpt-6.2-sol'
-    const options = await models.first().locator('option').evaluateAll(items => items.map(item => (item as HTMLOptionElement).value))
-    assert.ok(options.includes(model), 'Requested live model unavailable: ' + model)
-    for (const select of await models.all()) await select.selectOption(model)
+    for (const select of await models.all()) {
+      await select.click()
+      await page.getByRole('option', { name: model, exact: true }).click()
+    }
     await page.getByLabel('Model calls', { exact: true }).fill('')
     await page.getByRole('button', { name: 'Save settings' }).click()
     await page.getByRole('button', { name: 'New Story', exact: true }).click()

@@ -5,7 +5,7 @@ import { PublishSheet } from './publish-sheet'
 import { getThreadView } from '../lib/turn-client'
 import { ThreadChat } from './thread-chat'
 import { Button } from './ui/button'
-import { SettingsPanel } from './settings-panel'
+import { SettingsOverlay } from './settings-panel'
 import { Inspector, type InspectorSelection } from './story-inspector'
 import type { InspectorRevision } from '../lib/story-inspector'
 import { archiveThread, createStory, createThread, deleteThread, getWorkspace, getRemoteRepositories, renameThread } from '../lib/studio.functions'
@@ -21,7 +21,6 @@ import { DeleteThreadDialog } from './delete-thread-dialog'
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from './ui/dropdown-menu'
 import { Menu } from '@base-ui/react/menu'
 import { Skeleton } from './ui/skeleton'
-import { AppearanceSettings } from './appearance-settings'
 
 const auth = createAuthClient()
 
@@ -77,6 +76,8 @@ export function StudioWorkspace() {
   })
   const busy = mutation.isPending
   const deleteTrigger = useRef<HTMLButtonElement>(null)
+  const settingsTrigger = useRef<HTMLButtonElement>(null)
+  const threadSettingsTrigger = useRef<HTMLButtonElement>(null)
 
   function openForm(next: typeof form, initial = '') {
     setName(initial); setActionError(''); setDeleteTarget(null); setForm(next)
@@ -96,7 +97,7 @@ export function StudioWorkspace() {
 
   return <main className="workspace">
     <header className="topbar"><BookOpen size={19} /><strong>NovelTea Studio</strong><span className="muted">{data?.authMode === 'oauth' ? 'Authenticated workspace' : 'Local workspace'}</span>
-      <Button variant="ghost" aria-label="Settings" onClick={() => { setSettingsOpen(true); setThreadSettingsId(null) }}><Settings />Settings</Button>
+      <Button ref={settingsTrigger} variant="ghost" aria-label="Settings" onClick={() => { setSettingsOpen(true); setThreadSettingsId(null) }}><Settings />Settings</Button>
       {data?.authMode === 'oauth' && <DropdownMenu>
         <DropdownMenuTrigger render={<IconButton label="Account"><CircleUserRound /></IconButton>} />
         <DropdownMenuContent align="end" className="min-w-48 w-max">
@@ -121,7 +122,7 @@ export function StudioWorkspace() {
             {thread && <div className="actions">
               {(story?.sourceKind === 'github' || story?.sourceKind === 'gitlab') &&
                 <PublishSheet key={thread.id} threadId={thread.id} provider={story.sourceKind} disabled={busy || publicationDisabled} />}
-              <Button variant="ghost" size="sm" aria-label="Thread settings" onClick={() => setThreadSettingsId(v => v === thread.id ? null : thread.id)}><Settings />{thread.defaultMode === 'autonomous' ? 'Autonomous' : 'Collaborative'}</Button>
+              <Button ref={threadSettingsTrigger} variant="ghost" size="sm" aria-label="Thread settings" onClick={() => setThreadSettingsId(v => v === thread.id ? null : thread.id)}><Settings />{thread.defaultMode === 'autonomous' ? 'Autonomous' : 'Collaborative'}</Button>
               <IconButton label="Rename Thread" disabled={busy} onClick={() => openForm('rename', thread.title)}><Pencil /></IconButton>
               <IconButton label="Archive Thread" disabled={busy} onClick={() => mutation.mutate(() => archiveThread({ data: thread.id }))}><Archive /></IconButton>
               <IconButton ref={deleteTrigger} label="Delete Thread" disabled={busy} onClick={() => { setActionError(''); setDeleteTarget(thread); setForm(null) }}><Trash2 /></IconButton>
@@ -153,18 +154,8 @@ export function StudioWorkspace() {
     </Dialog>
     <DeleteThreadDialog title={deleteTarget?.title} busy={busy} error={actionError} trigger={deleteTrigger}
       onClose={() => setDeleteTarget(null)} onConfirm={() => { if (deleteTarget) mutation.mutate(() => deleteThread({ data: deleteTarget.id })) }} />
-    <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-3xl">
-        <DialogTitle>Settings</DialogTitle>
-        <section className="grid gap-2"><h3>Appearance</h3><AppearanceSettings /></section>
-        <SettingsPanel authMode={data?.authMode} onClose={() => setSettingsOpen(false)} />
-      </DialogContent>
-    </Dialog>
-    <Dialog open={!!thread && threadSettingsId === thread.id} onOpenChange={open => { if (!open) setThreadSettingsId(null) }}>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-3xl">
-        <DialogTitle>Thread settings</DialogTitle>
-        {thread && threadSettingsId === thread.id && <SettingsPanel key={thread.id} threadId={thread.id} onClose={() => setThreadSettingsId(null)} />}
-      </DialogContent>
-    </Dialog>
+    <SettingsOverlay open={settingsOpen} authMode={data?.authMode} trigger={settingsTrigger} onClose={() => setSettingsOpen(false)} />
+    {thread && <SettingsOverlay key={thread.id} open={threadSettingsId === thread.id} threadId={thread.id}
+      trigger={threadSettingsTrigger} onClose={() => setThreadSettingsId(null)} />}
   </main>
 }

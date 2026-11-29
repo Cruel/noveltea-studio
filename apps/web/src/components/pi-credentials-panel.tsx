@@ -73,6 +73,7 @@ export function PiCredentialsPanel({ onChanged }: { onChanged: () => Promise<unk
   const client = useQueryClient()
   const [busy, setBusy] = useState(false)
   const query = useQuery({ queryKey: ['pi-credentials'], queryFn: ({ signal }) => request(undefined, signal),
+    refetchIntervalInBackground: true,
     refetchInterval: query => !busy && ['starting', 'pending'].includes(query.state.data?.oauth?.status ?? '') ? 1500 : false,
   })
   const connected = JSON.stringify(query.data?.connected ?? [])
