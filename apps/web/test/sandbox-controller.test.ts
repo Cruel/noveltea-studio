@@ -1,0 +1,248 @@
+import assert from 'node:assert/strict'
+import { test, type TestContext } from 'node:test'
+import { randomUUID } from 'node:crypto'
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { request } from 'node:http'
+import { execFileSync } from 'node:child_process'
+import { setTimeout as delay } from 'node:timers/promises'
+import { ACTIVE_NOVELTEA_SKILLS, SandboxClient, StoryEngine, createDockerWorkspaceBackend, createLocalWorkspaceBackend, requiredSandboxFactory, resolveInstalledSkills, type PiRunRequest, type SandboxIdentity } from '@noveltea/engine'
+import { openMigratedDatabase } from '../src/db/migrations'
+import { StudioStore } from '../src/db/studio-store'
+import { StoryRepoManager } from '../src/lib/story-repo.server'
+import { createControllerServer, createSandboxDocker, dockerCommand, resolveSandboxMount, SandboxController, SandboxError, type SandboxDocker, type SandboxMount } from '../src/lib/sandbox-controller.server'
+
+const token = 'a'.repeat(64)
+const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+const record = (type: string, name: string, fields: string, body: string) =>
+  `---\nschema: '0.1'\ntype: ${type}\nid: ${type}.${name}\ntitle: ${name}\nstatus: draft\ndecisions: []\n${fields}---\n${body}\n`
+
+async function fixture(t: TestContext, real: boolean) {
+  const dir = await mkdtemp(join(tmpdir(), 'nt-sandbox-'))
+  const db = await openMigratedDatabase({ backend: 'sqlite', path: ':memory:' })
+  const namespace = 'cert-' + randomUUID()
+  const volumes: string[] = []
+  const volume = async (suffix: string) => {
+    const name = namespace + '-' + suffix
+    await dockerCommand(['volume', 'create', name])
+    volumes.push(name)
+    return { name, path: await dockerCommand(['volume', 'inspect', '--format', '{{.Mountpoint}}', name]) }
+  }
+  const store = new StudioStore(db.shared)
+  const cache = real ? await volume('cache') : { name: '', path: join(dir, 'cache') }
+  const skills = real ? await volume('skills') : { name: '', path: join(dir, 'skills') }
+  await mkdir(cache.path, { recursive: true })
+  await mkdir(skills.path, { recursive: true })
+  for (const name of ACTIVE_NOVELTEA_SKILLS) {
+    await mkdir(join(skills.path, name), { recursive: true })
+    await writeFile(join(skills.path, name, 'SKILL.md'), '# ' + name)
+  }
+  await store.ensureUser({ id: 'owner', name: 'Owner', email: 'owner@example.test', role: 'admin' })
+  await store.ensureUser({ id: 'other', name: 'Other', email: 'other@example.test', role: 'author' })
+  const repos = new StoryRepoManager(store, join(dir, 'data'), 'local', undefined, { workspaceDir: cache.path, sandbox: true })
+  const story = await repos.createStory('owner', { sourceKind: 'managed', title: 'Harbor' })
+  const sibling = await repos.createStory('other', { sourceKind: 'managed', title: 'Private sibling' })
+  const [siblingThread] = await store.listThreads('other', sibling.id)
+  assert.ok(siblingThread)
+  await writeFile(join(siblingThread.worktreePath, sibling.storySubdir, 'sibling-secret.md'), 'other tenant')
+  const [thread] = await store.listThreads('owner', story.id)
+  assert.ok(thread)
+  const storyRoot = join(thread.worktreePath, story.storySubdir)
+  await mkdir(join(storyRoot, 'characters'))
+  await mkdir(join(storyRoot, 'creative-direction'))
+  await writeFile(join(storyRoot, 'characters/mara.md'), record('character', 'mara', 'motivation: Bring the boats home.\n', 'Mara watches the harbr.'))
+  await writeFile(join(storyRoot, 'creative-direction/harbor.md'), record('creative-direction', 'harbor',
+    'premise: A watchkeeper races the tide.\ncentral_conflict: The fleet cannot see the fog bank.\ngenre: Adventure\ntone: Quiet tension\nplayer_experience: Warn the fleet.\nscope: One evening on the quay.\n', 'Mara keeps watch.'))
+  await writeFile(join(thread.worktreePath, 'PRIVATE.md'), 'outside Story')
+  git(thread.worktreePath, 'add', '.')
+  git(thread.worktreePath, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'Fixture')
+  const key = { ownerId: 'owner', threadId: thread.id }
+  const ro: SandboxIdentity = { ...key, mode: 'ro' }
+  const rw: SandboxIdentity = { ...key, mode: 'rw' }
+  const inventory = await resolveInstalledSkills({ skillsDir: skills.path })
+  let clock = 0
+  const containers = new Map<string, { mount: SandboxMount; mode: string }>()
+  const calls: string[] = []
+  let running = 0
+  let parallel = 0
+  const double: SandboxDocker = {
+    async create(name, mount, mode) { calls.push('create:' + mode); containers.set(name, { mount, mode }) },
+    async execute(name, tool, params) {
+      const value = containers.get(name)!
+      assert.ok(value)
+      running++
+      parallel = Math.max(parallel, running)
+      calls.push('tool:' + tool)
+      try {
+        await delay(15)
+        const backend = await createLocalWorkspaceBackend({ storyRoot: value.mount.storyRoot, installedSkills: inventory })
+        const args = params as { path?: string }
+        if (args.path?.startsWith('/opt/noveltea-skills/')) args.path = join(skills.path, args.path.slice('/opt/noveltea-skills/'.length))
+        return await backend[tool](params as never)
+      } catch (error) { throw new SandboxError(422, error instanceof Error ? error.message : "File tool failed.") } finally { running-- }
+    },
+    async remove(name) { calls.push('remove:' + containers.get(name)?.mode); containers.delete(name) },
+    async list() { return [...containers.keys()] },
+  }
+  const driver = real ? await createSandboxDocker({ cacheVolume: cache.name, skillsVolume: skills.name,
+    image: process.env.NT_SANDBOX_TEST_IMAGE ?? 'noveltea-studio-sandbox:local', namespace }) : double
+  const docker: SandboxDocker = real ? {
+    async create(name, mount, mode) { await driver.create(name, mount, mode); containers.set(name, { mount, mode }); calls.push('create:' + mode) },
+    async execute(name, tool, params) {
+      running++; parallel = Math.max(parallel, running); calls.push('tool:' + tool)
+      try { return await driver.execute(name, tool, params) } finally { running-- }
+    },
+    async remove(name) { await driver.remove(name); calls.push('remove:' + containers.get(name)?.mode); containers.delete(name) },
+    list: () => driver.list(),
+  } : driver
+  const controller = new SandboxController(identity => resolveSandboxMount(db.shared.read, cache.path, identity), docker, 100, () => clock, namespace)
+  const socket = join(dir, 'controller.sock')
+  const tokenFile = join(dir, 'token')
+  await writeFile(tokenFile, token, { mode: 0o600 })
+  const server = createControllerServer(controller, token)
+  await new Promise<void>(yes => server.listen(socket, yes))
+  t.after(async () => {
+    await new Promise<void>(yes => server.close(() => yes()))
+    await controller.reapOrphans()
+    await db.shared.close()
+    for (const name of volumes) await dockerCommand(['volume', 'rm', name])
+    await rm(dir, { recursive: true, force: true })
+  })
+  const client = new SandboxClient(socket, tokenFile)
+  const raw = (payload: object, auth = 'Bearer ' + token) => new Promise<number>((yes, no) => {
+    const data = JSON.stringify(payload)
+    const req = request({ socketPath: socket, method: 'POST', path: '/acquire',
+      headers: { Authorization: auth, 'Content-Length': Buffer.byteLength(data) } }, res => {
+      res.resume(); res.on('end', () => yes(res.statusCode!))
+    })
+    req.on('error', no); req.end(data)
+  })
+  const backend = (step: 'planner' | 'author' | 'reviewer') => createDockerWorkspaceBackend({ ...key, storyRoot, step, installedSkills: inventory }, client)
+  return { dir, db, store, story, thread, storyRoot, skills, key, ro, rw, client, raw, controller, backend, containers, calls,
+    advance: () => { clock += 101 }, parallel: () => parallel, docker, inventory }
+}
+
+test('Controller authorizes only owner-scoped, canonical catalog projections', async t => {
+  const f = await fixture(t, false)
+  assert.equal(await f.raw(f.ro, ''), 401)
+  assert.equal(await f.raw(f.ro, 'Bearer invalid'), 401)
+  assert.equal(await f.raw({ ...f.ro, ownerId: 'other' }), 404)
+  assert.equal(await f.raw({ ...f.ro, threadId: 'missing' }), 404)
+  assert.equal(await f.raw({ ...f.ro, storyRoot: '/etc' }), 400)
+  assert.equal(await f.raw({ ...f.ro, volumeSubpath: 'remotes/other' }), 400)
+  const update = (storySubdir: string) => f.db.shared.withWriteTransaction([{ ownerId: f.key.ownerId, kind: 'story', id: f.story.id }],
+    tx => tx.updateTable('stories').set({ storySubdir }).where('id', '=', f.story.id).execute())
+  for (const subdir of ['', '../story', '.git', 'story/../.git']) {
+    await update(subdir)
+    assert.equal(await f.raw(f.ro), 409)
+  }
+  await update('story')
+  const changeWorktree = (worktreePath: string) => f.db.shared.withWriteTransaction([{ ...f.key, kind: 'thread', id: f.thread.id }],
+    tx => tx.updateTable('threads').set({ worktreePath }).where('id', '=', f.thread.id).execute())
+  await changeWorktree(f.dir)
+  assert.equal(await f.raw(f.ro), 409)
+  await changeWorktree(f.thread.worktreePath)
+  await mkdir(join(f.storyRoot, '.git'))
+  assert.equal(await f.raw(f.ro), 409)
+  await rm(join(f.storyRoot, '.git'), { recursive: true })
+  await symlink(f.thread.worktreePath, join(f.storyRoot, 'redirect'))
+  assert.equal(await f.raw(f.ro), 409)
+  await rm(join(f.storyRoot, 'redirect'))
+  assert.equal(await f.raw(f.ro), 200)
+  assert.equal([...f.containers.values()][0]?.mount.storyRoot, f.storyRoot)
+  assert.equal([...f.containers.values()][0]?.mount.subpath, `managed/owner/${f.story.id}/worktrees/${f.thread.id}/story`)
+})
+
+for (const real of [false, true]) {
+  test(`Mode-split sandbox tools and a complete StoryEngine Turn (${real ? 'rootless Docker' : 'controller double'})`,
+    { skip: real && process.env.NT_DOCKER_TEST !== '1', timeout: 120_000 }, async t => {
+    const f = await fixture(t, real)
+    const reviewers = await Promise.all([f.backend('reviewer'), f.backend('reviewer'), f.backend('reviewer')])
+    const reads = await Promise.all(reviewers.map(backend => backend.read({ path: 'characters/mara.md' })))
+    assert.ok(reads.every(value => value.content.includes('harbr')))
+    assert.equal(f.calls.filter(call => call === 'create:ro').length, 1)
+    assert.ok(f.parallel() >= 2)
+    assert.equal(f.calls.filter(call => call.startsWith('remove:')).length, 0)
+    await assert.rejects(reviewers[0]!.write({ path: 'x', content: 'no' }), /Read-only/)
+    const lease = await f.client.acquire(f.ro)
+    await assert.rejects(f.client.execute(f.ro, lease, 'write', { path: 'x', content: 'no' }), /HTTP 403/)
+    const writer = await f.backend('author')
+    assert.equal(writer.hasAttachedSources, false)
+    await assert.rejects(f.backend('author'), /HTTP 409/)
+    await writer.write({ path: 'scratch/a.md', content: 'hello hello' })
+    await writer.edit({ path: 'scratch/a.md', oldText: 'hello', newText: 'world', replaceAll: true })
+    await writer.move({ from: 'scratch/a.md', to: 'scratch/b.md' })
+    assert.deepEqual((await writer.find({ path: 'scratch' })).entries, ['scratch/b.md'])
+    assert.equal((await writer.grep({ pattern: 'world', path: 'scratch' })).matches.length, 1)
+    assert.equal((await writer.ls({ path: 'scratch' })).entries[0]?.name, 'b.md')
+    const skill = f.inventory.get('nt-catalog').skillFile
+    assert.match((await writer.read({ path: skill })).content, /nt-catalog/)
+    for (const path of ['../PRIVATE.md', '/etc/passwd', '.git', '/story/../PRIVATE.md', '../../../../../../other/sibling-secret.md', '/story/sibling-secret.md']) await assert.rejects(writer.read({ path }))
+    await assert.rejects(writer.read({ path: 'PRIVATE.md', scope: 'attachedSources' }))
+    if (real) {
+      const name = [...f.containers].find(([, value]) => value.mode === 'rw')![0]
+      const inspect = JSON.parse(await dockerCommand(['inspect', name]))[0]
+      assert.equal(inspect.HostConfig.NetworkMode, 'none')
+      assert.deepEqual(inspect.HostConfig.CapDrop, ['ALL'])
+      assert.ok(inspect.HostConfig.SecurityOpt.includes('no-new-privileges'))
+      assert.equal(inspect.HostConfig.ReadonlyRootfs, true)
+      assert.deepEqual(inspect.Mounts.map((m: { Destination: string }) => m.Destination).sort(), ['/opt/noveltea-skills', '/story'])
+      assert.equal(await dockerCommand(['exec', name, 'node', '-e', 'const f=require("fs"); console.log([f.existsSync("/story/.git"),f.existsSync("/PRIVATE.md"),f.existsSync("/story/PRIVATE.md"),f.existsSync("/story/sibling-secret.md"),f.existsSync("/managed"),f.existsSync("/remotes")].join(","))']), 'false,false,false,false,false,false')
+      await dockerCommand(['exec', name, 'node', '-e', 'const s=require("net").connect({host:"1.1.1.1",port:443}); s.on("connect",()=>process.exit(1)); s.on("error",()=>process.exit(0)); setTimeout(()=>process.exit(0),1000)'])
+      const readOnly = [...f.containers].find(([, value]) => value.mode === 'ro')![0]
+      await assert.rejects(dockerCommand(['exec', readOnly, 'touch', '/story/no']))
+    }
+    await writer.delete({ path: 'scratch', recursive: true })
+    await writer.dispose?.()
+    assert.equal(f.calls.filter(call => call === 'remove:rw').length, 1)
+    await assert.rejects(writer.write({ path: 'after', content: 'no' }))
+    f.advance()
+    await f.controller.reap()
+    assert.deepEqual(await f.docker.list(), [])
+    let plans = 0
+    let snapshot = false
+    let lenses = 0
+    const tool = async (request: PiRunRequest, name: string, args: object = {}) => {
+      const selected = request.tools.find(tool => tool.name === name)!
+      return selected.execute('test', args, undefined, undefined, {} as Parameters<typeof selected.execute>[4])
+    }
+    assert.equal(requiredSandboxFactory({}), undefined)
+    assert.throws(() => requiredSandboxFactory({ NT_REQUIRE_SANDBOX_TOOLS: '1' }), /Private sandbox socket/)
+    const factory = requiredSandboxFactory({ NT_REQUIRE_SANDBOX_TOOLS: '1', NT_SANDBOX_SOCKET: join(f.dir, 'controller.sock'), NT_SANDBOX_TOKEN_FILE: join(f.dir, 'token') })
+    assert.ok(factory)
+    const engine = new StoryEngine({
+      checkpointPath: join(f.dir, 'checkpoints.sqlite'), skillsDir: f.skills.path,
+      workspaceBackendFactory: factory,
+      onEvent(event) {
+        if (event.type === 'draft_snapshotted') snapshot = ![...f.containers.values()].some(container => container.mode === 'rw')
+      },
+      runtime: { async run(request) {
+        if (request.role === 'planner') {
+          await tool(request, 'read', { path: 'characters/mara.md' })
+          if (plans++ === 0) await tool(request, 'dispatch_units', { units: [{ objective: 'Fix typo', skills: ['nt-narrative-composition'], review: 'final' }] })
+          else await tool(request, 'complete_turn')
+        } else if (request.role === 'author') {
+          await tool(request, 'edit', { path: 'characters/mara.md', oldText: 'harbr', newText: 'harbor' })
+          assert.match(JSON.stringify(await tool(request, 'git_status')), /mara.md/)
+        } else {
+          lenses++
+          assert.match(JSON.stringify(await tool(request, 'read', { path: 'characters/mara.md' })), /harbor/)
+          assert.match(JSON.stringify(await tool(request, 'git_diff')), /harbor/)
+          await tool(request, 'noveltea_narrative', { subcommand: 'context', args: ['--kind', 'review'] })
+          await tool(request, 'submit_review', { verdict: 'pass', summary: 'Good.', blockers: [], suggestions: [] })
+        }
+        return { tokens: 7, costUsd: 0.01 }
+      } },
+    })
+    try {
+      const state = await engine.startTurn({ ...f.key, storyRoot: f.storyRoot, objective: 'Fix typo' })
+      assert.equal((await engine.inspectThread(f.key))?.status, 'completed')
+      assert.match(git(f.thread.worktreePath, 'show', state.commitSha + ':story/characters/mara.md'), /Mara watches the harbor/)
+      assert.ok(snapshot)
+      assert.equal(lenses, 3)
+      assert.equal(f.calls.filter(call => call === 'remove:rw').length, 2)
+      assert.match(await readFile(join(f.thread.worktreePath, 'PRIVATE.md'), 'utf8'), /outside Story/)
+    } finally { await engine.close() }
+  })
+}

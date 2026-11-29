@@ -11,6 +11,7 @@
     "start": "node .output/server/index.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test test/*.test.ts test/*.test.tsx",
+    "sandbox-controller": "tsx src/lib/sandbox-controller-cli.ts",
     "migrate": "tsx src/db/migrate-cli.ts",
     "typegen": "tsx src/db/kysely-typegen-cli.ts",
     "typegen:check": "tsx src/db/kysely-typegen-cli.ts --check",

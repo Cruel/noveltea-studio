@@ -1,6 +1,7 @@
 import { realpath } from "node:fs/promises";
 import { Command, END, type LangGraphRunnableConfig, type Send } from "@langchain/langgraph";
 import type { ReviewLens } from "./editorial-review.js";
+import { requiredSandboxFactory } from "./docker-workspace-backend.js";
 import { createLocalWorkspaceBackend } from "./local-workspace-backend.js";
 import type { NovelteaNarrativeRequest } from "./noveltea-narrative.js";
 import type { PiRunRequest, PiRunResult, RoleScope } from "./pi-runtime.js";
@@ -95,6 +96,9 @@ export function createTurnRuntime(
   options: StudioGraphOptions,
   activities: ReadonlyMap<string, TurnActivity<TurnState>>,
 ) {
+  // Resolve once at graph construction: required sandbox configuration fails
+  // closed before a Turn starts, and every node uses the same factory.
+  const workspaceBackendFactory = options.workspaceBackendFactory ?? requiredSandboxFactory() ?? createLocalWorkspaceBackend;
   function emit(state: TurnState, event: TurnEventPayload) {
     emitTurnEvent(options.onEvent, state, event);
   }
@@ -238,7 +242,7 @@ export function createTurnRuntime(
 
   async function piWorkspace(state: TurnState, step: WorkspaceBackendContext["step"], lens?: ReviewLens) {
     const inventory = await resolveInstalledSkills({ skillsDir: options.skillsDir });
-    const workspace = await (options.workspaceBackendFactory ?? createLocalWorkspaceBackend)({
+    const workspace = await workspaceBackendFactory({
       ownerId: state.ownerId, threadId: state.threadId, step,
       unit: state.activeUnits[0], lens,
       storyRoot: state.storyRoot,
