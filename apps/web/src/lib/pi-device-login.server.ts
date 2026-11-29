@@ -2,6 +2,7 @@ import type { AuthPrompt, AuthEvent, OAuthAuth, ProviderAuthInteraction } from '
 import type { CredentialStore } from '@earendil-works/pi-ai'
 import type { DeviceLogin } from './pi-credentials'
 
+// Kimi, Meta, and xAI initiate device authorization directly without a prompt.
 export const deviceProviders = new Set(['openai-codex', 'github-copilot', 'kimi-coding', 'meta', 'radius', 'xai'])
 const active = (flow: DeviceLogin) => flow.status === 'starting' || flow.status === 'pending'
 

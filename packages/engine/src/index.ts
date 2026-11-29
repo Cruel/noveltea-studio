@@ -72,6 +72,7 @@ export { createMixedRoleConfigs, type PiRole, type PiRoleConfig, type PiRoleConf
 export {
   createPiRuntimeProvider,
   isLunaModelId,
+  isOwnerPiAuth,
   parseModelSpec,
   resolveRoleThinkingLevel,
   type PiRuntimeProviderOptions,

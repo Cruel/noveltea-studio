@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createPiRuntimeProvider } from '@noveltea/engine'
+import { createPiRuntimeProvider, isOwnerPiAuth } from '@noveltea/engine'
 import { openMigratedDatabase } from '../src/db/migrations'
 import { StudioStore } from '../src/db/studio-store'
 import { withDisposablePostgres } from '../src/db/disposable-postgres'
@@ -242,4 +242,11 @@ test('401 retry only replays a trusted OpenAI request and never retries twice', 
   assert.deepEqual([requests, refreshes], [2, 1])
   await send('https://untrusted.example', init)
   assert.deepEqual([requests, refreshes], [3, 1])
+})
+
+test('header-only subscription auth is usable only when resolved from an owner credential', () => {
+  const auth = { headers: { Authorization: 'Bearer private-test' } }
+  assert.ok(isOwnerPiAuth({ source: 'OAuth', auth }))
+  assert.ok(!isOwnerPiAuth({ source: 'KIMI_API_KEY', auth }))
+  assert.ok(!isOwnerPiAuth({ source: 'OAuth', auth: { headers: { 'content-type': 'application/json' } } }))
 })

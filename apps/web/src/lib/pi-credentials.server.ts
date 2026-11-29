@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { getSupportedThinkingLevels, type Credential, type CredentialStore } from '@earendil-works/pi-ai'
 import { ModelRuntime } from '@earendil-works/pi-coding-agent'
+import { isOwnerPiAuth } from '@noveltea/engine'
 import { registerBunOAuthFlows } from '@earendil-works/pi-ai/bun-oauth'
 import type { SharedDatabase } from '../db/kysely-connection'
 import type { StudioDb } from '../db/studio-db'
@@ -198,7 +199,7 @@ export class PiVault {
     const runtime = await this.runtime(owner)
     const auth = await runtime.getAuth(provider)
     const model = (await runtime.getAvailable(provider)).find(model => model.input.includes('text'))
-    if (!model || !auth?.auth.apiKey || auth.source !== 'stored credential') throw new Error('No usable API key model')
+    if (!model || !isOwnerPiAuth(auth) || auth.source !== 'stored credential') throw new Error('No usable API key model')
     const result = await runtime.completeSimple(model, { messages: [
       { role: 'user', content: 'Reply OK.', timestamp: Date.now() },
     ] }, { signal: AbortSignal.timeout(30000), maxTokens: 16, apiKey: auth.auth.apiKey,
@@ -223,7 +224,7 @@ export class PiVault {
       for (const { providerId } of connected) {
         try {
           const auth = await runtime.getAuth(providerId)
-          if (!auth?.auth.apiKey || !['stored credential', 'OAuth'].includes(auth.source ?? '')) continue
+          if (!isOwnerPiAuth(auth)) continue
           for (const model of await runtime.getAvailable(providerId)) {
             models.push({ provider: model.provider, id: model.id, thinkingLevels: getSupportedThinkingLevels(model) })
           }

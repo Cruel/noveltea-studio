@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import {
   createAssistantMessageEventStream,
   type Api,
+  type AuthResult,
   type AssistantMessage,
   type Context,
   type Model,
@@ -304,6 +305,13 @@ async function requireOwnerCredential(runtime: ModelRuntime, provider: string) {
   }
 }
 
+/** Only an explicitly stored credential may authorize an isolated request. */
+export function isOwnerPiAuth(auth: AuthResult | undefined): auth is AuthResult {
+  if (!auth || (auth.source !== "stored credential" && auth.source !== "OAuth")) return false;
+  return Boolean(auth.auth.apiKey || Object.entries(auth.auth.headers ?? {}).some(([name, value]) =>
+    ["authorization", "x-api-key"].includes(name.toLowerCase()) && Boolean(value)));
+}
+
 async function resolveOwnerAuth(
   runtime: ModelRuntime,
   model: string | Model<Api>,
@@ -315,7 +323,7 @@ async function resolveOwnerAuth(
   const auth = await (typeof model === "string"
     ? runtime.getAuth(model, { signal })
     : runtime.getAuth(model, { signal })).catch(() => undefined);
-  if (!auth || (auth.source !== "stored credential" && auth.source !== "OAuth") || !auth.auth.apiKey) {
+  if (!isOwnerPiAuth(auth)) {
     throw new Error(`No usable Pi credential for owner provider "${provider}".`);
   }
   return auth;
