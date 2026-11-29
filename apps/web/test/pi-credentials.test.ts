@@ -9,7 +9,8 @@ import { openMigratedDatabase } from '../src/db/migrations'
 import { StudioStore } from '../src/db/studio-store'
 import { withDisposablePostgres } from '../src/db/disposable-postgres'
 import type { DatabaseOptions } from '../src/db/kysely-connection'
-import { PiVault, encryptionKey, seal, unseal } from '../src/lib/pi-credentials.server'
+import { PiVault } from '../src/lib/pi-credentials.server'
+import { encryptionKey, seal, unseal } from '../src/lib/pi-credential-store.server'
 
 const key = randomBytes(32)
 const credential = { type: 'api_key' as const, key: 'private-test-credential' }
@@ -249,4 +250,28 @@ test('header-only subscription auth is usable only when resolved from an owner c
   assert.ok(isOwnerPiAuth({ source: 'OAuth', auth }))
   assert.ok(!isOwnerPiAuth({ source: 'KIMI_API_KEY', auth }))
   assert.ok(!isOwnerPiAuth({ source: 'OAuth', auth: { headers: { 'content-type': 'application/json' } } }))
+})
+
+test('direct device-code flow rejects late completion after cancellation', async () => {
+  const credentials = new InMemoryCredentialStore()
+  const logins = new PiDeviceLogins()
+  let finish!: () => void
+  const pending = new Promise<void>(resolve => { finish = resolve })
+  const auth: OAuthAuth = {
+    name: 'Direct device flow',
+    async login(interaction) {
+      interaction.notify({ type: 'device_code', verificationUri: 'https://example.test/device', userCode: 'ABCD', intervalSeconds: 1, expiresInSeconds: 60 })
+      await pending
+      return { type: 'oauth', access: 'secret', refresh: 'secret', expires: Date.now() + 3600000 }
+    },
+    async refresh(c) { return c }, async toAuth(c) { return { apiKey: c.access } },
+  }
+  logins.start('a', 'kimi-coding', auth, credentials)
+  assert.equal(logins.view('a')?.status, 'pending')
+  assert.equal(logins.view('b'), null)
+  logins.cancel('a')
+  finish()
+  await delay(0)
+  assert.equal(logins.view('a'), null)
+  assert.deepEqual(await credentials.list(), [])
 })
