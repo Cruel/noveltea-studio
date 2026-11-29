@@ -135,10 +135,6 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .inspector-bar { width: 100%; justify-content: flex-start; padding: 8px 12px; border-bottom: 1px solid var(--border); height: 52px; overflow-x: auto; }
 .inspector-bar [role=tab] { flex: none; padding: 4px 12px; }
 .inspector-content:not([hidden]) { display: grid; min-height: 0; min-width: 0; }
-.editor { margin: 12px; padding: 16px; display: grid; gap: 12px; background: var(--muted); border-radius: 8px; }
-.editor h2 { font-weight: 600; }
-.editor label { display: grid; gap: 5px; font-size: 12px; }
-.editor input, .editor select { background: var(--background); color: var(--foreground); border: 1px solid var(--border); padding: 8px; border-radius: 5px; min-width: 0; }
 .error { color: var(--destructive); padding: 12px; overflow-wrap: anywhere; }
 @media (width < 900px) {
   .workspace-panes > .sidebar, .split-handle { display: none; }
@@ -151,7 +147,6 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .composer, .chat-header, .inspector-bar { flex-shrink: 0; }
 .chat-header > div:first-child { min-width: 0; overflow-wrap: anywhere; }
 .composer { display: grid; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); }
-.staged-diff { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; padding: 12px; font-size: 12px; overflow: auto; }
 .story-inspector-body { padding: 12px; display: flex; flex-direction: column; gap: 12px; min-width: 0; overflow: auto; }
 .story-inspector-body h3 { font-weight: 600; margin-bottom: 4px; }
 .story-revision { padding: 8px 12px; }

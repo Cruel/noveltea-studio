@@ -1,16 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { execFile, spawn } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, mkdir, rm, writeFile, readFile, stat, symlink, readdir } from 'node:fs/promises'
-import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
+import { mkdir, rm, writeFile, readFile, stat, symlink, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { openMigratedDatabase } from '../src/db/migrations'
 import { StudioStore } from '../src/db/studio-store'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
-import { GitHosting, GitHubHostingProvider, GitLabHostingProvider, repositoryToken } from '../src/lib/git-hosting.server'
+import { GitHosting, repositoryToken } from '../src/lib/git-hosting.server'
 import type { StudioAuth } from '../src/lib/auth.server'
 import { EmbeddedTurnService } from '../src/lib/embedded-turn-service.server'
 import { SettingsService } from '../src/lib/settings.server'
@@ -21,6 +18,7 @@ import { threadPublicationResponse } from '../src/lib/publication-http.server'
 import { diskBytes } from '../src/lib/remote-cache.server'
 import { PiVault } from '../src/lib/pi-credentials.server'
 import { workerFixture } from './worker-fixture'
+import { gitHostFixture } from './git-host-fixture'
 import type { GitProvider } from '../src/lib/auth-config'
 
 const git = async (cwd: string, ...args: string[]) => (await promisify(execFile)('git', args, { cwd })).stdout.trim()
@@ -32,132 +30,17 @@ const commit = async (cwd: string) => {
 const status = (code: number) => (error: unknown) => error instanceof Response && error.status === code
 
 async function fixture(httpGit = false) {
-  const dir = await mkdtemp(join(tmpdir(), 'studio-remote-'))
-  const origin = join(dir, 'origin')
-  const source = join(dir, 'source')
-  const workspace = join(dir, 'workspace')
-  await mkdir(join(origin, 'org'), { recursive: true })
-  await mkdir(join(source, 'story'), { recursive: true })
-  await git(source, 'init', '-b', 'main')
-  await writeFile(join(source, 'story', 'record.md'), 'initial')
-  const firstSha = await commit(source)
-  const bare = join(origin, 'org', 'repo.git')
-  await git(origin, 'clone', '--bare', source, bare)
-  if (httpGit) await git(bare, 'config', 'http.receivepack', 'true')
-  const token = 'sensitive-token-test'
-  const requests: string[] = []
-  const gitAuth: string[] = []
-  let denyGit = false
-  const reviews = new Map<string, { number: number; branch: string; target: string; open: boolean; draft: boolean; merged?: boolean }>()
-  let createCount = 0
-  let loseCreateResponse = false
-  let pauseLookup: (() => Promise<void>) | undefined
-  const server = createServer((req, res) => {
-    requests.push(req.url!)
-    if (req.url!.startsWith('/git/')) {
-      const url = new URL(req.url!, 'http://localhost')
-      const auth = req.headers.authorization ?? ''
-      if (denyGit || !['x-access-token', 'oauth2'].some(user => auth === 'Basic ' + Buffer.from(user + ':' + token).toString('base64'))) {
-        res.writeHead(401); res.end('provider-private-token=' + token); return
-      }
-      gitAuth.push(Buffer.from(auth.slice(6), 'base64').toString().split(':')[0]!)
-      const child = spawn('git', ['http-backend'], { env: { PATH: process.env.PATH, GIT_PROJECT_ROOT: origin,
-        GIT_HTTP_EXPORT_ALL: '1', PATH_INFO: url.pathname.slice(4), QUERY_STRING: url.search.slice(1),
-        REQUEST_METHOD: req.method, CONTENT_TYPE: req.headers['content-type'], CONTENT_LENGTH: req.headers['content-length'],
-        HTTP_GIT_PROTOCOL: String(req.headers['git-protocol'] ?? '') }, stdio: ['pipe', 'pipe', 'ignore'] })
-      req.pipe(child.stdin)
-      const chunks: Buffer[] = []
-      child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
-      child.on('close', code => {
-        if (code) { res.writeHead(500); res.end(); return }
-        const bytes = Buffer.concat(chunks)
-        const split = bytes.indexOf('\r\n\r\n')
-        if (split < 0) { res.writeHead(500); res.end(); return }
-        for (const line of bytes.subarray(0, split).toString().split('\r\n')) {
-          const colon = line.indexOf(':')
-          if (colon < 0) continue
-          const key = line.slice(0, colon), value = line.slice(colon + 1).trim()
-          if (key.toLowerCase() === 'status') res.statusCode = Number(value.split(' ')[0])
-          else res.setHeader(key, value)
-        }
-        res.end(bytes.subarray(split + 4))
-      })
-      return
-    }
-    if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(401); res.end(); return }
-    const path = new URL(req.url!, 'http://localhost').pathname
-    const reviewAPI = /^(\/repos\/org\/repo\/pulls|\/api\/v4\/projects\/10\/merge_requests)(?:\/(\d+))?$/.exec(path)
-    if (reviewAPI) {
-      void (async () => {
-        if (pauseLookup) { const pause = pauseLookup; pauseLookup = undefined; await pause() }
-        const kind = path.startsWith('/repos') ? 'github' : 'gitlab'
-        const url = new URL(req.url!, 'http://localhost')
-        const body = req.method === 'POST' ? JSON.parse(await new Promise<string>(resolve => {
-          let raw = ''; req.on('data', chunk => raw += chunk); req.on('end', () => resolve(raw))
-        })) : null
-        const branch = body ? (kind === 'github' ? body.head : body.source_branch) :
-          (kind === 'github' ? url.searchParams.get('head')?.split(':').at(-1) : url.searchParams.get('source_branch'))
-        const existing = [...reviews.values()].filter(r => r.branch === branch || r.number === Number(reviewAPI[2]))
-        if (body) {
-          if (existing.length) { res.writeHead(422); res.end(); return }
-          assert.equal(kind === 'github' ? body.draft : body.title.startsWith('Draft:'), true)
-          const r = { number: ++createCount, branch, target: kind === 'github' ? body.base : body.target_branch, open: true, draft: true }
-          reviews.set(kind + ':' + branch, r)
-          existing.push(r)
-          if (loseCreateResponse) { loseCreateResponse = false; res.destroy(); return }
-        }
-        const records = await Promise.all(existing.map(async r => {
-          const sha = await git(bare, 'rev-parse', 'refs/heads/' + r.branch)
-          return kind === 'github' ? { number: r.number, html_url: 'https://github.com/org/repo/pull/' + r.number, state: r.open ? 'open' : 'closed', merged: r.merged ?? false, draft: r.draft,
-            head: { ref: r.branch, sha, repo: { id: 10 } }, base: { ref: r.target, repo: { id: 10 } } }
-            : { iid: r.number, web_url: 'https://gitlab.com/org/repo/-/merge_requests/' + r.number, state: r.merged ? 'merged' : r.open ? 'opened' : 'closed', draft: r.draft,
-              source_branch: r.branch, target_branch: r.target, source_project_id: 10, target_project_id: 10, sha }
-        }))
-        if (reviewAPI[2] && !records.length) { res.writeHead(404); res.end(); return }
-        res.setHeader('Content-Type', 'application/json')
-        res.end(JSON.stringify(body || reviewAPI[2] ? records[0] : records))
-      })().catch(() => { res.writeHead(500); res.end() })
-      return
-    }
-    const body = path === '/user/installations' ? { total_count: 3, installations: [
-      { id: 1, permissions: { contents: 'write', pull_requests: 'write' } }, { id: 2, permissions: { contents: 'read' } }, { id: 3, permissions: { contents: 'write', pull_requests: 'read' } },
-    ] } : path === '/user/installations/1/repositories' ? { total_count: 2, repositories: [
-      { id: 10, full_name: 'org/repo', default_branch: 'main', permissions: { push: true } },
-      { id: 11, full_name: 'org/no-push', default_branch: 'main', permissions: { push: false } },
-    ] } : path === '/repositories/10' ? { id: 10, full_name: 'org/repo', default_branch: 'main', permissions: { push: true } }
-    : path === '/repositories/11' ? { id: 11, full_name: 'org/no-push', default_branch: 'main', permissions: { push: false } }
-    : path === '/api/v4/projects/10' ? { id: 10, path_with_namespace: 'org/repo', default_branch: 'main', permissions: { project_access: { access_level: 30 } } }
-    : path === '/api/v4/projects/11' ? { id: 11, path_with_namespace: 'org/archived', default_branch: 'main', archived: true, permissions: { project_access: { access_level: 30 } } }
-    : path === '/api/v4/projects/12' ? { id: 12, path_with_namespace: 'org/reporter', default_branch: 'main', permissions: { project_access: { access_level: 20 } } }
-    : path === '/api/v4/projects' ? [
-      { id: 10, path_with_namespace: 'org/repo', default_branch: 'main' },
-      { id: 11, path_with_namespace: 'org/archived', default_branch: 'main', archived: true },
-    ] : undefined
-    if (!body) { res.writeHead(404); res.end(); return }
-    res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(body))
-  })
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-  const addr = server.address()
-  assert.ok(addr && typeof addr !== 'string')
-  const apiURL = 'http://127.0.0.1:' + addr.port
-  const gitURL = httpGit ? apiURL + '/git' : pathToFileURL(origin).href
-  const providers = { github: new GitHubHostingProvider({ apiURL, gitURL }),
-    gitlab: new GitLabHostingProvider({ apiURL: apiURL + '/api/v4', gitURL }) }
+  const host = await gitHostFixture(httpGit)
+  const { dir, workspace, providers, token } = host
   const hosting = new GitHosting(providers, async () => token)
   const providerFor = (kind: GitProvider) => providers[kind]
   const db = await openMigratedDatabase({ backend: 'sqlite', path: ':memory:' })
   const store = new StudioStore(db.shared)
   for (const id of ['alice', 'bob']) await store.ensureUser({ id, name: id, email: id + '@local.invalid', role: 'author' })
   const manager = new StoryRepoManager(store, join(dir, 'data'), 'oauth', hosting, { workspaceDir: workspace, sandbox: true })
-  return { dir, source, bare, workspace, token, hosting, providerFor, store, manager, firstSha, requests, gitAuth, db, reviews, get createCount() { return createCount }, loseCreateResponse() { loseCreateResponse = true },
-    holdReviewLookup() {
-      let started!: () => void, release!: () => void
-      const ready = new Promise<void>(resolve => { started = resolve })
-      const gate = new Promise<void>(resolve => { release = resolve })
-      pauseLookup = () => { started(); return gate }
-      return { ready, release }
-    }, denyGit() { denyGit = true },
-    async close() { await db.shared.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }) } }
+  return { ...host, hosting, providerFor, store, manager, db,
+    get createCount() { return host.createCount },
+    async close() { await db.shared.close(); await host.close() } }
 }
 
 test('GitHub App and GitLab discovery attach real remotes, pin the base per Thread and refresh remote HEAD', async () => {

@@ -2,14 +2,34 @@ import { isIP } from 'node:net'
 import { isAbsolute } from 'node:path'
 
 export type GitProvider = 'github' | 'gitlab'
+export type GitHostOptions = { apiURL?: string; gitURL?: string }
 export type OAuthCredentials = { clientId: string; clientSecret: string }
 export type TrustedIpConfig = { ipAddressHeaders?: string[]; trustedProxies?: string[] }
 export type AuthConfig = { mode: 'local' } | {
-  mode: 'oauth'; baseURL: string; secret: string; providers: Partial<Record<GitProvider, OAuthCredentials>>; ipAddress?: TrustedIpConfig
+  mode: 'oauth'; baseURL: string; secret: string; providers: Partial<Record<GitProvider, OAuthCredentials>>; ipAddress?: TrustedIpConfig; gitHosts?: Record<GitProvider, GitHostOptions>
 }
 
 function loopback(host: string) {
   return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(host.toLowerCase())
+}
+
+/** Administrator-controlled REST and HTTPS Git bases; never accept credentials or redirects in URLs. */
+export function readGitHostOptions(env: NodeJS.ProcessEnv = process.env): Record<GitProvider, GitHostOptions> {
+  function endpoint(name: string) {
+    const raw = env[name]
+    if (!raw) return undefined
+    let url: URL
+    try { url = new URL(raw) } catch { throw new Error(name + ' must be an HTTPS base or loopback HTTP base') }
+    if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback(url.hostname))) ||
+        url.username || url.password || url.search || url.hash || raw !== raw.trim() || raw.includes('\\'))
+      throw new Error(name + ' must be an HTTPS base or loopback HTTP base without credentials, query or fragment')
+    return url.origin + url.pathname.replace(/\/+$/, '')
+  }
+  function options(kind: string): GitHostOptions {
+    const apiURL = endpoint(kind + '_API_URL'), gitURL = endpoint(kind + '_GIT_URL')
+    return { ...(apiURL ? { apiURL } : {}), ...(gitURL ? { gitURL } : {}) }
+  }
+  return { github: options('GITHUB'), gitlab: options('GITLAB') }
 }
 
 function parseTrustedIpConfig(env: NodeJS.ProcessEnv): TrustedIpConfig | undefined {
@@ -62,8 +82,9 @@ export function readAuthConfig(env: NodeJS.ProcessEnv = process.env, host = env.
     readAgentRpcConfig(env)
     if (env.NT_PI_CREDENTIAL_KEY) throw new Error('Split web must not hold NT_PI_CREDENTIAL_KEY')
   } else requirePiKey(env)
+  const gitHosts = readGitHostOptions(env)
   const ipAddress = parseTrustedIpConfig(env)
-  return { mode, baseURL: url.origin, secret, providers, ...(ipAddress ? { ipAddress } : {}) }
+  return { mode, baseURL: url.origin, secret, providers, gitHosts, ...(ipAddress ? { ipAddress } : {}) }
 }
 
 
@@ -94,5 +115,6 @@ export function readAgentWorkerConfig(env: NodeJS.ProcessEnv = process.env) {
     throw new Error('NT_REQUIRE_SANDBOX_TOOLS must be 0 or 1')
   if (env.NT_REQUIRE_SANDBOX_TOOLS === '1' && (!isAbsolute(env.NT_SANDBOX_SOCKET ?? '') || !isAbsolute(env.NT_SANDBOX_TOKEN_FILE ?? '')))
     throw new Error('Required sandbox socket and token file must be absolute')
+  readGitHostOptions(env)
   return { token }
 }

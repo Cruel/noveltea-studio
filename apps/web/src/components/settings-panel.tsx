@@ -159,7 +159,7 @@ export function OwnerSettingsForm({ initial, catalog, onSave, onCancel, onRefres
     finally { setBusy(false) }
   }
   return <form className="grid gap-4 min-w-0" onSubmit={submit}>
-    <div className="flex items-center justify-between gap-2"><h2 className="font-medium">Role Profiles &amp; Budgets</h2><Button type="button" variant="ghost" onClick={async () => {
+    <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-medium">Role Profiles &amp; Budgets</h2><Button type="button" variant="ghost" onClick={async () => {
       setError(''); setBusy(true)
       try {
         await onRefresh()
@@ -258,14 +258,14 @@ export function SettingsOverlay({ open, threadId, onClose, authMode, trigger }: 
 export function WorkspaceSettingsTabs({ authMode, onCredentialsChanged, children }: {
   authMode?: 'local' | 'oauth'; onCredentialsChanged: () => Promise<unknown>; children: ReactNode
 }) {
-  return <Tabs defaultValue="roles">
-    <TabsList className="h-auto max-w-full flex-wrap justify-start">
-      <TabsTrigger value="roles">Role Profiles &amp; Budgets</TabsTrigger>
-      {authMode === 'oauth' && <TabsTrigger value="credentials">Pi Credentials</TabsTrigger>}
-      <TabsTrigger value="appearance">Appearance</TabsTrigger>
+  return <Tabs defaultValue="roles" className="min-w-0 flex-col">
+    <TabsList className={`grid h-auto! w-full min-w-0 shrink-0 ${authMode === 'oauth' ? 'grid-cols-3' : 'grid-cols-2'}`}>
+      <TabsTrigger value="roles" className="h-auto! min-w-0 whitespace-normal">Role Profiles &amp; Budgets</TabsTrigger>
+      {authMode === 'oauth' && <TabsTrigger value="credentials" className="h-auto! min-w-0 whitespace-normal">Pi Credentials</TabsTrigger>}
+      <TabsTrigger value="appearance" className="h-auto! min-w-0 whitespace-normal">Appearance</TabsTrigger>
     </TabsList>
-    <TabsContent value="roles" keepMounted className="p-1">{children}</TabsContent>
-    {authMode === 'oauth' && <TabsContent value="credentials" keepMounted className="p-1"><PiCredentialsPanel onChanged={onCredentialsChanged} /></TabsContent>}
-    <TabsContent value="appearance" className="p-1"><AppearanceSettings /></TabsContent>
+    <TabsContent value="roles" keepMounted className="min-w-0 p-1">{children}</TabsContent>
+    {authMode === 'oauth' && <TabsContent value="credentials" keepMounted className="min-w-0 p-1"><PiCredentialsPanel onChanged={onCredentialsChanged} /></TabsContent>}
+    <TabsContent value="appearance" className="min-w-0 p-1"><AppearanceSettings /></TabsContent>
   </Tabs>
 }

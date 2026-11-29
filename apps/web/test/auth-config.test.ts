@@ -82,3 +82,20 @@ test('shared repo-root .env with Compose secrets works for local and embedded OA
   assert.equal(oauth.mode, 'oauth')
   if (oauth.mode === 'oauth') assert.deepEqual(Object.keys(oauth.providers), ['github'])
 })
+
+test('self-hosted Git endpoints are validated consistently on web and worker', async () => {
+  const { readGitHostOptions, readAgentWorkerConfig } = await import('../src/lib/auth-config')
+  const endpoints = { GITHUB_API_URL: 'https://git.example/api/v3/', GITHUB_GIT_URL: 'https://git.example/',
+    GITLAB_API_URL: 'http://127.0.0.1:5432/api/v4', GITLAB_GIT_URL: 'http://127.0.0.1:5432' }
+  assert.deepEqual(readGitHostOptions(endpoints), {
+    github: { apiURL: 'https://git.example/api/v3', gitURL: 'https://git.example' },
+    gitlab: { apiURL: 'http://127.0.0.1:5432/api/v4', gitURL: 'http://127.0.0.1:5432' },
+  })
+  assert.deepEqual(readGitHostOptions({ GITHUB_API_URL: '' }), { github: {}, gitlab: {} })
+  const worker = { STUDIO_AUTH_MODE: 'oauth', NT_PI_CREDENTIAL_KEY: env.NT_PI_CREDENTIAL_KEY, NT_AGENT_RPC_TOKEN: 'r'.repeat(48) }
+  for (const value of ['file:///tmp/repo', 'http://remote.example', 'https://user:password@git.example', 'https://git.example/?token=x', 'https://git.example/#fragment', 'not a URL']) {
+    const bad = { GITHUB_GIT_URL: value }
+    assert.throws(() => readAuthConfig({ ...env, ...bad }), /GITHUB_GIT_URL/)
+    assert.throws(() => readAgentWorkerConfig({ ...worker, ...bad }), /GITHUB_GIT_URL/)
+  }
+})
