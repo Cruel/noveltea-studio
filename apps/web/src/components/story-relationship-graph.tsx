@@ -219,7 +219,8 @@ function ConnectedStoryRelationshipGraph({
   const [prefs, setPrefs] = useState<StoryGraphPreferences>(defaultStoryGraphPreferences)
   const [savedViewport, setSavedViewport] = useState<StoryGraphViewport | null>(null)
   const [focusedId, setFocusedId] = useState<string | null>(() => {
-    const initial = focusRequest?.recordId ?? selectedRecordId ?? null
+    if (focusRequest) return focusRequest.recordId
+    const initial = selectedRecordId ?? null
     if (initial && catalog.records.some(r => r.id === initial)) return initial
     const initialWorking = Object.entries(highlights).filter(([, s]) => s === 'working').map(([id]) => id)
     return selectDefaultGraphFocus(catalog.records, [...catalog.milestoneIds, ...initialWorking])
@@ -260,13 +261,16 @@ function ConnectedStoryRelationshipGraph({
 
   // Latch auto-focus only when no valid focused record is held (never re-focusing on live SSE highlight updates).
   useEffect(() => {
-    if (focusedId && catalogById.has(focusedId)) return
+    if (focusRequest || (focusedId && catalogById.has(focusedId))) return
     const workingNow = Object.entries(highlights).filter(([, s]) => s === 'working').map(([id]) => id)
     const next = selectDefaultGraphFocus(catalog.records, [...catalog.milestoneIds, ...workingNow])
     if (next !== focusedId) setFocusedId(next)
-  }, [focusedId, catalogById, catalog.records, catalog.milestoneIds, highlights])
+  }, [focusedId, focusRequest, catalogById, catalog.records, catalog.milestoneIds, highlights])
 
-  const activeFocusId = focusedId && catalogById.has(focusedId) ? focusedId : null
+  const intendedFocusId = focusRequest && focusRequest.token !== lastFocusTokenRef.current ? focusRequest.recordId : focusedId
+  const missingRequestedId = focusRequest && intendedFocusId === focusRequest.recordId && !catalogById.has(focusRequest.recordId)
+    ? focusRequest.recordId : null
+  const activeFocusId = intendedFocusId && catalogById.has(intendedFocusId) ? intendedFocusId : null
 
   const graphQuery = useQuery({
     queryKey: ['story-graph', threadId, catalog.revision, activeFocusId, prefs.scope] as const,
@@ -415,6 +419,14 @@ function ConnectedStoryRelationshipGraph({
     setFocusedId(id)
     setInspectedNodeId(id)
     onFocusChange?.(id)
+    if (focusRequest && focusRequest.recordId !== id) onFocusHandled?.(focusRequest.token)
+  }
+
+  if (!catalog.records.length && missingRequestedId) {
+    return <div className="story-inspector-body" aria-label="Story Graph">
+      <Alert variant="destructive">Requested record {missingRequestedId} is not available in this revision.</Alert>
+      <p className="muted">No canonical Story records are available at this revision.</p>
+    </div>
   }
 
   if (!catalog.records.length) {
@@ -446,7 +458,7 @@ function ConnectedStoryRelationshipGraph({
             Focused record: <strong className="text-foreground">{activeFocusId ? catalogById.get(activeFocusId)?.title ?? activeFocusId : 'None'}</strong>
           </div>
         </div>
-        <Button type="button" size="sm" variant="ghost" disabled={graphQuery.isFetching} onClick={() => void graphQuery.refetch()}>
+        <Button type="button" size="sm" variant="ghost" disabled={!activeFocusId || graphQuery.isFetching} onClick={() => void graphQuery.refetch()}>
           <RefreshCw className="size-3.5" />Refresh
         </Button>
       </div>
@@ -524,11 +536,11 @@ function ConnectedStoryRelationshipGraph({
         </Collapsible.Panel>
       </Collapsible.Root>
 
-      {graphError ? (
+      {missingRequestedId || graphError ? (
         <Card size="sm">
           <CardContent className="grid gap-3 pt-3">
-            <Alert variant="destructive">{graphError.message}</Alert>
-            <div className="flex flex-wrap items-center gap-2">
+            <Alert variant="destructive">{missingRequestedId ? 'Requested record ' + missingRequestedId + ' is not available in this revision.' : graphError?.message}</Alert>
+            {!missingRequestedId && <div className="flex flex-wrap items-center gap-2">
               {prefs.scope === 'related' && (
                 <Button type="button" size="sm" onClick={() => setPrefs(p => ({ ...p, scope: 'focused' }))}>
                   Switch to Focused scope
@@ -537,7 +549,7 @@ function ConnectedStoryRelationshipGraph({
               <Button type="button" size="sm" variant="outline" onClick={() => void graphQuery.refetch()}>
                 Retry
               </Button>
-            </div>
+            </div>}
             <div className="grid gap-1">
               <span className="text-xs text-muted-foreground">Select another record</span>
               <Select

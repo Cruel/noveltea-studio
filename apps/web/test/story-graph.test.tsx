@@ -650,3 +650,36 @@ test('StoryRelationshipGraph preserves saved viewport across tab remounts and mo
 
   client.clear()
 })
+
+test('an explicit unavailable Graph target never silently focuses another record, and the author can choose a replacement', async () => {
+  const user = userEvent.setup()
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+  const available = makeRecord('character.ada', 'character', 'Ada')
+  const catalog = makeCatalog([available])
+  const calls: string[] = []
+  const fetchGraph = async (params: { id: string; scope: GraphScope; revision?: string }): Promise<StoryGraph> => {
+    calls.push(params.id)
+    return { revision: params.revision!, selectedId: params.id, scope: params.scope, maxFiles: 128, records: [available], edges: [] }
+  }
+  const ui = (recordId: string, token: number, selectedCatalog = catalog) =>
+    <QueryClientProvider client={client}>
+      <StoryRelationshipGraph storyId="story-missing" threadId="thread-missing" catalog={selectedCatalog} highlights={{}}
+        focusRequest={{ recordId, token }} onOpenInExplorer={() => {}} fetchGraph={fetchGraph} />
+    </QueryClientProvider>
+  try {
+    const view = render(ui('milestone.missing', 1))
+    await screen.findByText(/Requested record milestone\.missing is not available/)
+    assert.deepEqual(calls, [])
+    await user.click(screen.getByRole('combobox', { name: 'Select another record' }))
+    await user.click(await screen.findByRole('option', { name: 'Ada (character)' }))
+    await screen.findByText(/1 visible records/)
+    assert.deepEqual(calls, [available.id])
+    view.rerender(ui('milestone.other', 2))
+    await screen.findByText(/Requested record milestone\.other is not available/)
+    assert.equal(screen.queryByText(/1 visible records/), null)
+    assert.deepEqual(calls, [available.id])
+    view.rerender(ui('milestone.empty', 3, makeCatalog([])))
+    await screen.findByText(/Requested record milestone\.empty is not available/)
+    assert.equal(screen.queryByRole('combobox', { name: 'Select another record' }), null)
+  } finally { cleanup(); client.clear() }
+})

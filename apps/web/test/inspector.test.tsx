@@ -159,3 +159,43 @@ test('explicit historical Graph intent selects the authorized historical catalog
     await screen.findByText('Committed revision · ' + current.revision.slice(0, 8))
   } finally { cleanup(); client.clear(); globalThis.fetch = original }
 })
+
+test('historical Graph renders independently of a failed current catalog and exposes historical recovery', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, gcTime: Infinity, retry: false, retryOnMount: false } } })
+  const historical = { ...catalog, revision: 'b'.repeat(40), commitSha: 'b'.repeat(40), draftSha: null }
+  const unavailable = 'c'.repeat(40)
+  const failCatalog = async (key: string[]) => {
+    const query = client.getQueryCache().build(client, { queryKey: key, queryFn: async () => { throw new Response(null, { status: 404 }) }, retry: false })
+    await query.fetch().catch(() => {})
+  }
+  await failCatalog(['story-catalog', 'thread'])
+  await failCatalog(['story-catalog-revision', 'thread', unavailable])
+  client.setQueryData(['story-catalog-revision', 'thread', historical.revision], historical)
+  const graph = { revision: historical.revision, selectedId: 'milestone.one', scope: 'focused', maxFiles: 128, records: historical.records, edges: [] }
+  client.setQueryData(['story-graph', 'thread', historical.revision, graph.selectedId, graph.scope], {
+    threadId: 'thread', revision: graph.revision, id: graph.selectedId, scope: graph.scope, graph,
+  })
+  client.setQueryData(['story-file', 'thread', historical.revision, 'milestones/one.md'], {
+    revision: historical.revision, path: 'milestones/one.md', markdown: '# Historical file despite current failure',
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = async () => new Response(null, { status: 401 })
+  const ui = (revision: string, focusToken: number) =>
+    <QueryClientProvider client={client}><Inspector threadId="thread" selection={{ threadId: 'thread', tab: 'graph', revision, recordId: graph.selectedId, focusToken }} /></QueryClientProvider>
+  try {
+    const view = render(ui(historical.revision, 1))
+    await screen.findByText('Selected revision · ' + historical.revision.slice(0, 8))
+    await screen.findByRole('button', { name: 'Open in Explorer' })
+    assert.equal(screen.queryByText('Unable to load Story information.'), null)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Open in Explorer' }))
+    await screen.findByRole('heading', { name: 'Historical file despite current failure' })
+    assert.equal(screen.queryByText('Unable to load Story information.'), null)
+    await user.click(screen.getByRole('tab', { name: 'Graph' }))
+    view.rerender(ui(unavailable, 2))
+    await screen.findByText('This Story revision is unavailable.')
+    assert.equal(screen.queryByRole('button', { name: 'Open in Explorer' }), null)
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Return to current revision' }))
+    await screen.findByText('Unable to load Story information.')
+  } finally { cleanup(); client.clear(); globalThis.fetch = original }
+})
