@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { request } from 'node:http'
 import { execFileSync } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
-import { ACTIVE_NOVELTEA_SKILLS, SandboxClient, StoryEngine, createDockerWorkspaceBackend, createLocalWorkspaceBackend, requiredSandboxFactory, resolveInstalledSkills, type PiRunRequest, type SandboxIdentity } from '@noveltea/engine'
+import { ACTIVE_NOVELTEA_SKILLS, SandboxClient, StoryEngine, createStoryGraph, createDockerWorkspaceBackend, createLocalWorkspaceBackend, requiredSandboxFactory, resolveInstalledSkills, type PiRunRequest, type SandboxIdentity } from '@noveltea/engine'
 import { openMigratedDatabase } from '../src/db/migrations'
 import { StudioStore } from '../src/db/studio-store'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
@@ -123,6 +123,56 @@ async function fixture(t: TestContext, real: boolean) {
     advance: () => { clock += 101 }, parallel: () => parallel, docker, inventory }
 }
 
+test('Required Docker sandbox cannot be overridden by a local backend factory', () => {
+  const before = { required: process.env.NT_REQUIRE_SANDBOX_TOOLS, socket: process.env.NT_SANDBOX_SOCKET, token: process.env.NT_SANDBOX_TOKEN_FILE }
+  try {
+    process.env.NT_REQUIRE_SANDBOX_TOOLS = '1'
+    delete process.env.NT_SANDBOX_SOCKET
+    delete process.env.NT_SANDBOX_TOKEN_FILE
+    assert.throws(() => createStoryGraph({
+      runtime: { async run() { return { tokens: 0, costUsd: 0 } } },
+      workspaceBackendFactory: createLocalWorkspaceBackend,
+    }), /Private sandbox socket/)
+  } finally {
+    for (const [key, value] of Object.entries({ NT_REQUIRE_SANDBOX_TOOLS: before.required, NT_SANDBOX_SOCKET: before.socket, NT_SANDBOX_TOKEN_FILE: before.token })) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})
+
+test('Writer disposal stops a running exec and waits for its RPC to settle before acknowledging quiescence', async () => {
+  let started!: () => void
+  const executing = new Promise<void>(yes => { started = yes })
+  let removed!: () => void
+  const stopped = new Promise<void>(yes => { removed = yes })
+  let complete!: () => void
+  const finish = new Promise<void>(yes => { complete = yes })
+  const identity: SandboxIdentity = { ownerId: 'owner', threadId: 'thread', mode: 'rw' }
+  const controller = new SandboxController(async () => ({ storyRoot: '/cache/story', subpath: 'story', filesystemIdentity: '1:1' }), {
+    async create() {},
+    async execute() {
+      started()
+      await finish
+      throw new Error('Exec terminated')
+    },
+    async remove() { removed() },
+    async list() { return [] },
+  })
+  const lease = await controller.acquire(identity)
+  const result = assert.rejects(controller.execute(identity, lease, 'write', { path: 'x', content: 'test' }), /Exec terminated/)
+  await executing
+  let disposed = false
+  const disposal = controller.dispose(identity, lease).then(() => { disposed = true })
+  await stopped
+  assert.equal(disposed, false)
+  complete()
+  await result
+  await disposal
+  assert.equal(disposed, true)
+  await assert.rejects(controller.execute(identity, lease, 'write', { path: 'x', content: 'late write' }), /not active/)
+})
+
 test('Controller authorizes only owner-scoped, canonical catalog projections', async t => {
   const f = await fixture(t, false)
   assert.equal(await f.raw(f.ro, ''), 401)
@@ -158,6 +208,13 @@ for (const real of [false, true]) {
   test(`Mode-split sandbox tools and a complete StoryEngine Turn (${real ? 'rootless Docker' : 'controller double'})`,
     { skip: real && process.env.NT_DOCKER_TEST !== '1', timeout: 120_000 }, async t => {
     const f = await fixture(t, real)
+    if (real) {
+      const name = 'nt-sandbox-mismatch-' + randomUUID()
+      const actual = await resolveSandboxMount(f.db.shared.read, f.thread.worktreePath.split('/managed/')[0]!, f.ro)
+      await assert.rejects(f.docker.create(name, { ...actual, filesystemIdentity: '0:0' }, 'ro'), /different Story directory/)
+      await f.docker.remove(name)
+      f.calls.length = 0
+    }
     const reviewers = await Promise.all([f.backend('reviewer'), f.backend('reviewer'), f.backend('reviewer')])
     const reads = await Promise.all(reviewers.map(backend => backend.read({ path: 'characters/mara.md' })))
     assert.ok(reads.every(value => value.content.includes('harbr')))

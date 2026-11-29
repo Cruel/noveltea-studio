@@ -98,7 +98,7 @@ export function createTurnRuntime(
 ) {
   // Resolve once at graph construction: required sandbox configuration fails
   // closed before a Turn starts, and every node uses the same factory.
-  const workspaceBackendFactory = options.workspaceBackendFactory ?? requiredSandboxFactory() ?? createLocalWorkspaceBackend;
+  const workspaceBackendFactory = requiredSandboxFactory() ?? options.workspaceBackendFactory ?? createLocalWorkspaceBackend;
   function emit(state: TurnState, event: TurnEventPayload) {
     emitTurnEvent(options.onEvent, state, event);
   }

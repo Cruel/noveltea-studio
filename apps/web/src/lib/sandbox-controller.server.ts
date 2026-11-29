@@ -125,6 +125,11 @@ export async function createSandboxDocker(config: { cacheVolume: string; skillsV
         '--mount', 'type=volume,src=' + config.cacheVolume + ',dst=/story,volume-subpath=' + mount.subpath + (mode === 'ro' ? ',readonly' : '') + ',volume-nocopy',
         '--mount', 'type=volume,src=' + config.skillsVolume + ',dst=/opt/noveltea-skills,readonly,volume-nocopy',
         image])
+      // The daemon resolves volume-subpath in its own namespace. Verify the
+      // opened directory's identity, not just the validated controller path.
+      const mounted = await dockerCommand(['exec', name, 'node', '-e',
+        'const s=require("node:fs").statSync("/story",{bigint:true}); process.stdout.write(s.dev+":"+s.ino)'])
+      if (mounted !== mount.filesystemIdentity) throw new Error('Docker mounted a different Story directory.')
     },
     async execute(name, tool, params) {
       const output = await dockerCommand(['exec', '-i', name, 'node', '/opt/noveltea-tool/sandbox-file-tool.js'], JSON.stringify({ tool, params }))
@@ -145,7 +150,7 @@ export async function createSandboxDocker(config: { cacheVolume: string; skillsV
   }
 }
 
-interface Lease { id: string; name: string; identity: SandboxIdentity; mount: SandboxMount; active: number; touched: number; poisoned: boolean; queue: Promise<void> }
+interface Lease { id: string; name: string; identity: SandboxIdentity; mount: SandboxMount; active: number; idle: Promise<void>; settleIdle?: () => void; touched: number; poisoned: boolean; queue: Promise<void> }
 
 export class SandboxController {
   private readonly leases = new Map<string, Lease>()
@@ -183,10 +188,15 @@ export class SandboxController {
       }
       const id = randomUUID()
       const name = 'nt-sandbox-' + createHash('sha256').update(this.namespace + key + id).digest('hex').slice(0, 32)
-      const lease: Lease = { id, name, mount, identity, active: 0, touched: this.now(), poisoned: false, queue: Promise.resolve() }
+      const lease: Lease = { id, name, mount, identity, active: 0, idle: Promise.resolve(), touched: this.now(), poisoned: false, queue: Promise.resolve() }
       // Track before create: a lost Docker response must not orphan a writer.
       this.leases.set(key, lease)
-      try { await this.docker.create(name, mount, identity.mode) }
+      try {
+        await this.docker.create(name, mount, identity.mode)
+        const confirmed = await this.resolveMount(identity)
+        if (confirmed.storyRoot !== mount.storyRoot || confirmed.filesystemIdentity !== mount.filesystemIdentity)
+          throw new Error('Story directory changed during sandbox acquisition.')
+      }
       catch (error) { lease.poisoned = true; await this.docker.remove(name); this.leases.delete(key); throw error }
       return id
     })
@@ -201,7 +211,7 @@ export class SandboxController {
       if (!current || current.id !== id || current.poisoned) throw new SandboxError(409, 'Sandbox lease is not active.')
       const mount = await this.resolveMount(identity)
       if (mount.storyRoot !== current.mount.storyRoot || mount.filesystemIdentity !== current.mount.filesystemIdentity) throw new SandboxError(409, 'Sandbox mount identity changed.')
-      current.active++
+      if (current.active++ === 0) current.idle = new Promise<void>(yes => { current.settleIdle = yes })
       return current
     })
     const run = async () => {
@@ -219,7 +229,10 @@ export class SandboxController {
       const result = lease.queue.then(run)
       lease.queue = result.then(() => {}, () => {})
       return await result
-    } finally { lease.active--; lease.touched = this.now() }
+    } finally {
+      if (--lease.active === 0) { lease.settleIdle?.(); lease.settleIdle = undefined }
+      lease.touched = this.now()
+    }
   }
   async dispose(identity: SandboxIdentity, id: string) {
     const key = this.key(identity)
@@ -228,6 +241,9 @@ export class SandboxController {
       if (!lease || lease.id !== id) throw new SandboxError(409, 'Sandbox lease is not active.')
       lease.poisoned = true
       await this.docker.remove(lease.name)
+      // stop/rm kills running exec processes; also settle their RPC handlers
+      // before returning the successful quiescence receipt to snapshotDraft.
+      await lease.idle
       this.leases.delete(key)
     })
   }
