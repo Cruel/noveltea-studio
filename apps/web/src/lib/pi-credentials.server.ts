@@ -1,4 +1,4 @@
-import { getSupportedThinkingLevels, type CredentialStore } from '@earendil-works/pi-ai'
+import { getSupportedThinkingLevels, type CredentialStore, type Provider } from '@earendil-works/pi-ai'
 import { ModelRuntime } from '@earendil-works/pi-coding-agent'
 import { isOwnerPiAuth } from '@noveltea/engine'
 import { registerBunOAuthFlows } from '@earendil-works/pi-ai/bun-oauth'
@@ -48,7 +48,7 @@ export class PiVault {
 
   private async buildRuntime(credentials: CredentialStore) {
     const runtime = await ModelRuntime.create({ credentials, modelsPath: null, allowModelNetwork: false, refreshOnCreate: false })
-    for (const provider of runtime.getProviders()) {
+    const restrictedProviders = runtime.getProviders().map<Provider>(provider => {
       const original = provider.auth.apiKey
       const restricted = { ...provider, auth: { ...provider.auth,
         ...(original ? { apiKey: {
@@ -60,10 +60,7 @@ export class PiVault {
               ctx: { env: async () => undefined, fileExists: async () => false } }) : undefined,
         } } : {}),
       } }
-      if (!['openai', 'openai-codex'].includes(provider.id) || !provider.auth.oauth) {
-        runtime.registerNativeProvider(restricted)
-        continue
-      }
+      if (!['openai', 'openai-codex'].includes(provider.id) || !provider.auth.oauth) return restricted
       const renew = async (rejected: string) => {
         const existing = await credentials.read(provider.id)
         if (existing?.type !== 'oauth' || existing.access !== rejected) return null
@@ -81,11 +78,20 @@ export class PiVault {
         ...(provider.id === 'openai-codex' ? { transport: 'sse' as const } : {}),
         fetch: withOpenAiOAuth401Retry(options?.fetch ?? fetch, renew),
       })
-      runtime.registerNativeProvider({ ...restricted,
+      return { ...restricted,
         stream: (model, context, options) => provider.stream(model, context, retryOptions(options) as typeof options),
         streamSimple: (model, context, options) => provider.streamSimple(model, context, retryOptions(options)),
-      })
-    }
+      }
+    })
+    // Pi 1.7 registers each native provider by starting a full catalog refresh.
+    // Batch those requests on this private instance, then run one offline
+    // refresh only after every owner-auth restriction is installed.
+    const refresh = runtime.refresh
+    runtime.refresh = async () => ({ aborted: false, errors: new Map() })
+    try {
+      for (const provider of restrictedProviders) runtime.registerNativeProvider(provider)
+    } finally { runtime.refresh = refresh }
+    await runtime.refresh({ allowNetwork: false })
     return runtime
   }
 

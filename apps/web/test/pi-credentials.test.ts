@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { ModelRuntime } from '@earendil-works/pi-coding-agent'
 import { createPiRuntimeProvider, isOwnerPiAuth } from '@noveltea/engine'
 import { openMigratedDatabase } from '../src/db/migrations'
 import { StudioStore } from '../src/db/studio-store'
@@ -82,6 +83,25 @@ function request(action?: unknown) {
 const streamResponse = () => new Response('data: ' + JSON.stringify({
   type: 'response.completed', response: { id: 'test-response', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } },
 }) + '\n\n', { headers: { 'Content-Type': 'text/event-stream' } })
+
+test('owner runtime registers all auth guards with a single offline SDK refresh', async t => {
+  const { shared, vault } = await fixture()
+  t.after(() => shared.close())
+  const refresh = ModelRuntime.prototype.refresh
+  const calls: Array<Parameters<typeof refresh>[0]> = []
+  t.mock.method(ModelRuntime.prototype, 'refresh', function (this: ModelRuntime, options: Parameters<typeof refresh>[0]) {
+    calls.push(options)
+    return refresh.call(this, options)
+  })
+  const runtime = await vault.runtime('a')
+  assert.ok(runtime.getProviders().length > 1)
+  assert.deepEqual(calls, [{ allowNetwork: false }])
+  assert.equal(await runtime.getAuth('openai'), undefined)
+  assert.equal(await vault.runtime('a'), runtime)
+  assert.equal(calls.length, 1)
+  await runtime.refresh({ allowNetwork: false, providers: ['openai'] })
+  assert.equal(calls.length, 2)
+})
 
 test('credential endpoint CRUD, live SDK API-key test, cache invalidation and owner-only catalog', async t => {
   const { shared, vault } = await fixture()
