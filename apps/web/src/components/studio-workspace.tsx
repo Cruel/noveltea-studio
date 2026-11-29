@@ -108,7 +108,7 @@ export function StudioWorkspace() {
         </DropdownMenuContent>
       </DropdownMenu>}
     </header>
-    <WorkspaceLayout sidebar={close => <>
+    <WorkspaceLayout inspectorRequest={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} sidebar={close => <>
           <div className="section-heading"><span>Stories</span><IconButton label="New Story" disabled={busy} onClick={() => { close(); openForm('story') }}><Plus /></IconButton></div>
           {data?.stories.map(s => <button key={s.id} className="navigation" aria-description={s.sourceKind === 'managed' ? 'Studio-managed repository' : s.sourceKind === 'local' ? 'Connected local repository' : 'Connected ' + sourceLabels[s.sourceKind as StorySource] + ' repository'} aria-current={story?.id === s.id ? 'true' : undefined}
             disabled={busy} onClick={() => { close(); setStoryId(s.id); setThreadSettingsId(null); setThreadId(''); setForm(null); setDeleteTarget(null) }}>{s.sourceKind !== 'managed' ? <FolderGit2 size={16} aria-hidden="true" /> : <Folder size={16} aria-hidden="true" />}<span>{s.title}</span><small className="nav-badge" title={s.sourceKind === 'managed' ? 'Studio-managed repository' : s.sourceKind === 'local' ? 'Connected local repository' : 'Connected ' + sourceLabels[s.sourceKind as StorySource] + ' repository'} aria-hidden="true">{s.sourceKind === 'managed' ? 'Managed' : s.sourceKind === 'local' ? 'Local' : sourceLabels[s.sourceKind as StorySource]}</small></button>)}

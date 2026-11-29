@@ -3,6 +3,7 @@ import { PanelLeft, PanelLeftClose } from 'lucide-react'
 import { IconButton } from './ui/icon-button'
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from './ui/sheet'
 import { Tabs, TabsList, TabsTrigger } from './ui/tabs'
+import type { InspectorSelection } from './story-inspector'
 
 const narrowQuery = '(width < 900px)'
 const clamp = (value: number) => Math.max(30, Math.min(70, value))
@@ -19,8 +20,8 @@ function usePreference<T>(key: string, initial: T, parse: (raw: string) => T) {
   return [value, setValue] as const
 }
 
-export function WorkspaceLayout({ sidebar, chat, inspector }: {
-  sidebar: (close: () => void) => ReactNode; chat: ReactNode; inspector: ReactNode
+export function WorkspaceLayout({ sidebar, chat, inspector, inspectorRequest }: {
+  sidebar: (close: () => void) => ReactNode; chat: ReactNode; inspector: ReactNode; inspectorRequest?: InspectorSelection
 }) {
   const [collapsed, setCollapsed] = usePreference('studio.sidebarCollapsed', false, raw => raw === 'true')
   const [ratio, setRatio] = usePreference('studio.chatRatio', 55, raw => Number.isFinite(Number(raw)) ? clamp(Number(raw)) : 55)
@@ -28,6 +29,8 @@ export function WorkspaceLayout({ sidebar, chat, inspector }: {
   const [drawer, setDrawer] = useState(false)
   const [tab, setTab] = useState<'chat' | 'inspector'>('chat')
   const split = useRef<HTMLDivElement>(null)
+  // Explicit navigation from Chat must reveal the requested Inspector view on mobile.
+  useEffect(() => { if (inspectorRequest) setTab('inspector') }, [inspectorRequest])
   useEffect(() => {
     const media = window.matchMedia(narrowQuery)
     const sync = () => { setNarrow(media.matches); if (!media.matches) setDrawer(false) }
