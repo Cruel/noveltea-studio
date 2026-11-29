@@ -579,6 +579,7 @@ async function hitlFixture(t: import('node:test').TestContext, steps: Step[], ex
   return { key, base, steps, inspect, settle, snapshot, request, store, source, gitAt: git,
     get inspector() { return worker?.inspector ?? embedded.inspector },
     deleteThread: (target = key) => service.deleteThread(target),
+    subscribeEvents: (listener: (event: ServiceEvent) => void) => embedded.subscribeEvents(key, listener),
     checkpointIds: async (target = key) => {
       const ids: string[] = []
       for await (const tuple of saver.list({ configurable: { thread_id: JSON.stringify([target.ownerId, target.threadId]) } })) ids.push(tuple.checkpoint.id)
@@ -966,7 +967,9 @@ async function deletionWorkflow(t: import('node:test').TestContext, database?: D
   await deletion
   assert.deepEqual(await f.checkpointIds(), [])
   assert.equal((await f.store.getThread(f.key.ownerId, f.key.threadId)).id, row.id)
-  await f.deleteThread()
+  const deletionEvents: ServiceEvent[] = []
+  const unsubscribe = await f.subscribeEvents(event => deletionEvents.push(event))
+  try { await f.deleteThread(); assert.deepEqual(deletionEvents, []) } finally { unsubscribe() }
   assert.deepEqual(await f.checkpointIds(), [])
   await assert.rejects(f.store.getThread(f.key.ownerId, f.key.threadId))
   assert.deepEqual(await f.store.listMessages(f.key.ownerId, f.key.threadId), [])

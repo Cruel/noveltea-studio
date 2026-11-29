@@ -282,21 +282,26 @@ export class EmbeddedTurnService implements TurnService {
     try { return await mutate() } finally { this.lifecycle.delete(id) }
   }
 
-  private async idleMutation<T>(key: ThreadKey, mutate: () => Promise<T>): Promise<T> {
+  private async idleMutation<T>(key: ThreadKey, mutate: () => Promise<T>, deletesThread = false): Promise<T> {
     // Acquire the same exclusion as launch before the first await; hold it
     // through all Git, checkpoint and application-store cleanup.
     const id = keyOf(key)
     if (this.running.has(id)) throw new StudioClientError(409, 'A Turn is already running for this Thread')
     this.running.add(id)
+    let succeeded = false
     try {
       const inspection = await this.engine.inspectThread({ ...key, historyLimit: 1 })
       if (inspection && ['active', 'paused', 'interrupted'].includes(inspection.status)) {
         throw new StudioClientError(409, 'Settle or cancel the unfinished Turn first')
       }
-      return await mutate()
+      const result = await mutate()
+      succeeded = true
+      return result
     } finally {
       this.running.delete(id)
-      this.changed(key)
+      // A successfully deleted Thread has no durable view to refresh.
+      if (!deletesThread || !succeeded) this.changed(key)
+      else this.versions.delete(id)
     }
   }
 
@@ -311,7 +316,8 @@ export class EmbeddedTurnService implements TurnService {
   }
 
   async deleteThread(key: ThreadKey) {
-    await this.withIdleThread(key, async () => {
+    await this.store.getThread(key.ownerId, key.threadId)
+    await this.withLifecycle(key, () => this.idleMutation(key, async () => {
       // Refuse dirty worktrees before destroying any execution history. Keep
       // application identity until both other stores have been cleaned so a
       // partial failure can be retried through the same owner-scoped service.
@@ -319,7 +325,7 @@ export class EmbeddedTurnService implements TurnService {
       await this.engine.deleteThreadCheckpoints(key)
       await this.store.deleteThread(key.ownerId, key.threadId)
       this.traces.delete(keyOf(key))
-    })
+    }, true))
   }
 
   async forkThread(input: ForkRequest) {

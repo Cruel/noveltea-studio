@@ -210,7 +210,8 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
       const result = await getStagedDiff(threadId, approval.checkpointId)
       if (result.revision !== approval.draftSha || result.base !== approval.commitSha) throw new Error('Staged revision changed; reload before inspecting')
       return result
-    }, enabled: tab === 'diff' && Boolean(diffRevision), retry: false, staleTime: approval ? 0 : undefined })
+    }, enabled: tab === 'diff' && Boolean(diffRevision), retry: false, staleTime: approval ? Infinity : undefined,
+    refetchOnWindowFocus: false, refetchOnReconnect: false })
   useEffect(() => {
     if (selection) {
       setTab(selection.tab)
@@ -235,7 +236,6 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
     const refreshHistory = () => {
       void client.invalidateQueries({ queryKey: ['story-checkpoints', threadId] })
       void client.invalidateQueries({ queryKey: ['checkpoint-timeline', threadId] })
-      void client.invalidateQueries({ queryKey: ['story-diff', threadId], predicate: query => Boolean(query.queryKey[3]) })
     }
     const refreshCatalog = () => {
       const queryKey = ['story-catalog', threadId]
@@ -250,6 +250,10 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
         lastSnapshot.current = view
         const current = client.getQueryData<Catalog>(['story-catalog', threadId])
         const inspection = view.inspection
+        setRevision(previous => typeof previous === 'object' &&
+          (view.busy || inspection?.checkpointId !== previous.checkpointId ||
+            inspection?.draftSha !== previous.draftSha || !inspection.pendingAuthorPrompt)
+          ? undefined : previous)
         const revision = inspection && revisionKey(inspection)
         if (revision && (!current || revisionKey(current) !== revision) && requestedRevision.current !== revision) {
           requestedRevision.current = revision
@@ -258,6 +262,9 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
         else if (previous && previous.inspection?.checkpointId !== inspection?.checkpointId) refreshHistory()
       },
       onProgress: data => {
+        // An approval diff is scoped to a paused checkpoint. Once execution
+        // resumes, do not refetch that now-invalid endpoint on durable events.
+        if (data.type === 'turn_started') setRevision(previous => typeof previous === 'object' ? undefined : previous)
         setActivity(previous => applyInspectorEvent(previous ?? { milestoneIds: [] }, data))
         if (inspectorEventRefreshesCatalog(data)) {
           if (data.type === 'draft_snapshotted') {
