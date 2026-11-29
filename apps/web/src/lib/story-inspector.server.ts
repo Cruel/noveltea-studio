@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import { runNovelteaNarrative, type ThreadKey, type ThreadInspection } from '@noveltea/engine'
 import type { StoryRepoManager } from './story-repo.server'
 import type { Catalog, StoryDiff, StoryRecord, StoryContext, StoryCheckpoint, StoryHistoryPage } from './story-inspector'
+import { StudioClientError } from './session.server'
 
 const exec = promisify(execFile)
 const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/
@@ -50,13 +51,13 @@ class RevisionReader {
     })
   }
   async blob(entry: Entry) {
-    if (entry.size > MAX_BLOB) throw new Error('Story file exceeds the inspector size limit')
+    if (entry.size > MAX_BLOB) throw new StudioClientError(413, 'Story file exceeds the inspector size limit')
     return this.git('cat-file', 'blob', entry.oid)
   }
   async withSnapshot<T>(revision: string, fn: (root: string, entries: Entry[]) => Promise<T>) {
     const entries = await this.entries(revision)
     if (entries.length > 10000 || entries.reduce((sum, e) => sum + e.size, 0) > MAX_SNAPSHOT)
-      throw new Error('Story exceeds the inspector snapshot limit')
+      throw new StudioClientError(413, 'Story exceeds the inspector snapshot limit')
     const root = await mkdtemp(join(tmpdir(), 'studio-inspector-'))
     try {
       // Materialize only regular Git blobs. Never follow repository symlinks,
@@ -93,7 +94,7 @@ class RevisionReader {
   }
   async diff(base: string | null, revision: string): Promise<StoryDiff> {
     const paths = await this.changed(base, revision)
-    if (paths.length > 10000) throw new Error('Story diff exceeds the inspector file limit')
+    if (paths.length > 10000) throw new StudioClientError(413, 'Story diff exceeds the inspector file limit')
     const files = []
     let bytes = 0
     for (const path of paths) {
@@ -101,7 +102,7 @@ class RevisionReader {
       const args = base ? ['diff', base, revision] : ['show', '--format=', '--root', revision]
       const patch = await this.git(...args, '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--', repoPath)
       bytes += Buffer.byteLength(patch)
-      if (bytes > MAX_SNAPSHOT) throw new Error('Story diff exceeds the inspector size limit')
+      if (bytes > MAX_SNAPSHOT) throw new StudioClientError(413, 'Story diff exceeds the inspector size limit')
       files.push({ path, patch })
     }
     return { revision, base, files }
@@ -136,7 +137,7 @@ export class StoryInspectorService {
   }
   private async select(source: Awaited<ReturnType<StoryInspectorService['source']>>, revision?: string) {
     const selected = revision ?? source.revision
-    if (!SHA.test(selected)) throw new Error('Invalid Story revision')
+    if (!SHA.test(selected)) throw new StudioClientError(400, 'Invalid Story revision')
     if (selected === source.draftSha) return { revision: selected, base: source.commitSha }
     if (selected === source.commitSha) return { revision: selected, base: await source.reader.parent(selected) }
     // Rewound and superseded drafts/commits are only authorized by this
@@ -147,15 +148,15 @@ export class StoryInspectorService {
     if (history?.checkpoints?.some(c => c.commitSha === selected))
       return { revision: selected, base: await source.reader.parent(selected) }
     const commits = await source.reader.git('rev-list', '--first-parent', source.commitSha)
-    if (!commits.split('\n').includes(selected)) throw new Error('Revision is not in this Thread history')
+    if (!commits.split('\n').includes(selected)) throw new StudioClientError(404, 'Revision is not in this Thread history')
     return { revision: selected, base: await source.reader.parent(selected) }
   }
   async history(key: ThreadKey, commitSha: string, offset: number): Promise<StoryHistoryPage> {
-    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid history offset')
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new StudioClientError(400, 'Invalid history offset')
     const source = await this.source(key)
     // The pagination anchor is the authorized current committed revision,
     // not an arbitrary Git object. A new head starts a fresh query.
-    if (commitSha !== source.commitSha) throw new Error('Thread revision changed; reload history')
+    if (commitSha !== source.commitSha) throw new StudioClientError(409, 'Thread revision changed; reload history')
     return source.reader.history(commitSha, offset)
   }
   async catalog(key: ThreadKey): Promise<Catalog> {
@@ -196,7 +197,7 @@ export class StoryInspectorService {
     const source = await this.source(key)
     const { revision: selected } = await this.select(source, revision)
     const entry = (await source.reader.entries(selected)).find(e => e.path === path)
-    if (!entry) throw new Error('Story file not found')
+    if (!entry) throw new StudioClientError(404, 'Story file not found')
     return { revision: selected, path, markdown: await source.reader.blob(entry) }
   }
   async checkpoints(key: ThreadKey): Promise<StoryCheckpoint[]> {
@@ -211,7 +212,7 @@ export class StoryInspectorService {
     if (!inspection || inspection.checkpointId !== checkpointId || !draftSha ||
         !inspection.pendingAuthorPrompt || !('draftSha' in inspection.pendingAuthorPrompt) ||
         inspection.pendingAuthorPrompt.draftSha !== draftSha)
-      throw new Error('Staged draft changed; reload before inspecting')
+      throw new StudioClientError(409, 'Staged draft changed; reload before inspecting')
     return reader.diff(commitSha, draftSha)
   }
   async diff(key: ThreadKey, revision?: string) {
@@ -224,7 +225,7 @@ export class StoryInspectorService {
     const { revision: selected } = await this.select(source, revision)
     return source.reader.withSnapshot(selected, async root => {
       const validation = await native<NativeValidation>(root, 'validate')
-      if (!validation.catalog?.records.some(record => record.metadata?.id === id)) throw new Error('Story record not found')
+      if (!validation.catalog?.records.some(record => record.metadata?.id === id)) throw new StudioClientError(404, 'Story record not found')
       return native<StoryContext>(root, 'context', ['--kind', 'review', '--id', id, '--scope', 'related'])
     })
   }

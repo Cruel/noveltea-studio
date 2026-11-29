@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { createAuthClient } from 'better-auth/react'
 import type { GitProvider } from '../lib/auth-config'
+import { oauthErrorMessage } from '../lib/oauth-error'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from './ui/card'
 import { Button } from './ui/button'
 import { Badge } from './ui/badge'
@@ -10,8 +11,8 @@ import { Separator } from './ui/separator'
 const auth = createAuthClient()
 const names = { github: 'GitHub', gitlab: 'GitLab' } as const
 
-export function LoginView({ providers }: { providers: GitProvider[] }) {
-  const [error, setError] = useState('')
+export function LoginView({ providers, callbackError }: { providers: GitProvider[]; callbackError?: string }) {
+  const [error, setError] = useState(() => oauthErrorMessage(callbackError) ?? '')
   const [busy, setBusy] = useState(false)
   async function signIn(provider: GitProvider) {
     setBusy(true); setError('')
@@ -30,13 +31,15 @@ export function LoginView({ providers }: { providers: GitProvider[] }) {
   </Card></main>
 }
 
-export function ConnectedAccountsView({ providers, accounts }: { providers: GitProvider[]; accounts: { providerId: string; accountId: string }[] }) {
-  const [error, setError] = useState('')
+export function ConnectedAccountsView({ providers, accounts, callbackError }: {
+  providers: GitProvider[]; accounts: { providerId: string; accountId: string }[]; callbackError?: string
+}) {
+  const [error, setError] = useState(() => oauthErrorMessage(callbackError) ?? '')
   const [busy, setBusy] = useState(false)
   async function link(provider: GitProvider) {
     setBusy(true); setError('')
     try {
-      const result = await auth.linkSocial({ provider, callbackURL: '/accounts' })
+      const result = await auth.linkSocial({ provider, callbackURL: '/accounts', errorCallbackURL: '/accounts' })
       if (result.error) setError('Unable to connect account. Try again.')
     } catch { setError('Unable to connect account. Try again.') }
     finally { setBusy(false) }

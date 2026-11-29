@@ -30,7 +30,10 @@ export function createStudioAuth(db: Kysely<StudioDb>, config: Extract<AuthConfi
       },
     },
     verification: { modelName: 'verifications' },
-    advanced: { database: { validateSchema: false } },
+    advanced: {
+      database: { validateSchema: false },
+      ...(config.ipAddress ? { ipAddress: config.ipAddress } : {}),
+    },
     plugins: [tanstackStartCookies()],
   })
 }

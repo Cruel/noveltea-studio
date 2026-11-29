@@ -1,13 +1,36 @@
+import { isIP } from 'node:net'
 import { isAbsolute } from 'node:path'
 
 export type GitProvider = 'github' | 'gitlab'
 export type OAuthCredentials = { clientId: string; clientSecret: string }
+export type TrustedIpConfig = { ipAddressHeaders?: string[]; trustedProxies?: string[] }
 export type AuthConfig = { mode: 'local' } | {
-  mode: 'oauth'; baseURL: string; secret: string; providers: Partial<Record<GitProvider, OAuthCredentials>>
+  mode: 'oauth'; baseURL: string; secret: string; providers: Partial<Record<GitProvider, OAuthCredentials>>; ipAddress?: TrustedIpConfig
 }
 
 function loopback(host: string) {
   return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(host.toLowerCase())
+}
+
+function parseTrustedIpConfig(env: NodeJS.ProcessEnv): TrustedIpConfig | undefined {
+  const split = (raw?: string) => (raw ?? '').split(',').map(s => s.trim()).filter(Boolean)
+  const headers = split(env.STUDIO_TRUSTED_IP_HEADERS).map(h => h.toLowerCase())
+  for (const header of headers) {
+    if (!/^[a-z0-9-]+$/.test(header)) throw new Error('Invalid STUDIO_TRUSTED_IP_HEADERS entry: ' + header)
+  }
+  const proxies = split(env.STUDIO_TRUSTED_PROXIES)
+  for (const entry of proxies) {
+    const [ip, prefix, ...extra] = entry.split('/')
+    const family = isIP(ip ?? '')
+    if (!family || extra.length) throw new Error('Invalid STUDIO_TRUSTED_PROXIES entry: ' + entry)
+    if (prefix !== undefined) {
+      const bits = Number(prefix)
+      const max = family === 4 ? 32 : 128
+      if (!/^\d+$/.test(prefix) || bits < 0 || bits > max) throw new Error('Invalid STUDIO_TRUSTED_PROXIES entry: ' + entry)
+    }
+  }
+  if (!headers.length && !proxies.length) return undefined
+  return { ...(headers.length ? { ipAddressHeaders: headers } : {}), ...(proxies.length ? { trustedProxies: proxies } : {}) }
 }
 
 export function readAuthConfig(env: NodeJS.ProcessEnv = process.env, host = env.NITRO_HOST ?? env.HOST ?? '127.0.0.1'): AuthConfig {
@@ -39,7 +62,8 @@ export function readAuthConfig(env: NodeJS.ProcessEnv = process.env, host = env.
     readAgentRpcConfig(env)
     if (env.NT_PI_CREDENTIAL_KEY) throw new Error('Split web must not hold NT_PI_CREDENTIAL_KEY')
   } else requirePiKey(env)
-  return { mode, baseURL: url.origin, secret, providers }
+  const ipAddress = parseTrustedIpConfig(env)
+  return { mode, baseURL: url.origin, secret, providers, ...(ipAddress ? { ipAddress } : {}) }
 }
 
 

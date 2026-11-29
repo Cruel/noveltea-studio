@@ -3,8 +3,8 @@ import { tanstackStart } from '@tanstack/react-start/plugin/vite'
 import { nitro } from 'nitro/vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
-import { readAuthConfig } from './src/lib/auth-config'
-import { loadStudioEnv } from './src/db/options'
+import { readAuthConfig } from './src/lib/auth-config.ts'
+import { loadStudioEnv } from './src/db/options.ts'
 import { fileURLToPath, URL } from 'node:url'
 
 export default defineConfig({

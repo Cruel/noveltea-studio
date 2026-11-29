@@ -60,6 +60,14 @@ test('Worker authenticates requests, scopes every resource, forwards SSE without
   await assert.rejects(worker.turns.inspectThread({ ...key, ownerId: 'bob' }), error => error instanceof Response && error.status === 404)
   const forbidden = await worker.turns.eventResponse({ ...key, ownerId: 'bob' }, new AbortController().signal)
   assert.equal(forbidden.status, 404)
+  // User-facing conflicts preserve actionable messages across worker RPC while
+  // unexpected internal errors remain redacted.
+  let resumeError: unknown
+  await assert.rejects(worker.turns.resumeTurn({ ...key, checkpointId: 'cp-1' }), error => {
+    resumeError = error
+    return error instanceof Response && error.status === 409
+  })
+  assert.deepEqual(await (resumeError as Response).json(), { error: 'No resumable Turn' })
 
   // Observe the service seam to verify subscription lifetime and no second
   // inspection/polling after the initial snapshot.

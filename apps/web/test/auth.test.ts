@@ -1,3 +1,16 @@
+test('trusted IP header isolates Better Auth rate-limit buckets per client IP', async () => {
+  const db = await openMigratedDatabase({ backend: 'sqlite', path: ':memory:' })
+  try {
+    const auth = createStudioAuth(db.db, { ...config, ipAddress: { ipAddressHeaders: ['x-forwarded-for'] } })
+    const signIn = (ip: string) => auth.handler(new Request(config.baseURL + '/api/auth/sign-in/social', {
+      method: 'POST', headers: { origin: config.baseURL, 'content-type': 'application/json', 'x-forwarded-for': ip },
+      body: JSON.stringify({ provider: 'github', disableRedirect: true }),
+    }))
+    for (let i = 0; i < 3; i++) assert.equal((await signIn('203.0.113.10')).status, 200)
+    assert.equal((await signIn('203.0.113.10')).status, 429)
+    assert.equal((await signIn('203.0.113.11')).status, 200)
+  } finally { await db.shared.close() }
+})
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createHmac } from 'node:crypto'

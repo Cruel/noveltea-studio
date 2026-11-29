@@ -8,6 +8,7 @@ export type RemoteRepository = { id: string; fullName: string; defaultBranch: st
 export interface GitHostingProvider {
   kind: GitProvider
   listRepositories(token: string): Promise<RemoteRepository[]>
+  getRepository(token: string, id: string): Promise<RemoteRepository | null>
   cloneURL(repository: RemoteRepository): string
   findDraftReview(token: string, repo: RemoteRepository, branch: string, number?: number): Promise<DraftReview | null>
   createDraftReview(token: string, repo: RemoteRepository, branch: string, title: string): Promise<DraftReview>
@@ -27,7 +28,8 @@ export async function repositoryToken(auth: StudioAuth, store: Pick<StudioStore,
 }
 type GitHubRepo = { id: number; full_name: string; default_branch: string; archived?: boolean; permissions?: { push?: boolean } }
 type Installation = { id: number; suspended_at?: string; permissions?: { contents?: string; pull_requests?: string } }
-type GitLabRepo = { id: number; path_with_namespace: string; default_branch: string; archived?: boolean; empty_repo?: boolean }
+type GitLabRepo = { id: number; path_with_namespace: string; default_branch: string; archived?: boolean; empty_repo?: boolean;
+  permissions?: { project_access?: { access_level?: number } | null; group_access?: { access_level?: number } | null } }
 function repository(id: number, fullName: string, defaultBranch: string): RemoteRepository | undefined {
   if (!Number.isSafeInteger(id) || id <= 0 || typeof fullName !== 'string' ||
       !fullName.split('/').every(p => /^[A-Za-z0-9_.-]+$/.test(p) && p !== '.' && p !== '..') ||
@@ -45,6 +47,7 @@ async function request<T>(kind: GitProvider, base: string, token: string, path: 
     if (response.status === 401) throw reconnect(kind)
     if (response.status === 403) throw authError(403, 'Repository access denied. Check account permissions.')
     if (response.status === 404 && path.match(/\/(pulls|merge_requests)\/\d+$/)) throw authError(409, 'Linked Draft review no longer exists.')
+    if (response.status === 404 && /^\/(repositories|projects)\/\d+$/.test(path)) throw authError(404, 'Repository is not accessible.')
     if (!response.ok) throw authError(502, 'Git host request failed. Retry to reconcile any pending Publication.')
     return { body: await response.json() as T, next: response.headers.get('x-next-page') }
   } catch (error) {
@@ -110,6 +113,17 @@ export class GitHubHostingProvider implements GitHostingProvider {
     })
     return githubReview(repo, branch, body)
   }
+  async getRepository(token: string, id: string) {
+    if (!/^\d+$/.test(id)) return null
+    try {
+      const { body: raw } = await request<GitHubRepo>(this.kind, this.api, token, '/repositories/' + id)
+      const repo = repository(raw.id, raw.full_name, raw.default_branch)
+      return repo && repo.id === id && raw.permissions?.push && !raw.archived ? repo : null
+    } catch (error) {
+      if (error instanceof Response && error.status === 404) return null
+      throw error
+    }
+  }
   async listRepositories(token: string) {
     const api = this.options.apiURL ?? 'https://api.github.com'
     const get = <T>(path: string) => request<T>(this.kind, api, token, path)
@@ -159,6 +173,19 @@ export class GitLabHostingProvider implements GitHostingProvider {
     })
     return gitlabReview(repo, branch, body)
   }
+  async getRepository(token: string, id: string) {
+    if (!/^\d+$/.test(id)) return null
+    try {
+      const { body: raw } = await request<GitLabRepo>(this.kind, this.api, token, '/projects/' + id)
+      const accessLevel = Math.max(raw.permissions?.project_access?.access_level ?? 0, raw.permissions?.group_access?.access_level ?? 0)
+      const hasWrite = raw.permissions ? accessLevel >= 30 : true
+      const repo = repository(raw.id, raw.path_with_namespace, raw.default_branch)
+      return repo && repo.id === id && hasWrite && !raw.archived && !raw.empty_repo ? repo : null
+    } catch (error) {
+      if (error instanceof Response && error.status === 404) return null
+      throw error
+    }
+  }
   async listRepositories(token: string) {
     const all = new Map<string, RemoteRepository>()
     for (let page = 1; page <= 100; page++) {
@@ -195,7 +222,7 @@ export class GitHosting {
   }
   async select(ownerId: string, kind: GitProvider, id: string) {
     const { provider, token } = await this.access(ownerId, kind)
-    const repo = (await provider.listRepositories(token)).find(r => r.id === id)
+    const repo = await provider.getRepository(token, id)
     if (!repo) throw authError(404, 'Repository is not accessible.')
     return { repo, provider, token }
   }

@@ -124,7 +124,12 @@ async function fixture(httpGit = false) {
     ] } : path === '/user/installations/1/repositories' ? { total_count: 2, repositories: [
       { id: 10, full_name: 'org/repo', default_branch: 'main', permissions: { push: true } },
       { id: 11, full_name: 'org/no-push', default_branch: 'main', permissions: { push: false } },
-    ] } : path === '/api/v4/projects' ? [
+    ] } : path === '/repositories/10' ? { id: 10, full_name: 'org/repo', default_branch: 'main', permissions: { push: true } }
+    : path === '/repositories/11' ? { id: 11, full_name: 'org/no-push', default_branch: 'main', permissions: { push: false } }
+    : path === '/api/v4/projects/10' ? { id: 10, path_with_namespace: 'org/repo', default_branch: 'main', permissions: { project_access: { access_level: 30 } } }
+    : path === '/api/v4/projects/11' ? { id: 11, path_with_namespace: 'org/archived', default_branch: 'main', archived: true, permissions: { project_access: { access_level: 30 } } }
+    : path === '/api/v4/projects/12' ? { id: 12, path_with_namespace: 'org/reporter', default_branch: 'main', permissions: { project_access: { access_level: 20 } } }
+    : path === '/api/v4/projects' ? [
       { id: 10, path_with_namespace: 'org/repo', default_branch: 'main' },
       { id: 11, path_with_namespace: 'org/archived', default_branch: 'main', archived: true },
     ] : undefined
@@ -163,7 +168,11 @@ test('GitHub App and GitLab discovery attach real remotes, pin the base per Thre
       await assert.rejects(f.manager.createStory('alice', { sourceKind: kind, title: 'Invalid', remoteRepoId: '10', storySubdir: '' }), status(400))
       await assert.rejects(f.manager.createStory('alice', { sourceKind: kind, title: 'Invalid', remoteRepoId: '10', storySubdir: 'missing' }), status(400))
       await assert.rejects(f.manager.createStory('alice', { sourceKind: kind, title: 'Invalid', remoteRepoId: '11', storySubdir: 'story' }), status(404))
+      if (kind === 'gitlab') await assert.rejects(f.manager.createStory('alice', { sourceKind: kind, title: 'Invalid', remoteRepoId: '12', storySubdir: 'story' }), status(404))
+      const beforeSelect = f.requests.length
       const story = await f.manager.createStory('alice', { sourceKind: kind, title: kind, remoteRepoId: '10', storySubdir: 'story' })
+      const selectRequests = f.requests.slice(beforeSelect)
+      assert.ok(!selectRequests.some(u => u.startsWith('/user/installations') || u.startsWith('/api/v4/projects?')))
       assert.equal(story.remoteRepoId, '10')
       assert.equal(story.remoteFullName, 'org/repo')
       assert.equal(story.defaultBranch, 'main')

@@ -9,6 +9,7 @@ import { StoryInspectorService } from './story-inspector.server'
 import { budgetSchema } from './settings'
 import { isBudgetIncrease } from './budget-increase'
 import { summarizeAuthorResponse } from './author-response-summary'
+import { StudioClientError } from './session.server'
 import type { ForkRequest, ResumeRequest, ServiceEvent, StartRequest, TurnService } from './turn-service'
 
 const keyOf = (key: ThreadKey) => JSON.stringify([key.ownerId, key.threadId])
@@ -78,7 +79,7 @@ export class EmbeddedTurnService implements TurnService {
 
   private async launch(key: ThreadKey, prepare: () => Promise<() => Promise<unknown>>) {
     const id = keyOf(key)
-    if (this.running.has(id)) throw new Error('A Turn is already running for this Thread')
+    if (this.running.has(id)) throw new StudioClientError(409, 'A Turn is already running for this Thread')
     this.running.add(id)
     try {
       const run = await prepare()
@@ -111,9 +112,9 @@ export class EmbeddedTurnService implements TurnService {
     const objective = z.string().trim().min(1).max(100_000).parse(input.objective)
     await this.launch(key, async () => {
       const { thread, storyRoot } = await this.repos.resolveThread(ownerId, threadId)
-      if (thread.archivedAt) throw new Error('Thread is archived')
+      if (thread.archivedAt) throw new StudioClientError(409, 'Thread is archived')
       const previous = await this.engine.inspectThread({ ...key, historyLimit: 1 })
-      if (previous && !['completed', 'cancelled'].includes(previous.status)) throw new Error('Resume the unfinished Turn first')
+      if (previous && !['completed', 'cancelled'].includes(previous.status)) throw new StudioClientError(409, 'Resume the unfinished Turn first')
       if (previous?.checkpointId !== thread.forkedFromCheckpointId) await this.summarize(key, previous)
       const settings = await this.settings(key)
       const mode = z.enum(['collaborative', 'autonomous']).parse(input.mode ?? settings.mode)
@@ -131,26 +132,26 @@ export class EmbeddedTurnService implements TurnService {
     const key = { ownerId: input.ownerId, threadId: input.threadId }
     await this.launch(key, async () => {
       const { thread } = await this.repos.resolveThread(key.ownerId, key.threadId)
-      if (thread.archivedAt) throw new Error('Thread is archived')
+      if (thread.archivedAt) throw new StudioClientError(409, 'Thread is archived')
       const previous = await this.engine.inspectThread({ ...key, historyLimit: input.rewind ? undefined : 1 })
-      if (!previous) throw new Error('No resumable Turn')
+      if (!previous) throw new StudioClientError(409, 'No resumable Turn')
       let selected: Pick<ThreadInspection, 'pendingAuthorPrompt' | 'usage' | 'budget'> = previous
       if (input.rewind) {
         const historical = previous.checkpoints.find(c => c.checkpointId === input.checkpointId)
         if (!historical || historical.checkpointId === previous.checkpointId || !historical.commitSha ||
             !historical.next.includes('await_author') || !historical.pendingAuthorPrompt)
-          throw new Error('Select an earlier author checkpoint to rewind')
-        if (previous.status === 'active') throw new Error('Pause or settle the active Turn before rewinding')
+          throw new StudioClientError(409, 'Select an earlier author checkpoint to rewind')
+        if (previous.status === 'active') throw new StudioClientError(409, 'Pause or settle the active Turn before rewinding')
         selected = historical
       } else {
-        if (!['paused', 'interrupted'].includes(previous.status)) throw new Error('No resumable Turn')
-        if ((previous.pendingAuthorPrompt && !input.checkpointId) || (input.checkpointId && input.checkpointId !== previous.checkpointId)) throw new Error('The Thread checkpoint changed; reload before responding')
+        if (!['paused', 'interrupted'].includes(previous.status)) throw new StudioClientError(409, 'No resumable Turn')
+        if ((previous.pendingAuthorPrompt && !input.checkpointId) || (input.checkpointId && input.checkpointId !== previous.checkpointId)) throw new StudioClientError(409, 'The Thread checkpoint changed; reload before responding')
       }
       const response = parseResumeResponse(selected.pendingAuthorPrompt, input.response)
       if (selected.pendingAuthorPrompt?.kind === 'turn_pause' && selected.pendingAuthorPrompt.reason === 'budget') {
         if (response?.kind !== 'continue' || !response.budget ||
             !isBudgetIncrease(selected, response.budget, selected.pendingAuthorPrompt.limit)) {
-          throw new Error('Increase the exhausted Turn budget above the current limit and usage')
+          throw new StudioClientError(409, 'Increase the exhausted Turn budget above the current limit and usage')
         }
       }
       await this.settings(key)
@@ -236,7 +237,7 @@ export class EmbeddedTurnService implements TurnService {
 
   private async withLifecycle<T>(key: ThreadKey, mutate: () => Promise<T>): Promise<T> {
     const id = keyOf(key)
-    if (this.lifecycle.has(id)) throw new Error('Another Thread lifecycle operation is in progress')
+    if (this.lifecycle.has(id)) throw new StudioClientError(409, 'Another Thread lifecycle operation is in progress')
     this.lifecycle.add(id)
     try { return await mutate() } finally { this.lifecycle.delete(id) }
   }
@@ -245,12 +246,12 @@ export class EmbeddedTurnService implements TurnService {
     // Acquire the same exclusion as launch before the first await; hold it
     // through all Git, checkpoint and application-store cleanup.
     const id = keyOf(key)
-    if (this.running.has(id)) throw new Error('A Turn is already running for this Thread')
+    if (this.running.has(id)) throw new StudioClientError(409, 'A Turn is already running for this Thread')
     this.running.add(id)
     try {
       const inspection = await this.engine.inspectThread({ ...key, historyLimit: 1 })
       if (inspection && ['active', 'paused', 'interrupted'].includes(inspection.status)) {
-        throw new Error('Settle or cancel the unfinished Turn first')
+        throw new StudioClientError(409, 'Settle or cancel the unfinished Turn first')
       }
       return await mutate()
     } finally {

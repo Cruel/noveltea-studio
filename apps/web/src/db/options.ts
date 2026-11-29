@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { DatabaseOptions } from './kysely-connection'
+import type { DatabaseOptions } from './kysely-connection.ts'
 
 let envLoaded = false
 

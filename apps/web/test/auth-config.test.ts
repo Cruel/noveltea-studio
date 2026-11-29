@@ -14,8 +14,11 @@ test('OAuth boot rejects incomplete configuration and enables only configured pr
   if (config.mode === 'oauth') assert.deepEqual(Object.keys(config.providers), ['github'])
   const compose = readAuthConfig({ ...env, GITLAB_CLIENT_ID: '', GITLAB_CLIENT_SECRET: '' }, '0.0.0.0')
   if (compose.mode === 'oauth') assert.deepEqual(Object.keys(compose.providers), ['github'])
+  const proxied = readAuthConfig({ ...env, STUDIO_TRUSTED_IP_HEADERS: 'X-Real-IP, x-forwarded-for', STUDIO_TRUSTED_PROXIES: '127.0.0.1, 10.0.0.0/8' }, '0.0.0.0')
+  if (proxied.mode === 'oauth') assert.deepEqual(proxied.ipAddress, { ipAddressHeaders: ['x-real-ip', 'x-forwarded-for'], trustedProxies: ['127.0.0.1', '10.0.0.0/8'] })
   for (const change of [{ BETTER_AUTH_URL: 'http://studio.example' }, { BETTER_AUTH_SECRET: 'weak' },
-    { GITLAB_CLIENT_ID: 'partial' }, { NT_PI_CREDENTIAL_KEY: 'bad' }, { GITHUB_CLIENT_SECRET: undefined }]) {
+    { GITLAB_CLIENT_ID: 'partial' }, { NT_PI_CREDENTIAL_KEY: 'bad' }, { GITHUB_CLIENT_SECRET: undefined },
+    { STUDIO_TRUSTED_IP_HEADERS: 'bad header!' }, { STUDIO_TRUSTED_PROXIES: 'not-an-ip' }, { STUDIO_TRUSTED_PROXIES: '127.0.0.1/33' }]) {
     assert.throws(() => readAuthConfig({ ...env, ...change }))
   }
 })

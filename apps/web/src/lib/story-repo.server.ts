@@ -8,7 +8,7 @@ import type { Stories as StoriesTable, Threads } from '../db/studio-db'
 import { RemoteCache, cacheLimits, diskBytes, type CacheLimits } from './remote-cache.server'
 import { GitHosting, assertRemoteAccess, resolveRemoteAccess, type RemoteAccess, type RemoteRepository } from './git-hosting.server'
 import { remoteGit } from './remote-git.server'
-import { authError } from './session.server'
+import { authError, StudioClientError } from './session.server'
 import type { GitProvider } from './auth-config'
 import type { StudioStore, StoryInput, ThreadInput } from '../db/studio-store'
 
@@ -29,7 +29,7 @@ function segment(value: string) {
 
 function title(value: string) {
   const result = value.trim()
-  if (!result || result.length > 200) throw new Error('Title must contain 1–200 characters')
+  if (!result || result.length > 200) throw new StudioClientError(400, 'Title must contain 1–200 characters')
   return result
 }
 
@@ -236,7 +236,7 @@ export class StoryRepoManager {
       commit = validated.commit
     } else commit = await git(story.repoPath, 'rev-parse', '--verify', 'HEAD^{commit}')
     if (story.storySubdir && await git(story.repoPath, 'cat-file', '-t', commit + ':' + story.storySubdir) !== 'tree') {
-      throw new Error('Story subdirectory does not exist at the repository HEAD')
+      throw new StudioClientError(409, 'Story subdirectory does not exist at the repository HEAD')
     }
     await git(story.repoPath, 'worktree', 'add', '-b', branchName, worktreePath, commit)
     return { id, storyId: story.id, title: title(name), branchName, worktreePath, baseSha: commit }
@@ -375,11 +375,12 @@ export class StoryRepoManager {
     })
     if (exists) {
       await this.assertAttached(story, thread)
-      await git(story.repoPath, 'worktree', 'remove', thread.worktreePath)
+      try { await git(story.repoPath, 'worktree', 'remove', thread.worktreePath) }
+      catch { throw new StudioClientError(409, 'Thread worktree has uncommitted changes; resolve or cancel them before deleting') }
     } else {
       const registered = await git(story.repoPath, 'worktree', 'list', '--porcelain', '-z')
       if (registered.split('\0').includes('worktree ' + thread.worktreePath)) {
-        throw new Error('Thread worktree is missing but still registered with Git; repair it before deleting')
+        throw new StudioClientError(409, 'Thread worktree is missing but still registered with Git; repair it before deleting')
       }
     }
   }

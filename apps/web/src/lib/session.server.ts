@@ -6,6 +6,10 @@ export function authError(status: number, error: string) {
   return Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } })
 }
 
+/** Safe user-facing error whose message may cross the agent-worker RPC boundary. */
+export class StudioClientError extends Error {
+  constructor(readonly status: number, message: string) { super(message) }
+}
 export function checkOrigin(config: AuthConfig, request: Request) {
   if (config.mode === 'oauth' && !['GET', 'HEAD', 'OPTIONS'].includes(request.method) &&
       request.headers.get('origin') !== config.baseURL)

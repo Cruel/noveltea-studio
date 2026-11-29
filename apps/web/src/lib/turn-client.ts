@@ -3,7 +3,15 @@ import type { CreativeMode, ThreadView } from './turn-service'
 
 const url = (threadId: string) => '/api/threads/' + encodeURIComponent(threadId) + '/turn'
 async function check(response: Response) {
-  if (!response.ok) throw Object.assign(new Error((await response.text()) || 'Thread request failed'), { status: response.status })
+  if (!response.ok) {
+    const raw = await response.text()
+    let message = raw
+    try {
+      const parsed = JSON.parse(raw) as { error?: unknown }
+      if (typeof parsed.error === 'string' && parsed.error.trim()) message = parsed.error
+    } catch { /* Non-JSON error body. */ }
+    throw Object.assign(new Error(message || 'Thread request failed'), { status: response.status })
+  }
   return response
 }
 

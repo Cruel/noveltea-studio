@@ -12,7 +12,7 @@ import type { PiVault } from './pi-credentials.server'
 import type { StudioStore } from '../db/studio-store'
 import { piCredentialsResponse } from './pi-credentials-http.server'
 import { threadEventResponse } from './turn-http.server'
-import { authError } from './session.server'
+import { authError, StudioClientError } from './session.server'
 import { commitShaSchema } from './publication-git.server'
 import { budgetSchema } from './settings'
 
@@ -138,6 +138,7 @@ export function createAgentWorkerServer(services: WorkerServices, token: string,
       if (abort.signal.aborted || res.headersSent) { res.destroy(); return }
       // Never serialize raw errors, which may contain paths or credentials.
       const response = error instanceof Response ? error
+        : error instanceof StudioClientError ? authError(error.status, error.message)
         : error instanceof z.ZodError ? authError(400, 'Invalid worker arguments')
         : error instanceof NoResultError ? authError(404, 'Resource not found')
         : authError(409, 'Worker operation could not be completed.')
