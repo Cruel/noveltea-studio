@@ -96,7 +96,7 @@ test('Inspector ignores cross-Thread intents, follows a renamed record and repor
       { threadId: 'other', paths: [renamed], pinned: true }))
     assert.equal(screen.getByRole('tab', { name: 'Outline' }).getAttribute('aria-selected'), 'true')
     assert.equal(screen.queryByText('Pinned trace'), null)
-    view.rerender(ui({ threadId: 'thread', tab: 'explorer', recordId: 'milestone.one', path: 'milestones/one.md', revision: sha, focusToken: 1 }))
+    view.rerender(ui({ threadId: 'thread', tab: 'explorer', recordId: 'milestone.one', path: 'milestones/one.md', focusToken: 1 }))
     await screen.findByRole('heading', { name: 'Renamed record' })
     await act(async () => client.setQueryData(['story-catalog', 'thread'], { ...current, records: [], files: [] }))
     await screen.findByText('This record or file is no longer available in the current revision.')
@@ -118,6 +118,7 @@ test('expired historical file has an explicit unavailable state and recovers to 
   const original = globalThis.fetch
   globalThis.fetch = async () => new Response(null, { status: 401 })
   // Inject the server-function failure at its public query boundary.
+  client.setQueryData(['story-catalog-revision', 'thread', expired], { ...current, revision: expired, commitSha: expired })
   const query = client.getQueryCache().build(client, { queryKey: ['story-file', 'thread', expired, path], queryFn: async () => { throw new Response(null, { status: 404 }) }, retry: false })
   await query.fetch().catch(() => {})
   try {
@@ -196,6 +197,80 @@ test('historical Graph renders independently of a failed current catalog and exp
     await screen.findByText('This Story revision is unavailable.')
     assert.equal(screen.queryByRole('button', { name: 'Open in Explorer' }), null)
     await userEvent.setup().click(screen.getByRole('button', { name: 'Return to current revision' }))
+    await screen.findByText('Unable to load Story information.')
+  } finally { cleanup(); client.clear(); globalThis.fetch = original }
+})
+
+test('Explorer opened from a SHA-pinned Graph stays pinned across file selection and live head advancement', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, gcTime: Infinity, retry: false } } })
+  const head = { ...catalog, revision: 'a'.repeat(40), commitSha: 'a'.repeat(40), draftSha: null }
+  const next = { ...head, revision: 'b'.repeat(40), commitSha: 'b'.repeat(40) }
+  const first = head.records[0]!
+  const second = head.records[1]!
+  client.setQueryData(['story-catalog', 'thread'], head)
+  client.setQueryData(['story-catalog-revision', 'thread', head.revision], head)
+  const graph = { revision: head.revision, selectedId: first.id, scope: 'focused', maxFiles: 128, records: head.records, edges: [] }
+  client.setQueryData(['story-graph', 'thread', head.revision, graph.selectedId, graph.scope], {
+    threadId: 'thread', revision: graph.revision, id: graph.selectedId, scope: graph.scope, graph,
+  })
+  for (const [revision, path, markdown] of [
+    [head.revision, first.path, '# First pinned file'],
+    [head.revision, second.path, '# Second pinned file'],
+    [next.revision, second.path, '# Second live file'],
+  ]) client.setQueryData(['story-file', 'thread', revision, path], { revision, path, markdown })
+  const original = globalThis.fetch
+  globalThis.fetch = async () => new Response(null, { status: 401 })
+  try {
+    render(<QueryClientProvider client={client}><Inspector threadId="thread" selection={{ threadId: 'thread', tab: 'graph', revision: head.revision, recordId: first.id, focusToken: 1 }} /></QueryClientProvider>)
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: 'Open in Explorer' }))
+    await screen.findByRole('heading', { name: 'First pinned file' })
+    await user.click(screen.getByRole('button', { name: /text\.md/ }))
+    await screen.findByRole('heading', { name: 'Second pinned file' })
+    await act(async () => client.setQueryData(['story-catalog', 'thread'], next))
+    await screen.findByRole('heading', { name: 'Second pinned file' })
+    assert.equal(screen.queryByRole('heading', { name: 'Second live file' }), null)
+    await screen.findByText('Selected revision · ' + head.revision.slice(0, 8))
+    await user.click(screen.getByRole('button', { name: 'Return to current revision' }))
+    await screen.findByRole('heading', { name: 'Second live file' })
+  } finally { cleanup(); client.clear(); globalThis.fetch = original }
+})
+
+test('direct pinned Explorer navigation uses only its own catalog even when the live catalog fails', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, gcTime: Infinity, retry: false, retryOnMount: false } } })
+  const pinned = { ...catalog, revision: 'b'.repeat(40), commitSha: 'b'.repeat(40), draftSha: null }
+  const unavailable = 'c'.repeat(40)
+  const failCatalog = async (key: string[]) => {
+    const query = client.getQueryCache().build(client, { queryKey: key, queryFn: async () => { throw new Response(null, { status: 404 }) }, retry: false })
+    await query.fetch().catch(() => {})
+  }
+  await failCatalog(['story-catalog', 'thread'])
+  await failCatalog(['story-catalog-revision', 'thread', unavailable])
+  client.setQueryData(['story-catalog-revision', 'thread', pinned.revision], pinned)
+  const first = pinned.records[0]!
+  const second = pinned.records[1]!
+  client.setQueryData(['story-file', 'thread', pinned.revision, first.path], { revision: pinned.revision, path: first.path, markdown: '# Direct pinned file' })
+  client.setQueryData(['story-file', 'thread', pinned.revision, second.path], { revision: pinned.revision, path: second.path, markdown: '# Another pinned file' })
+  const original = globalThis.fetch
+  globalThis.fetch = async () => new Response(null, { status: 401 })
+  const ui = (selection: import('../src/lib/story-inspector').InspectorSelection) =>
+    <QueryClientProvider client={client}><Inspector threadId="thread" selection={selection} /></QueryClientProvider>
+  try {
+    const view = render(ui({ threadId: 'thread', tab: 'explorer', revision: pinned.revision, recordId: first.id, focusToken: 1 }))
+    await screen.findByRole('heading', { name: 'Direct pinned file' })
+    assert.equal(screen.queryByText('Unable to load Story information.'), null)
+    // Unrelated navigation must not overwrite the pinned Explorer record.
+    view.rerender(ui({ threadId: 'thread', tab: 'graph', revision: pinned.revision, recordId: second.id, focusToken: 2 }))
+    await screen.findByRole('tab', { name: 'Graph', selected: true })
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('tab', { name: 'Explorer' }))
+    await screen.findByRole('heading', { name: 'Direct pinned file' })
+    await user.click(screen.getByRole('button', { name: /text\.md/ }))
+    await screen.findByRole('heading', { name: 'Another pinned file' })
+    view.rerender(ui({ threadId: 'thread', tab: 'explorer', revision: unavailable, path: first.path, focusToken: 3 }))
+    await screen.findByText('This Story file or revision is unavailable.')
+    assert.equal(screen.queryByRole('heading', { name: 'Another pinned file' }), null)
+    await user.click(screen.getByRole('button', { name: 'Return to current revision' }))
     await screen.findByText('Unable to load Story information.')
   } finally { cleanup(); client.clear(); globalThis.fetch = original }
 })
