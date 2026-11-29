@@ -1,5 +1,0 @@
-**
-!packages/
-!packages/engine/
-!packages/engine/dist/
-!packages/engine/dist/*.js

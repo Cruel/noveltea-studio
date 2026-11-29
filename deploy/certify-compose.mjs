@@ -7,7 +7,8 @@ import { tmpdir, homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-if (process.env.NT_DOCKER_TEST !== '1') throw new Error('Set NT_DOCKER_TEST=1 to run real Compose certification.')
+const configOnly = process.argv.includes('--config-only')
+if (!configOnly && process.env.NT_DOCKER_TEST !== '1') throw new Error('Set NT_DOCKER_TEST=1 to run real Compose certification.')
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const dir = mkdtempSync(join(tmpdir(), 'studio-compose-cert-'))
 const project = 'studio-cert-' + randomBytes(5).toString('hex')
@@ -63,7 +64,7 @@ const names = ['BETTER_AUTH_SECRET', 'GITHUB_CLIENT_SECRET', 'GITLAB_CLIENT_SECR
   'POSTGRES_PASSWORD', 'STUDIO_POSTGRES_PASSWORD', 'STUDIO_CONTROLLER_PASSWORD']
 function checkConfig(pg) {
   const { services } = JSON.parse(execFileSync('docker',
-    [...base, ...(pg ? postgres.slice(0, 2) : []), '--profile', 'build', 'config', '--format', 'json'],
+    [...base, ...(pg ? postgres.slice(0, 2) : []), 'config', '--format', 'json'],
     { cwd: root, env, encoding: 'utf8' }))
   for (const [name, service] of Object.entries(services)) {
     assert.ok(!service.env_file, name + ' must not load the whole .env')
@@ -72,6 +73,15 @@ function checkConfig(pg) {
       : name === 'postgres' ? names.slice(5) : []
     for (const key of names) if (!permitted.includes(key)) assert.ok(!(key in (service.environment ?? {})), name + ' holds ' + key)
   }
+  assert.ok(!services['sandbox-image'].profiles?.length, 'Sandbox must be included in ordinary Compose builds')
+  assert.equal(services['sandbox-image'].build.target, 'sandbox')
+  assert.equal(services['sandbox-image'].network_mode, 'none')
+  assert.deepEqual(services['sandbox-image'].command, ['true'])
+  assert.ok(!services['sandbox-image'].volumes?.length)
+  assert.equal(services.controller.depends_on['sandbox-image'].condition, 'service_completed_successfully')
+  assert.equal(services.controller.depends_on['sandbox-image'].restart, true)
+  assert.equal(services.agent.depends_on.controller.restart, true)
+  assert.equal(services.controller.environment.NT_SANDBOX_IMAGE, services['sandbox-image'].image)
   assert.equal(services.agent.environment.NT_REQUIRE_SANDBOX_TOOLS, '1')
   assert.equal(services.web.environment.NT_AGENT_RPC_TOKEN, services.agent.environment.NT_AGENT_RPC_TOKEN)
   for (const name of ['web', 'agent', 'controller']) assert.equal(services[name].environment.NT_INIT_MANAGED, '1')
@@ -129,13 +139,23 @@ function checkRunning(pg) {
   if (pg) run(true, ['exec', '-T', 'controller', 'node', '--input-type=module', '-e', privilegeProbe])
 }
 
+if (configOnly) {
+  try {
+    checkConfig(false)
+    checkConfig(true)
+    console.log('SQLite and PostgreSQL Compose configuration verified (daemon not required).')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+  process.exit(0)
+}
+
 let pg = false
+let started = false
 try {
   assert.match(execFileSync('docker', ['info', '--format', '{{json .SecurityOptions}}'], { encoding: 'utf8' }), /rootless/)
   checkConfig(false)
   checkConfig(true)
-  run(false, ['--profile', 'build', 'build', 'sandbox-image', 'controller', 'agent', 'web'])
-  run(false, ['up', '--no-build', '-d', '--wait', '--wait-timeout', '120'])
+  started = true
+  run(false, ['up', '--build', '-d', '--wait', '--wait-timeout', '120'])
   checkRunning(false)
   run(false, ['up', '--no-build', '-d', '--wait', '--wait-timeout', '120'])
   run(false, ['down', '--volumes'])
@@ -152,10 +172,10 @@ try {
     execFileSync('pnpm', args, { cwd: root, env: testEnv, stdio: 'inherit' })
   console.log('SQLite and PostgreSQL Compose + full rootless Docker certification passed.')
 } finally {
-  try { run(pg, ['down', '--volumes', '--remove-orphans']) }
+  try { if (started) run(pg, ['down', '--volumes', '--remove-orphans']) }
   finally {
     // Only remove certification-owned images. Never prune shared host resources.
-    for (const image of [sandboxImage, ...['web', 'agent', 'controller', 'init'].map(role => project + '-' + role)])
+    if (started) for (const image of [sandboxImage, ...['web', 'agent', 'controller', 'init'].map(role => project + '-' + role)])
       spawnSync('docker', ['image', 'rm', image], { stdio: 'ignore' })
     rmSync(dir, { recursive: true, force: true })
   }

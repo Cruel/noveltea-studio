@@ -11,9 +11,10 @@ nor credentials.
 Build the image with the compiled engine's fixed file-tool entrypoint:
 
 ```sh
-pnpm --filter @noveltea/engine build
-docker build -f deploy/sandbox.Dockerfile -t noveltea-studio-sandbox:local .
+docker build -f deploy/Dockerfile --target sandbox -t noveltea-studio-sandbox:local .
 ```
+
+For Compose deployments, the same image is built automatically by `docker compose up -d --build`. The standalone build is only needed when running the controller outside Compose.
 
 The controller entrypoint is `pnpm --filter @noveltea/studio sandbox-controller`.
 Run it against a rootless Docker daemon with cgroup v2/systemd and an existing

@@ -3,12 +3,8 @@ services:
     image: ${NT_SANDBOX_IMAGE:-noveltea-studio-sandbox:local}
     build:
       context: .
-      dockerfile: deploy/sandbox.Dockerfile
-      args:
-        ENGINE_SOURCE: studio-init
-      additional_contexts:
-        studio-init: service:init
-    profiles: [build]
+      dockerfile: deploy/Dockerfile
+      target: sandbox
     command: ["true"]
     network_mode: none
   init:
@@ -38,6 +34,10 @@ services:
     depends_on:
       init:
         condition: service_completed_successfully
+      sandbox-image:
+        condition: service_completed_successfully
+        # The controller resolves the sandbox tag to an immutable ID at startup.
+        restart: true
     environment:
       NT_INIT_MANAGED: "1"
       STUDIO_DATA_DIR: /data
@@ -76,6 +76,8 @@ services:
         condition: service_completed_successfully
       controller:
         condition: service_healthy
+        # A replacement controller invalidates the old worker's sandbox leases.
+        restart: true
     environment:
       NT_INIT_MANAGED: "1"
       STUDIO_AUTH_MODE: oauth

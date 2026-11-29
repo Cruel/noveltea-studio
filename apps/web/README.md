@@ -81,9 +81,10 @@ From the repo root, copy `.env.example` to `.env` and set:
 - `NT_AGENT_RPC_TOKEN`: random secret (e.g. `openssl rand -hex 32`); `NT_PI_CREDENTIAL_KEY`: independent 32-byte key (e.g. `openssl rand -base64 32`). Preserve the Pi key alongside backups; losing it makes encrypted Pi credentials unrecoverable.
 
 ```sh
-docker compose --profile build build sandbox-image
 docker compose up -d --build --wait
 ```
+
+Compose builds the sandbox alongside the trusted services and waits for its one-shot initialization before starting the controller. A changed sandbox image causes the controller (and its dependent agent) to restart, so the controller resolves the new immutable image ID. The Engine and sandbox builds are independent of Web source changes; dependency installation and the Web bundle are separate cached stages.
 
 Only the web port is published (default `127.0.0.1:3000`). Put a TLS reverse proxy in front of it for remote access; preserve SSE streams and disable proxy buffering. Do not publish the internal agent or controller endpoints. The controller mounts the host rootless daemon socket; this is a **trusted** service with authority over that user's daemon, not an agent-accessible sandbox. Do not share this daemon with workloads requiring a stronger trust boundary. Use one Compose replica of each service; do not scale the worker or controller horizontally.
 
@@ -92,7 +93,6 @@ Only the web port is published (default `127.0.0.1:3000`). Put a TLS reverse pro
 Set three distinct URL-safe random passwords in the same `.env`: `POSTGRES_PASSWORD`, `STUDIO_POSTGRES_PASSWORD`, and `STUDIO_CONTROLLER_PASSWORD` (hex is recommended). Start a fresh Compose project or separately migrate existing data before switching backends; selecting the overlay does not transfer SQLite data.
 
 ```sh
-docker compose -f compose.yaml -f compose.postgres.yaml --profile build build sandbox-image
 docker compose -f compose.yaml -f compose.postgres.yaml up -d --build --wait
 ```
 
@@ -105,11 +105,12 @@ The PostgreSQL entrypoint provisions `studio_app` (non-superuser, database/schem
 - `noveltea-skills` and `sandbox-runtime`: auxiliary named volumes for the copied, validated, read-only skill inventory and the private controller token/socket. Neither is an application database or Git volume. Sandbox containers mount only their authorized Story subpath and the read-only skills volume, with no network, Git metadata or host credentials.
 - `postgres-data`: database storage only when the overlay is used.
 
-The one-shot init service runs before either application process. Managed startup checks migration history and checkpoint schemas and refuses missing or incompatible stores rather than migrating on web/agent boot. SQLite's upstream saver still performs its idempotent lazy statement/schema initialization against the already-created tables; the worker is their sole runtime owner. A lifecycle lock prevents init from replacing installed skills while the controller is active; repeated startup with unchanged schema/skills is read-only verification. Stop the whole stack before upgrading the code, native CLI or skills, then rebuild the sandbox image and restart the stack. Keep the same Compose project name to preserve data and mount identities. Back up the database(s), managed/cache volume and Pi encryption key; `docker compose down --volumes` is destructive and is only appropriate for disposable environments.
+The one-shot init service runs before either application process. Managed startup checks migration history and checkpoint schemas and refuses missing or incompatible stores rather than migrating on web/agent boot. SQLite's upstream saver still performs its idempotent lazy statement/schema initialization against the already-created tables; the worker is their sole runtime owner. A lifecycle lock prevents init from replacing installed skills while the controller is active; repeated startup with unchanged schema/skills is read-only verification. Stop the whole stack before upgrading the code, native CLI or skills, then run the same `docker compose up -d --build --wait` command; it rebuilds only invalidated layers, including the sandbox when needed. Keep the same Compose project name to preserve data and mount identities. Back up the database(s), managed/cache volume and Pi encryption key; `docker compose down --volumes` is destructive and is only appropriate for disposable environments.
 
 ### Offline deployment certification
 
 ```sh
+pnpm cert:compose --config-only # validates both Compose configurations without a daemon
 NT_DOCKER_TEST=1 pnpm cert:compose
 ```
 
