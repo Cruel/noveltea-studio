@@ -2,13 +2,15 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { JSDOM } from 'jsdom'
 import type { ThreadView } from '../src/lib/turn-service'
-import { CheckpointTimeline } from '../src/components/checkpoint-timeline'
 
 test('Checkpoint timeline opens exact revisions, forks and explicitly rewinds a historical author pause', async () => {
-  const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost' })
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost', pretendToBeVisual: true })
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
-    Node: dom.window.Node, MutationObserver: dom.window.MutationObserver, getComputedStyle: dom.window.getComputedStyle.bind(dom.window) })
+    Node: dom.window.Node, Element: dom.window.Element,
+    requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+    cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window), MutationObserver: dom.window.MutationObserver, getComputedStyle: dom.window.getComputedStyle.bind(dom.window) })
   const { render, cleanup, screen, within } = await import('@testing-library/react')
+  const { CheckpointTimeline } = await import('../src/components/checkpoint-timeline')
   const { default: userEvent } = await import('@testing-library/user-event')
   const user = userEvent.setup()
   const base = { parentCheckpointId: null, createdAt: '2026-01-01T00:00:00Z', step: 1, source: 'loop',

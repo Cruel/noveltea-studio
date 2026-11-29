@@ -14,6 +14,9 @@ export type Catalog = {
 }
 export type StoryDiff = { revision: string; base: string | null; files: { path: string; patch: string }[] }
 export type InspectorRevision = string | { draftSha: string; commitSha: string; checkpointId: string }
+export type InspectorTab = 'outline' | 'explorer' | 'graph' | 'diff' | 'timeline'
+export type InspectorSelection = { threadId: string; tab: InspectorTab; revision?: InspectorRevision; path?: string; recordId?: string; focusToken?: number }
+export type TraceHighlight = { threadId: string; paths: string[]; milestoneId?: string; pinned: boolean }
 export type Highlight = 'working' | 'staged' | 'verified'
 export type Activity = { milestoneIds: string[]; stagedPaths?: readonly string[]; verifiedPaths?: readonly string[]; revision?: string }
 export function snapshotActivity(view: ThreadView): Activity {

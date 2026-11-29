@@ -5,10 +5,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { CreateStoryRequest } from '../src/components/remote-repository-browser'
 import type { GitProvider } from '../src/lib/auth-config'
 
-const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost' })
+const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost', pretendToBeVisual: true })
 Object.assign(globalThis, {
   window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
-  Node: dom.window.Node, MutationObserver: dom.window.MutationObserver,
+  Node: dom.window.Node, Element: dom.window.Element,
+    requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+    cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window), MutationObserver: dom.window.MutationObserver,
   getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
 })
 const { render, cleanup, screen, waitFor } = await import('@testing-library/react')
@@ -29,9 +31,9 @@ function setup(hosts: GitProvider[], local = false) {
 }
 test('only enabled linked hosts are offered; managed creation submits no repository fields', async () => {
   const { user, requests, loaded } = setup(['github'])
-  assert.equal(screen.queryByRole('button', { name: 'GitLab' }), null)
-  assert.equal(screen.queryByRole('button', { name: 'Connect local Git repository' }), null)
-  assert.ok(screen.getByRole('button', { name: 'GitHub' }))
+  assert.equal(screen.queryByRole('radio', { name: 'GitLab' }), null)
+  assert.equal(screen.queryByRole('radio', { name: 'Connect local Git repository' }), null)
+  assert.ok(screen.getByRole('radio', { name: 'GitHub' }))
   await user.type(screen.getByLabelText('Title'), 'Managed Story')
   await user.click(screen.getByRole('button', { name: 'Create' }))
   assert.deepEqual(requests, [{ title: 'Managed Story', sourceKind: 'managed' }])
@@ -40,10 +42,12 @@ test('only enabled linked hosts are offered; managed creation submits no reposit
 test('remote creation switches hosts, resets repository selection and submits the chosen Story subdirectory', async () => {
   const { user, requests, loaded } = setup(['github', 'gitlab'])
   await user.type(screen.getByLabelText('Title'), 'Connected Story')
-  await user.click(screen.getByRole('button', { name: 'GitHub' }))
-  await user.click(await screen.findByRole('button', { name: 'github/story' }))
-  await user.click(screen.getByRole('button', { name: 'GitLab' }))
-  const gitlab = await screen.findByRole('button', { name: 'gitlab/story' })
+  await user.click(screen.getByRole('radio', { name: 'GitHub' }))
+  await user.click(await screen.findByRole('combobox', { name: 'Repository' }))
+  await user.click(await screen.findByRole('option', { name: 'github/story' }))
+  await user.click(screen.getByRole('radio', { name: 'GitLab' }))
+  await user.click(await screen.findByRole('combobox', { name: 'Repository' }))
+  const gitlab = await screen.findByRole('option', { name: 'gitlab/story' })
   assert.equal((screen.getByRole('button', { name: 'Create' }) as HTMLButtonElement).disabled, true)
   await user.click(gitlab)
   const subdir = screen.getByLabelText('Story subdirectory')
@@ -57,8 +61,8 @@ test('remote creation switches hosts, resets repository selection and submits th
 })
 test('local mode offers local and managed Stories without remote hosts', async () => {
   const { user, requests } = setup([], true)
-  assert.equal(screen.queryByRole('button', { name: 'GitHub' }), null)
-  await user.click(screen.getByRole('button', { name: 'Connect local Git repository' }))
+  assert.equal(screen.queryByRole('radio', { name: 'GitHub' }), null)
+  await user.click(screen.getByRole('radio', { name: 'Connect local Git repository' }))
   await user.type(screen.getByLabelText('Title'), 'Local Story')
   await user.type(screen.getByLabelText('Absolute repository path'), '/repo')
   await user.click(screen.getByRole('button', { name: 'Create' }))

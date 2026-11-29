@@ -5,7 +5,10 @@ import type { GitProvider } from '../lib/auth-config'
 import type { RemoteRepository } from '../lib/git-hosting.server'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
-import { Label } from './ui/label'
+import { Field, FieldLabel, FieldTitle } from './ui/field'
+import { RadioGroup, RadioGroupItem } from './ui/radio-group'
+import { Card, CardContent } from './ui/card'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select'
 import { Alert, AlertDescription } from './ui/alert'
 
 export type StorySource = 'managed' | 'local' | GitProvider
@@ -15,10 +18,12 @@ export function StorySourcePicker({ value, local, hosts, onChange }: {
   value: StorySource; local: boolean; hosts: GitProvider[]; onChange: (source: StorySource) => void
 }) {
   const sources: StorySource[] = ['managed', ...(local ? ['local' as const] : []), ...hosts]
-  return <fieldset className="grid gap-2"><legend>Source</legend><div className="flex flex-wrap gap-2">
-    {sources.map(source => <Button key={source} type="button" size="sm" variant={source === value ? 'default' : 'outline'}
-      aria-pressed={source === value} onClick={() => onChange(source)}>{sourceLabels[source]}</Button>)}
-  </div></fieldset>
+  return <Field><FieldTitle id="story-source-label">Source</FieldTitle><RadioGroup aria-labelledby="story-source-label" value={value}
+    onValueChange={source => { if (sources.includes(source as StorySource)) onChange(source as StorySource) }}>
+    {sources.map(source => <Field key={source} orientation="horizontal">
+      <RadioGroupItem id={'story-source-' + source} value={source} /><FieldLabel htmlFor={'story-source-' + source}>{sourceLabels[source]}</FieldLabel>
+    </Field>)}
+  </RadioGroup></Field>
 }
 
 export function RemoteRepositoryBrowser({ repositories, repositoryId, onRepository, subdir, onSubdir, loading, error }: {
@@ -26,14 +31,17 @@ export function RemoteRepositoryBrowser({ repositories, repositoryId, onReposito
   subdir: string; onSubdir: (path: string) => void; loading: boolean; error?: string
 }) {
   return <div className="grid gap-2">
-    <Label>Repository</Label>
+    <FieldTitle id="repository-label">Repository</FieldTitle>
     {loading ? <PanelSkeleton label="Loading repositories…" /> : error ? <Alert variant="destructive"><AlertDescription>{error} <a href="/accounts">Connected Git Accounts</a></AlertDescription></Alert>
-      : repositories.length ? <div role="group" aria-label="Repositories" className="grid max-h-48 gap-1 overflow-y-auto">
-        {repositories.map(repo => <Button type="button" key={repo.id} variant={repositoryId === repo.id ? 'default' : 'outline'}
-          aria-pressed={repositoryId === repo.id} className="justify-start" onClick={() => onRepository(repo.id)}>{repo.fullName}</Button>)}
-      </div> : <p>No writable repositories available. Check your connected account and app permissions.</p>}
-    <Label htmlFor="remote-story-subdir">Story subdirectory</Label>
-    <Input id="remote-story-subdir" required value={subdir} onChange={e => onSubdir(e.target.value)} placeholder="story" />
+      : repositories.length ? <Select items={repositories.map(repo => ({ value: repo.id, label: repo.fullName }))}
+        value={repositoryId || null} onValueChange={id => { if (id !== null) onRepository(id) }}>
+        <SelectTrigger className="w-full min-w-0" aria-labelledby="repository-label"><SelectValue placeholder="Choose a repository" /></SelectTrigger>
+        <SelectContent alignItemWithTrigger={false}>
+          {repositories.map(repo => <SelectItem key={repo.id} value={repo.id}>{repo.fullName}</SelectItem>)}
+        </SelectContent>
+      </Select> : <p>No writable repositories available. Check your connected account and app permissions.</p>}
+    <Field><FieldLabel htmlFor="remote-story-subdir">Story subdirectory</FieldLabel>
+      <Input id="remote-story-subdir" required value={subdir} onChange={e => onSubdir(e.target.value)} placeholder="story" /></Field>
   </div>
 }
 
@@ -64,26 +72,25 @@ export function NewStoryForm({ local, hosts, loadRepositories, onCreate, onCance
   }
   const ready = !!title.trim() && (sourceKind === 'managed' || (sourceKind === 'local' && local && !!repoPath.trim()) ||
     (!!remoteHost && hosts.includes(remoteHost) && !!storySubdir.trim() && !!repositories.data?.some(r => r.id === remoteRepoId)))
-  return <form className="editor" onSubmit={event => {
+  return <Card size="sm"><CardContent><form className="grid gap-3" onSubmit={event => {
     event.preventDefault()
     if (!ready || busy) return
     onCreate(sourceKind === 'managed' ? { title, sourceKind }
       : sourceKind === 'local' ? { title, sourceKind, repoPath, storySubdir } : { title, sourceKind, remoteRepoId, storySubdir })
   }}>
-    <h2>New Story</h2>
     <StorySourcePicker value={sourceKind} local={local} hosts={hosts} onChange={changeSource} />
-    <Label htmlFor="new-story-title">Title</Label>
-    <Input id="new-story-title" autoFocus required maxLength={200} value={title} onChange={e => setTitle(e.target.value)} />
+    <Field><FieldLabel htmlFor="new-story-title">Title</FieldLabel>
+    <Input id="new-story-title" autoFocus required maxLength={200} value={title} onChange={e => setTitle(e.target.value)} /></Field>
     {remoteHost && <RemoteRepositoryBrowser repositories={repositories.data ?? []} repositoryId={remoteRepoId}
       onRepository={setRemoteRepoId} subdir={storySubdir} onSubdir={setStorySubdir} loading={repositories.isPending}
       error={repositories.error ? 'Unable to load repositories. Reconnect your Git account if needed.' : undefined} />}
     {sourceKind === 'local' && <>
-      <Label htmlFor="local-repo-path">Absolute repository path</Label>
-      <Input id="local-repo-path" required value={repoPath} onChange={e => setRepoPath(e.target.value)} placeholder="/home/author/my-story" />
-      <Label htmlFor="local-story-subdir">Story subdirectory (optional)</Label>
-      <Input id="local-story-subdir" value={storySubdir} onChange={e => setStorySubdir(e.target.value)} placeholder="story" />
+      <Field><FieldLabel htmlFor="local-repo-path">Absolute repository path</FieldLabel>
+      <Input id="local-repo-path" required value={repoPath} onChange={e => setRepoPath(e.target.value)} placeholder="/home/author/my-story" /></Field>
+      <Field><FieldLabel htmlFor="local-story-subdir">Story subdirectory (optional)</FieldLabel>
+      <Input id="local-story-subdir" value={storySubdir} onChange={e => setStorySubdir(e.target.value)} placeholder="story" /></Field>
     </>}
     <div className="actions"><Button type="submit" disabled={busy || !ready}>{busy ? 'Saving…' : 'Create'}</Button>
       <Button type="button" variant="ghost" disabled={busy} onClick={onCancel}>Cancel</Button></div>
-  </form>
+  </form></CardContent></Card>
 }

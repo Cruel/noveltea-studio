@@ -12,6 +12,7 @@ import { archiveThread, createStory, createThread, deleteThread, getWorkspace, g
 
 import { NewStoryForm, sourceLabels, type StorySource } from './remote-repository-browser'
 import { Input } from './ui/input'
+import { Field, FieldLabel } from './ui/field'
 import { Link } from '@tanstack/react-router'
 import { createAuthClient } from 'better-auth/react'
 import { WorkspaceLayout } from './workspace-layout'
@@ -30,7 +31,7 @@ type Action = () => Promise<void>
 export function StudioWorkspace() {
   const queryClient = useQueryClient()
   const { data, error, isPending } = useQuery({ queryKey: ['workspace'], queryFn: () => getWorkspace() })
-  const [inspectorSelection, setInspectorSelection] = useState<InspectorSelection & { threadId: string }>()
+  const [inspectorSelection, setInspectorSelection] = useState<InspectorSelection>()
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [threadSettingsId, setThreadSettingsId] = useState<string | null>(null)
   const [storyId, setStoryId] = useState('')
@@ -131,7 +132,7 @@ export function StudioWorkspace() {
           {isPending && <div role="status" aria-label="Loading workspace" className="grid gap-3 p-4"><Skeleton className="h-5 w-1/2" /><Skeleton className="h-16" /></div>}
           {error && <p role="alert">{error.message}</p>}
           {actionError && !form && !deleteTarget && <p className="error" role="alert">{actionError}</p>}
-          {thread ? <ThreadChat key={thread.id} threadId={thread.id} openDiff={(revision: InspectorRevision) => setInspectorSelection({ threadId: thread.id, tab: 'diff', revision })} /> :
+          {thread ? <ThreadChat key={thread.id} threadId={thread.id} openDiff={(revision: InspectorRevision) => setInspectorSelection(previous => ({ threadId: thread.id, tab: 'diff', revision, focusToken: (previous?.focusToken ?? 0) + 1 }))} /> :
             <div className="transcript"><div className="empty"><MessageSquare size={26} /><strong>Select or create a Story</strong>
               <p>Each Thread evolves its own Story revision.</p></div></div>}
         </>} inspector={<Inspector key={thread?.id} threadId={thread?.id} selection={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} onForked={async id => { await queryClient.invalidateQueries({ queryKey: ['workspace'] }); setThreadId(id) }} />} />
@@ -145,8 +146,8 @@ export function StudioWorkspace() {
               const result = await createStory({ data: request })
               setStoryId(result.id); setThreadId('')
             })} />}
-          {form && form !== 'story' && <form className="editor" onSubmit={submit}>
-            <label>Title<Input autoFocus required maxLength={200} value={name} onChange={e => setName(e.target.value)} /></label>
+          {form && form !== 'story' && <form className="grid gap-3" onSubmit={submit}>
+            <Field><FieldLabel htmlFor="thread-title">Title</FieldLabel><Input id="thread-title" autoFocus required maxLength={200} value={name} onChange={e => setName(e.target.value)} /></Field>
             <div className="actions"><Button type="submit" disabled={busy || !name.trim()}>{busy ? 'Saving…' : form === 'rename' ? 'Save' : 'Create'}</Button>
               <Button type="button" variant="ghost" disabled={busy} onClick={() => setForm(null)}>Cancel</Button></div>
           </form>}

@@ -167,23 +167,14 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .author-card pre, .staged-diff { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
 .staged-diff { padding: 12px; font-size: 12px; overflow: auto; }
 .story-inspector-body { padding: 12px; display: flex; flex-direction: column; gap: 12px; min-width: 0; overflow: auto; }
-.story-summary { padding-bottom: 10px; border-bottom: 1px solid var(--border); }
 .story-inspector-body h3 { font-weight: 600; margin-bottom: 4px; }
-.story-record { flex-wrap: wrap; }
-.story-record > span { flex: 1; }
 .story-revision { padding: 8px 12px; }
-.highlight { border-radius: 4px; padding: 2px 5px; }
-.highlight.working { color: var(--working); background: var(--working-bg); }
-.highlight.staged { color: var(--staged); background: var(--staged-bg); }
-.highlight.verified { color: var(--verified); background: var(--verified-bg); }
 .story-file-tree { list-style: none; padding-left: 12px; }
-.story-file-tree summary, .story-inspector-body summary { cursor: pointer; overflow-wrap: anywhere; }
 .story-reader pre, .story-patch { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--muted); border-radius: 4px; padding: 10px; font-size: 12px; }
 .story-patch span { display: block; white-space: pre-wrap; }
 .diff-added { color: var(--diff-added); background: var(--diff-added-bg); }
 .diff-removed { color: var(--diff-removed); background: var(--diff-removed-bg); }
 .diff-hunk { color: var(--primary); }
-.story-inspector-body select { background: var(--muted); max-width: 100%; padding: 4px; }
 .markdown-source { overflow-wrap: anywhere; }
 .markdown-source h1 { font-size: 20px; font-weight: 650; margin: 12px 0; }
 .markdown-source h2 { font-size: 17px; font-weight: 600; margin: 10px 0; }
@@ -194,7 +185,3 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .story-split-patch { background: var(--muted); font: 12px/1.5 monospace; overflow-wrap: anywhere; }
 .split-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .split-row > span, .split-header { white-space: pre-wrap; padding: 0 4px; }
-
-.checkpoint-entry { padding: .75rem 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
-.checkpoint-entry .actions { flex-wrap: wrap; margin-top: .4rem; }
-.checkpoint-dialog { margin: 8px 0 0; overflow-wrap: anywhere; }
