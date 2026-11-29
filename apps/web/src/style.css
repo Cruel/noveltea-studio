@@ -150,22 +150,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .composer, .chat-header, .inspector-bar { flex-shrink: 0; }
 .chat-header > div:first-child { min-width: 0; overflow-wrap: anywhere; }
 .composer { display: grid; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); }
-.composer textarea { resize: vertical; min-height: 76px; width: 100%; padding: 8px; border-radius: 5px; background: var(--muted); color: var(--foreground); }
-.composer select { background: var(--muted); border-radius: 4px; padding: 4px; }
-.composer .connection { margin-left: auto; }
-.turn-activity { display: grid; gap: 4px; padding: 10px 16px; background: var(--muted); font-size: 12px; }
-.activity-feedback { font-size: 12px; overflow-wrap: anywhere; }
-.activity-feedback summary { cursor: pointer; font-weight: 500; }
-.activity-feedback p { margin: 4px 0 4px 12px; }
-.author-card { display: grid; gap: 8px; padding: 12px; background: var(--muted); border-radius: 6px; overflow-wrap: anywhere; }
-.author-card form, .prompt-fields, .author-card fieldset, .author-card label:not(.prompt-option) { display: grid; gap: 8px; min-width: 0; }
-.author-card h3, .author-card legend { font-weight: 600; }
-.author-card fieldset, .author-card .decision { padding: 8px 0; border-top: 1px solid var(--border); }
-.prompt-option { display: flex; align-items: baseline; gap: 8px; }
-.recommended { display: inline-flex; gap: 4px; align-items: center; color: var(--warning); font-size: 12px; }
-.author-card textarea, .author-card input[type=number] { background: var(--background); padding: 6px; border-radius: 4px; width: 100%; }
-.author-card pre, .staged-diff { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
-.staged-diff { padding: 12px; font-size: 12px; overflow: auto; }
+.staged-diff { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; padding: 12px; font-size: 12px; overflow: auto; }
 .story-inspector-body { padding: 12px; display: flex; flex-direction: column; gap: 12px; min-width: 0; overflow: auto; }
 .story-inspector-body h3 { font-weight: 600; margin-bottom: 4px; }
 .story-revision { padding: 8px 12px; }

@@ -3,7 +3,7 @@ import { getThreadView } from './turn-client'
 
 export type ConnectionState = 'connecting' | 'live' | 'reconnecting' | 'unauthorized'
 export type ThreadEventHandlers = {
-  onSnapshot?: (view: ThreadView) => void
+  onSnapshot?: (view: ThreadView, needsRefresh?: boolean) => void
   onProgress?: (event: ServiceEvent) => void
   onConnection?: (state: ConnectionState) => void
 }
@@ -12,10 +12,37 @@ type SharedChannel = {
   listeners: Set<ThreadEventHandlers>
   state: ConnectionState
   lastSnapshot?: ThreadView
+  needsRefresh?: boolean
   close: () => void
 }
 
 const channels = new Map<string, SharedChannel>()
+/** The execution owner's version is authoritative for overlapping HTTP and SSE.
+ * A new worker epoch is accepted only at a new SSE snapshot boundary. */
+export function viewIsBehind(view: ThreadView, current: ThreadView) {
+  return !!current.traceVersion && (!view.traceVersion ||
+    view.traceVersion.epoch !== current.traceVersion.epoch ||
+    view.traceVersion.sequence < current.traceVersion.sequence)
+}
+export function applyTraceProgress(view: ThreadView, event: ServiceEvent): ThreadView {
+  if (!event.traceVersion) return view
+  if (view.traceVersion && (view.traceVersion.epoch !== event.traceVersion.epoch ||
+    view.traceVersion.sequence >= event.traceVersion.sequence)) return view
+  return { ...view, traceVersion: event.traceVersion,
+    // Keep a just-settled segment visible until a durable transcript containing
+    // its summary arrives; a start replaces it with a distinct segment.
+    activeTrace: event.activeTrace ?? view.activeTrace,
+    busy: event.type === 'turn_started' ? true : view.busy }
+}
+export function reconcileThreadFetch(threadId: string, view: ThreadView): ThreadView {
+  const channel = channels.get(threadId)
+  if (!channel) return view
+  const current = channel.lastSnapshot
+  if (channel.state === 'live' && current && viewIsBehind(view, current)) return current
+  channel.lastSnapshot = view
+  channel.needsRefresh = false
+  return view
+}
 const STALL_MS = 45_000 // Server sends a visible heartbeat every 15 seconds.
 const CATCH_UP_MS = 2500
 const MAX_RETRY_MS = 10_000
@@ -54,6 +81,7 @@ function createChannel(threadId: string): SharedChannel {
   }
   function snapshot(view: ThreadView) {
     channel.lastSnapshot = view
+    channel.needsRefresh = false
     for (const listener of channel.listeners) listener.onSnapshot?.(view)
   }
   function stopPolling() {
@@ -116,6 +144,7 @@ function createChannel(threadId: string): SharedChannel {
       const decoder = new TextDecoder()
       let pending = ''
       let receivedSnapshot = false
+      let streamVersion: ThreadView['traceVersion']
       try {
         while (!controller.signal.aborted && !stopped) {
           const { value, done } = await reader.read()
@@ -132,6 +161,7 @@ function createChannel(threadId: string): SharedChannel {
             if (name === 'snapshot') {
               const view = JSON.parse(data) as ThreadView
               receivedSnapshot = true
+              streamVersion = view.traceVersion
               retryMs = 1000
               pollMs = CATCH_UP_MS
               stopPolling()
@@ -141,8 +171,13 @@ function createChannel(threadId: string): SharedChannel {
             } else if (receivedSnapshot && name === 'progress') {
               const event = JSON.parse(data) as ServiceEvent
               if (event.threadId !== threadId) continue
-              // Do not hand late subscribers an older snapshot after progress.
-              channel.lastSnapshot = undefined
+              const previous = channel.lastSnapshot
+              if (event.traceVersion && streamVersion &&
+                  (event.traceVersion.epoch !== streamVersion.epoch ||
+                   event.traceVersion.sequence <= streamVersion.sequence)) continue
+              if (event.traceVersion) streamVersion = event.traceVersion
+              if (threadEventRefreshesView(event)) channel.needsRefresh = true
+              if (previous) channel.lastSnapshot = applyTraceProgress(previous, event)
               for (const listener of channel.listeners) listener.onProgress?.(event)
               resetStall(controller)
             } else if (receivedSnapshot && name === 'heartbeat') resetStall(controller)
@@ -179,7 +214,7 @@ export function subscribeThreadEvents(threadId: string, handlers: ThreadEventHan
   }
   channel.listeners.add(handlers)
   handlers.onConnection?.(channel.state)
-  if (channel.lastSnapshot) handlers.onSnapshot?.(channel.lastSnapshot)
+  if (channel.lastSnapshot) handlers.onSnapshot?.(channel.lastSnapshot, channel.needsRefresh)
   return () => {
     channel.listeners.delete(handlers)
     if (!channel.listeners.size) {

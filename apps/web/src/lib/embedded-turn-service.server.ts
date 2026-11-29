@@ -10,6 +10,7 @@ import { budgetSchema } from './settings'
 import { isBudgetIncrease } from './budget-increase'
 import { summarizeAuthorResponse } from './author-response-summary'
 import { StudioClientError } from './session.server'
+import { newTrace, projectTrace, settleTrace, interruptedTrace, readTrace, type TurnTrace } from './turn-trace'
 import type { ForkRequest, ResumeRequest, ServiceEvent, StartRequest, TurnService } from './turn-service'
 
 const keyOf = (key: ThreadKey) => JSON.stringify([key.ownerId, key.threadId])
@@ -19,6 +20,10 @@ const messageId = (key: ThreadKey, checkpointId: string, status: string) =>
 export class EmbeddedTurnService implements TurnService {
   readonly inspector: StoryInspectorService
   private readonly engine: StoryEngine<KyselySteeringStore>
+  private readonly traces = new Map<string, TurnTrace>()
+  private readonly pendingUsage = new Map<string, TurnTrace['usage']>()
+  private readonly versions = new Map<string, number>()
+  private readonly epoch = randomUUID()
   private readonly running = new Set<string>()
   private readonly lifecycle = new Set<string>()
   private readonly listeners = new Map<string, Set<(event: ServiceEvent) => void>>()
@@ -40,7 +45,19 @@ export class EmbeddedTurnService implements TurnService {
   }
 
   private emit(event: ServiceEvent) {
-    for (const listener of this.listeners.get(keyOf(event)) ?? []) {
+    const id = keyOf(event)
+    if (event.type === 'turn_started') {
+      this.traces.set(id, newTrace(randomUUID(), event.kind, this.pendingUsage.get(id)))
+      this.pendingUsage.delete(id)
+    }
+    else if (event.type !== 'thread_changed' && event.type !== 'steering_changed') {
+      const trace = this.traces.get(id)
+      if (trace) this.traces.set(id, projectTrace(trace, event))
+    }
+    const sequence = (this.versions.get(id) ?? 0) + 1
+    this.versions.set(id, sequence)
+    event = { ...event, activeTrace: this.traces.get(id) ?? null, traceVersion: { epoch: this.epoch, sequence } }
+    for (const listener of this.listeners.get(id) ?? []) {
       try { listener(event) } catch { /* Disconnecting clients never interrupt a Turn. */ }
     }
   }
@@ -67,14 +84,22 @@ export class EmbeddedTurnService implements TurnService {
     this.changed(key)
   }
 
-  private async summarize(key: ThreadKey, inspection: ThreadInspection | null) {
+  private async summarize(key: ThreadKey, inspection: ThreadInspection | null, crash = false) {
     if (!inspection?.checkpointId || inspection.status === 'active') return
     const { checkpointId, status, commitSha, usage } = inspection
+    const id = keyOf(key)
+    const active = this.traces.get(id)
+    const trace = active ? settleTrace(active, inspection) : crash ? interruptedTrace(messageId(key, checkpointId, status), inspection) : undefined
+    const primary = messageId(key, checkpointId, status)
+    const existing = active ? (await this.store.listMessages(key.ownerId, key.threadId)).find(m => m.id === primary) : undefined
+    const summaryId = active && existing && readTrace(existing.payloadJson)?.id !== active.id
+      ? messageId(key, checkpointId, status + ':' + active.id) : primary
     await this.store.appendSummary(key.ownerId, {
-      id: messageId(key, checkpointId, status), threadId: key.threadId, kind: 'turn_summary',
+      id: summaryId, threadId: key.threadId, kind: 'turn_summary',
       body: 'Turn ' + status + (status === 'completed' ? ' · ' + commitSha.slice(0, 8) : ''),
-      payloadJson: JSON.stringify({ status, usage, rescueRef: inspection.rescueRef }), commitSha,
+      payloadJson: JSON.stringify({ status, usage, rescueRef: inspection.rescueRef, ...(trace ? { trace } : {}) }), commitSha,
     })
+    if (active && this.traces.get(id) === active) this.traces.delete(id)
   }
 
   private async launch(key: ThreadKey, prepare: () => Promise<() => Promise<unknown>>) {
@@ -94,6 +119,7 @@ export class EmbeddedTurnService implements TurnService {
             await this.summarize(key, await this.engine.inspectThread({ ...key, historyLimit: 1 }))
           } finally {
             this.running.delete(id)
+            this.pendingUsage.delete(id)
             this.changed(key)
           }
         }
@@ -158,6 +184,7 @@ export class EmbeddedTurnService implements TurnService {
       if (previous.checkpointId !== thread.forkedFromCheckpointId) await this.summarize(key, previous)
       if (input.rewind) await this.append(key, 'system_notice', 'Rewind to checkpoint ' + input.checkpointId, { checkpointId: input.checkpointId })
       if (response) await this.append(key, 'author_response', summarizeAuthorResponse(selected.pendingAuthorPrompt, response), response)
+      this.pendingUsage.set(keyOf(key), selected.usage)
       return () => this.engine.resumeTurn({ ...input, response })
     })
   }
@@ -176,7 +203,7 @@ export class EmbeddedTurnService implements TurnService {
   }
 
   async cancelTurn(key: ThreadKey) {
-    await this.store.getThread(key.ownerId, key.threadId)
+    const thread = await this.store.getThread(key.ownerId, key.threadId)
     if (this.running.has(keyOf(key))) {
       const accepted = await this.engine.cancelTurn(key)
       if (accepted) this.changed(key)
@@ -184,7 +211,11 @@ export class EmbeddedTurnService implements TurnService {
     }
     const view = await this.engine.inspectThread({ ...key, historyLimit: 1 })
     if (!view || !['paused', 'interrupted'].includes(view.status)) return false
-    await this.launch(key, async () => () => this.engine.cancelTurn(key))
+    await this.launch(key, async () => {
+      if (view.checkpointId !== thread.forkedFromCheckpointId) await this.summarize(key, view)
+      this.pendingUsage.set(keyOf(key), view.usage)
+      return () => this.engine.cancelTurn(key)
+    })
     return true
   }
 
@@ -199,7 +230,7 @@ export class EmbeddedTurnService implements TurnService {
       if (inspection?.status === 'interrupted') {
         const { storyRoot, thread } = await this.repos.resolveThread(ownerId, threadId)
         await this.engine.recoverInterruptedThread({ ...key, storyRoot, branchName: thread.branchName })
-        await this.summarize(key, inspection)
+        await this.summarize(key, inspection, true)
       }
     }
   }
@@ -211,12 +242,21 @@ export class EmbeddedTurnService implements TurnService {
 
   async inspectThread(key: ThreadKey, includeHistory = false) {
     const thread = await this.store.getThread(key.ownerId, key.threadId)
-    const busy = this.running.has(keyOf(key))
+    const id = keyOf(key)
+    let sequence = this.versions.get(id) ?? 0
+    const busy = this.running.has(id)
+    let activeTrace = this.traces.get(id) ?? null
     const inspection = await this.engine.inspectThread({ ...key, historyLimit: includeHistory ? undefined : 1 })
-    if (!busy && inspection?.checkpointId && inspection.checkpointId !== thread.forkedFromCheckpointId) {
-      const id = messageId(key, inspection.checkpointId, inspection.status)
-      if (!(await this.store.listMessages(key.ownerId, key.threadId)).some(message => message.id === id)) {
-        await this.summarize(key, inspection)
+    if (!busy && !this.running.has(id) && sequence === (this.versions.get(id) ?? 0) && inspection?.checkpointId && inspection.checkpointId !== thread.forkedFromCheckpointId) {
+      const summaryId = messageId(key, inspection.checkpointId, inspection.status)
+      if (activeTrace || !(await this.store.listMessages(key.ownerId, key.threadId)).some(message => message.id === summaryId)) {
+        if (!this.running.has(id) && sequence === (this.versions.get(id) ?? 0))
+          await this.summarize(key, inspection, inspection.status === 'interrupted' && !activeTrace)
+        if (activeTrace && !this.traces.has(id)) {
+          this.changed(key)
+          sequence = this.versions.get(id) ?? 0
+          activeTrace = null
+        }
       }
     }
     // Steering rows are themselves durable chat entries. Do not dual-write a message
@@ -232,7 +272,7 @@ export class EmbeddedTurnService implements TurnService {
         payloadJson: JSON.stringify({ status: row.status, awaitingSettlement: row.deliveryId !== null }),
       }))].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
     return { inspection, messages: transcript, ...(thread.parentThreadId ? { ancestry: { parentThreadId: thread.parentThreadId, checkpointId: thread.forkedFromCheckpointId, commitSha: thread.forkedFromCommitSha } } : {}),
-      defaultMode: z.enum(['collaborative', 'autonomous']).parse(thread.defaultMode), busy }
+      defaultMode: z.enum(['collaborative', 'autonomous']).parse(thread.defaultMode), busy, activeTrace, traceVersion: { epoch: this.epoch, sequence } }
   }
 
   private async withLifecycle<T>(key: ThreadKey, mutate: () => Promise<T>): Promise<T> {
@@ -278,6 +318,7 @@ export class EmbeddedTurnService implements TurnService {
       await this.repos.removeThreadWorktree(key.ownerId, key.threadId)
       await this.engine.deleteThreadCheckpoints(key)
       await this.store.deleteThread(key.ownerId, key.threadId)
+      this.traces.delete(keyOf(key))
     })
   }
 

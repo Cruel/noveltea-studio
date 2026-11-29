@@ -9,6 +9,8 @@ import { createServer } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium, type Request as BrowserRequest } from 'playwright'
 import Database from 'better-sqlite3'
+import { newTrace, projectTrace } from '../src/lib/turn-trace'
+import type { TurnEvent } from '@noveltea/engine'
 
 async function freePort() {
   const server = createServer()
@@ -163,7 +165,8 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.getByLabel('Author prompt').fill('Collaborative prompt')
     await page.getByRole('button', { name: 'Send', exact: true }).click()
     await page.getByText('Collaborative prompt', { exact: true }).waitFor()
-    await page.getByLabel('Creative mode').selectOption('autonomous')
+    await page.getByRole('combobox', { name: 'Creative mode' }).click()
+    await page.getByRole('option', { name: 'Autonomous' }).click()
     await page.getByLabel('Author prompt').fill('Autonomous prompt')
     await page.getByRole('button', { name: 'Send', exact: true }).click()
     await page.getByText('Autonomous prompt', { exact: true }).waitFor()
@@ -172,13 +175,17 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
       { objective: 'Autonomous prompt', mode: 'autonomous' },
     ])
     const beforeReconnect = streamConnections
-    snapshot = { ...snapshot, busy: true, inspection: {
+    const traceKey = { ownerId: 'local-admin', threadId }
+    let liveTrace = newTrace('browser-live', 'start')
+    liveTrace = projectTrace(liveTrace, { ...traceKey, type: 'unit_dispatched', unit: { objective: 'Live work', draftStep: 'step', skills: [] }, plan: [] })
+    liveTrace = projectTrace(liveTrace, { ...traceKey, type: 'review_completed', reviewRound: 2, feedback: [] })
+    snapshot = { ...snapshot, activeTrace: liveTrace, busy: true, inspection: {
       status: 'active', activeNodes: ['author_unit'], activeUnits: [{ objective: 'Live work' }],
       reviewRound: 2, usage: { calls: 4, tokens: 52, costUsd: 0.04 },
     } }
     await page.getByText('Turn running', { exact: true }).waitFor()
     await page.getByText('Work unit: Live work', { exact: true }).waitFor()
-    await page.getByText('Review round 2', { exact: true }).waitFor()
+    await page.getByText('Editorial review: Pass · Round 2', { exact: true }).waitFor()
     // The GET refetch can render the new snapshot before the SSE reconnect.
     for (let i = 0; i < 100 && streamConnections <= beforeReconnect; i++) await delay(50)
     assert.ok(streamConnections > beforeReconnect, 'Expected SSE reconnect')
@@ -191,7 +198,7 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     // staged Diff tab jump, and checkpoint-bound PATCH request.
     const baseSha = 'a'.repeat(40)
     const draftSha = 'b'.repeat(40)
-    snapshot = { ...snapshot, busy: false, inspection: {
+    snapshot = { ...snapshot, activeTrace: null, busy: false, inspection: {
       status: 'paused', checkpointId: 'foundation-checkpoint', commitSha: baseSha, draftSha,
       activeNodes: [], activeUnits: [], usage: { calls: 4, tokens: 52, costUsd: 0.04, elapsedMs: 100 },
       pendingAuthorPrompt: { kind: 'foundation_approval', summary: 'Approve Creative Direction',
@@ -211,13 +218,13 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.setViewportSize({ width: 390, height: 844 })
     await page.getByRole('tab', { name: 'Chat', exact: true }).waitFor()
     const approval = page.getByRole('checkbox', { name: /Balanced pacing/ })
-    await approval.check()
+    await approval.click()
     await page.getByRole('button', { name: /Inspect staged diff/ }).click()
     await page.getByRole('tab', { name: 'Inspector', exact: true, selected: true }).waitFor()
     await page.getByRole('tab', { name: 'Diff', selected: true }).waitFor()
     await page.getByText('+Balanced pacing', { exact: true }).waitFor()
     await page.getByRole('tab', { name: 'Chat', exact: true }).click()
-    assert.equal(await approval.isChecked(), true)
+    assert.equal(await approval.getAttribute('aria-checked') === 'true', true)
     // A stale approval must never silently become a generic historical diff.
     stagedRevision = 'c'.repeat(40)
     await page.getByRole('button', { name: /Inspect staged diff/ }).click()
@@ -225,7 +232,7 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     assert.equal(await page.getByText('+Balanced pacing', { exact: true }).count(), 0)
     await page.getByRole('button', { name: 'Return to current revision' }).click()
     await page.getByRole('tab', { name: 'Chat', exact: true }).click()
-    assert.equal(await approval.isChecked(), true)
+    assert.equal(await approval.getAttribute('aria-checked') === 'true', true)
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.getByRole('button', { name: 'Approve selected decisions' }).click()
     await page.getByRole('heading', { name: 'Foundation approval' }).waitFor({ state: 'detached' })
@@ -474,10 +481,12 @@ initial_knowledge: []
     await inspector.getByRole('tab', { name: 'Outline' }).click()
     await page.getByText('Live', { exact: true }).waitFor()
     const idleView = await page.evaluate(async id => (await fetch('/api/threads/' + id + '/turn')).json(), inspected.id)
+    let progressTrace = newTrace('injected-live', 'start')
+    const progressVersion = { ...idleView.traceVersion, sequence: idleView.traceVersion.sequence + 1 }
     await page.evaluate(({ id, view }) => {
       const emit = (window as unknown as { emitTestSnapshot: (id: string, payload: unknown) => void }).emitTestSnapshot
       emit(id, { ...view, busy: true })
-    }, { id: inspected.id, view: idleView })
+    }, { id: inspected.id, view: { ...idleView, activeTrace: progressTrace, traceVersion: progressVersion } })
     await page.getByText('Turn running', { exact: true }).waitFor()
     const unexpectedRequests: string[] = []
     const recordRequest = (request: BrowserRequest) => {
@@ -485,17 +494,23 @@ initial_knowledge: []
     }
     page.on('request', recordRequest)
     try {
-      await page.evaluate(id => {
+      const key = { threadId: inspected.id, ownerId: 'local-admin' }
+      const usage = { calls: 2, tokens: 73, costUsd: 0.04, elapsedMs: 100 }
+      const events: TurnEvent[] = [
+        { ...key, type: 'node_started', node: 'independent_review', lens: 'continuity' },
+        { ...key, type: 'review_completed', reviewRound: 3, feedback: [] },
+        { ...key, type: 'usage_updated', delta: usage, total: usage },
+      ]
+      const frames = events.map((event, i) => {
+        progressTrace = projectTrace(progressTrace, event)
+        return { ...event, activeTrace: progressTrace, traceVersion: { ...progressVersion, sequence: progressVersion.sequence + i + 1 } }
+      })
+      await page.evaluate(({ id, frames }) => {
         const emit = (window as unknown as { emitTestProgress: (id: string, payload: unknown) => void }).emitTestProgress
-        const key = { threadId: id, ownerId: 'local-admin' }
-        const usage = { calls: 2, tokens: 73, costUsd: 0.04, elapsedMs: 100 }
-        emit(id, { ...key, type: 'node_started', node: 'independent_review', lens: 'continuity' })
-        emit(id, { ...key, type: 'review_completed', reviewRound: 3, feedback: [] })
-        emit(id, { ...key, type: 'usage_updated', delta: usage, total: usage })
-        emit(id, { ...key, type: 'usage_updated', delta: usage, total: usage })
-      }, inspected.id)
+        for (const frame of [...frames, frames.at(-1)]) emit(id, frame)
+      }, { id: inspected.id, frames })
       await page.getByText('independent review · continuity', { exact: true }).waitFor()
-      await page.getByText('Review round 3', { exact: true }).waitFor()
+      await page.getByText('Editorial review: Pass · Round 3', { exact: true }).waitFor()
       await page.getByText(/2 calls · 73 tokens/).waitFor()
       await delay(3100)
       assert.deepEqual(unexpectedRequests, [], 'Healthy SSE transient progress must not issue Chat or Inspector requests')

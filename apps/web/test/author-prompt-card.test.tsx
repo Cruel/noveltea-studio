@@ -29,11 +29,11 @@ test('Author interaction cards render and submit only permitted responses', asyn
     ] })
     assert.ok(screen.getByText('Recommended'))
     assert.ok(button('Submit answers').disabled)
-    await user.click(screen.getByLabelText(/Mystery/))
-    await user.click(screen.getByLabelText('Delegate remaining questions'))
+    await user.click(screen.getByRole('radio', { name: 'Mystery' }))
+    await user.click(screen.getByRole('checkbox', { name: 'Delegate remaining questions' }))
     assert.ok(button('Submit answers').disabled)
     await user.type(screen.getByLabelText('Setting? — your answer'), 'Harbor')
-    await user.click(screen.getAllByLabelText('Decide for me')[0]!)
+    await user.click(screen.getAllByRole('radio', { name: 'Decide for me' })[0]!)
     await user.click(button('Submit answers'))
     assert.deepEqual(submissions.pop(), { kind: 'question_set', answers: [
       { kind: 'option', questionId: 'genre', optionId: 'm' }, { kind: 'free_text', questionId: 'setting', text: 'Harbor' }, { kind: 'delegate', questionId: 'tone' },

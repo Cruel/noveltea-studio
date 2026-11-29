@@ -7,7 +7,7 @@ import { ThreadChat } from './thread-chat'
 import { Button } from './ui/button'
 import { SettingsOverlay } from './settings-panel'
 import { Inspector, type InspectorSelection } from './story-inspector'
-import type { InspectorRevision } from '../lib/story-inspector'
+import type { InspectorRevision, TraceHighlight } from '../lib/story-inspector'
 import { archiveThread, createStory, createThread, deleteThread, getWorkspace, getRemoteRepositories, renameThread } from '../lib/studio.functions'
 
 import { NewStoryForm, sourceLabels, type StorySource } from './remote-repository-browser'
@@ -32,6 +32,7 @@ export function StudioWorkspace() {
   const queryClient = useQueryClient()
   const { data, error, isPending } = useQuery({ queryKey: ['workspace'], queryFn: () => getWorkspace() })
   const [inspectorSelection, setInspectorSelection] = useState<InspectorSelection>()
+  const [traceHighlight, setTraceHighlight] = useState<TraceHighlight | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [threadSettingsId, setThreadSettingsId] = useState<string | null>(null)
   const [storyId, setStoryId] = useState('')
@@ -45,6 +46,7 @@ export function StudioWorkspace() {
   const story = data?.stories.find(s => s.id === storyId) ?? data?.stories[0]
   const threads = data?.threads.filter(t => t.storyId === story?.id) ?? []
   const thread = threads.find(t => t.id === threadId) ?? threads[0]
+  useEffect(() => { setTraceHighlight(null) }, [thread?.id])
   // Observe the existing ThreadChat query without issuing another request.
   const threadView = useQuery({ queryKey: ['thread', thread?.id], enabled: false,
     queryFn: ({ signal }) => getThreadView(thread!.id, false, signal) }).data
@@ -132,10 +134,12 @@ export function StudioWorkspace() {
           {isPending && <div role="status" aria-label="Loading workspace" className="grid gap-3 p-4"><Skeleton className="h-5 w-1/2" /><Skeleton className="h-16" /></div>}
           {error && <p role="alert">{error.message}</p>}
           {actionError && !form && !deleteTarget && <p className="error" role="alert">{actionError}</p>}
-          {thread ? <ThreadChat key={thread.id} threadId={thread.id} openDiff={(revision: InspectorRevision) => setInspectorSelection(previous => ({ threadId: thread.id, tab: 'diff', revision, focusToken: (previous?.focusToken ?? 0) + 1 }))} /> :
+          {thread ? <ThreadChat key={thread.id} threadId={thread.id} graphAvailable={false}
+            onHighlight={setTraceHighlight}
+            onNavigate={selection => setInspectorSelection(previous => ({ ...selection, focusToken: (previous?.focusToken ?? 0) + 1 }))} openDiff={(revision: InspectorRevision) => setInspectorSelection(previous => ({ threadId: thread.id, tab: 'diff', revision, focusToken: (previous?.focusToken ?? 0) + 1 }))} /> :
             <div className="transcript"><div className="empty"><MessageSquare size={26} /><strong>Select or create a Story</strong>
               <p>Each Thread evolves its own Story revision.</p></div></div>}
-        </>} inspector={<Inspector key={thread?.id} threadId={thread?.id} selection={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} onForked={async id => { await queryClient.invalidateQueries({ queryKey: ['workspace'] }); setThreadId(id) }} />} />
+        </>} inspector={<Inspector key={thread?.id} threadId={thread?.id} traceHighlight={traceHighlight?.threadId === thread?.id ? traceHighlight ?? undefined : undefined} selection={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} onForked={async id => { await queryClient.invalidateQueries({ queryKey: ['workspace'] }); setThreadId(id) }} />} />
     <Dialog open={!!form} onOpenChange={open => { if (!open && !busy) setForm(null) }}>
       <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg" showCloseButton={!busy}>
         <DialogTitle>{form === 'story' ? 'New Story' : form === 'thread' ? 'New Thread' : 'Rename Thread'}</DialogTitle>

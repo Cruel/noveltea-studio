@@ -1,4 +1,5 @@
 import type { ResumeTurnInput, Steering, ThreadInspection, ThreadKey, TurnEvent, TurnBudget } from '@noveltea/engine'
+import type { TurnTrace, TraceVersion } from './turn-trace'
 import type { StoryDiff } from './story-inspector'
 import type { ThreadMessages } from '../db/studio-db'
 
@@ -12,8 +13,10 @@ export type ThreadView = {
   messages: ThreadMessages[]
   defaultMode: CreativeMode
   busy: boolean
+  activeTrace?: TurnTrace | null
+  traceVersion?: TraceVersion
 }
-export type ServiceEvent = TurnEvent | (ThreadKey & { type: 'thread_changed' | 'steering_changed' })
+export type ServiceEvent = (TurnEvent | (ThreadKey & ({ type: 'thread_changed' } | { type: 'steering_changed' }))) & { activeTrace?: TurnTrace | null; traceVersion?: TraceVersion }
 
 /** Transport-neutral boundary; no graph, Git path or checkpoint saver leaks to routes. */
 export interface TurnService {

@@ -22,6 +22,7 @@ import { PiVault } from '../src/lib/pi-credentials.server'
 import { PublicationService } from '../src/lib/publication.server'
 import { GitHosting } from '../src/lib/git-hosting.server'
 import { workerFixture } from './worker-fixture'
+import { newTrace, projectTrace, readTrace } from '../src/lib/turn-trace'
 import type { TurnService, ThreadView, ServiceEvent } from '../src/lib/turn-service'
 
 const record = (type: string, name: string, fields: string, body: string) =>
@@ -182,6 +183,9 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     const mid = await connect()
     assert.equal(mid.view.busy, true)
     assert.equal(mid.view.inspection?.status, 'active')
+    assert.ok(mid.view.activeTrace?.steps.some(step => step.kind === 'node'))
+    assert.equal(mid.view.activeTrace?.id, events.find(event => event.type === 'turn_started')?.activeTrace?.id)
+    assert.equal((await inspect()).activeTrace?.id, mid.view.activeTrace?.id)
     assert.deepEqual(mid.view.messages.map(m => m.body), ['Fix the harbor typo'])
     await mid.reader.cancel()
     await plannerReady
@@ -199,16 +203,30 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     while (events.filter(event => event.type === 'steering_changed').length < 2) {
       events.push((await readFrame(first.reader)).data)
     }
+    const appendSummary = store.appendSummary.bind(store)
+    let failedSummary = false
+    store.appendSummary = async (...args: Parameters<typeof store.appendSummary>) => {
+      if (!failedSummary) { failedSummary = true; throw new Error('Injected summary write failure') }
+      return appendSummary(...args)
+    }
     releaseSteeringPlanner()
     while (!events.some(event => event.type === 'turn_settled')) {
       events.push((await readFrame(first.reader)).data)
     }
     let view = await inspect()
     while (view.busy) { await delay(10); view = await inspect() }
+    store.appendSummary = appendSummary
+    assert.equal(failedSummary, true)
     assert.equal(view.inspection?.status, 'completed', JSON.stringify(view.messages))
     assert.equal(view.inspection?.mode, 'collaborative')
     assert.equal(view.inspection?.usage.tokens, 35)
     assert.deepEqual(view.messages.map(m => m.kind), ['author_prompt', 'steering', 'turn_summary'])
+    assert.equal(view.activeTrace, null)
+    const firstTrace = readTrace(view.messages[2]!.payloadJson)
+    assert.equal(firstTrace?.id, mid.view.activeTrace?.id)
+    assert.equal(firstTrace?.status, 'completed')
+    assert.equal(firstTrace?.usage.tokens, 35)
+    assert.ok(firstTrace?.steps.some(step => step.kind === 'checkpoint'))
     assert.equal(view.messages[2]?.commitSha, git(thread.worktreePath, 'rev-parse', 'HEAD'))
     assert.equal(git(thread.worktreePath, 'status', '--porcelain'), '')
     assert.equal(git(source, 'rev-parse', 'HEAD'), base)
@@ -233,6 +251,7 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     do { await delay(10); view = await inspect() } while (view.busy)
     assert.equal(view.inspection?.mode, 'autonomous')
     assert.deepEqual(view.messages.map(m => m.kind), ['author_prompt', 'steering', 'turn_summary', 'author_prompt', 'turn_summary'])
+    assert.notEqual(readTrace(view.messages.at(-1)!.payloadJson)?.id, firstTrace?.id)
     assert.equal(calls, 6)
     assert.equal(view.inspection?.status, 'completed')
     assert.deepEqual((await inspect()).messages, view.messages)
@@ -247,6 +266,8 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     assert.equal(view.inspection?.pendingAuthorPrompt?.kind, 'question_set')
     assert.equal(view.messages.at(-1)?.body, 'Turn paused')
     const paused = view
+    const pausedTrace = readTrace(paused.messages.at(-1)!.payloadJson)
+    assert.equal(pausedTrace?.status, 'paused')
     saver.db.close()
     saver = SqliteSaver.fromConnString(join(root, 'checkpoints.sqlite'))
     service = createService()
@@ -261,6 +282,8 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     do { await delay(10); view = await inspect() } while (view.busy)
     assert.equal(view.inspection?.status, 'completed')
     assert.equal(calls, 8)
+    assert.equal(readTrace(view.messages.at(-1)!.payloadJson)?.steps[0]?.title, 'Turn resumed')
+    assert.notEqual(readTrace(view.messages.at(-1)!.payloadJson)?.id, pausedTrace?.id)
     assert.deepEqual(view.messages.slice(-3).map(m => m.kind), ['turn_summary', 'author_response', 'turn_summary'])
     assert.equal((await post('Continue after interruption', 'autonomous')).status, 202)
     do { await delay(10); view = await inspect() } while (view.busy)
@@ -426,6 +449,10 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
       // Startup must persist recovery before any browser inspection or resume.
       const startupMessages = await store.listMessages(ownerId, thread.id)
       assert.equal(startupMessages.at(-1)?.body, 'Turn interrupted')
+      const crashTrace = readTrace(startupMessages.at(-1)!.payloadJson)
+      assert.equal(crashTrace?.incompleteAfterCrash, true)
+      assert.ok(crashTrace?.checkpointId)
+      assert.ok(crashTrace?.steps.every(step => step.kind === 'settlement'))
       const startupSteering: import('../src/db/studio-db').ThreadSteering = (await store.listSteering(ownerId, thread.id)).find(row => row.id === before.id)!
       assert.equal(startupSteering.status, 'pending')
       assert.equal(startupSteering.deliveryId, null)
@@ -626,7 +653,9 @@ test('API/SSE Baseline discovery and selective Foundation approval survive a res
   assert.ok(staged.inspection.pendingAuthorPrompt.direction?.some(field => field.label === 'Premise' && field.value === 'A watchkeeper races the tide.'))
   assert.equal(f.git('rev-parse', 'HEAD'), f.base)
   await f.restart()
-  assert.deepEqual(await f.snapshot(), staged)
+  const restarted = await f.snapshot()
+  assert.notEqual(restarted.traceVersion?.epoch, staged.traceVersion?.epoch)
+  assert.deepEqual({ ...restarted, traceVersion: undefined }, { ...staged, traceVersion: undefined })
   await assertStagedReview(f, staged, 'creative-direction/harbor.md', /\+    statement: Balanced pacing/)
   const stale = await f.request('PATCH', { checkpointId: questions.inspection!.checkpointId, response: { kind: 'foundation_approval', decision: 'approve' } })
   assert.equal(stale.status, 409)
@@ -694,6 +723,13 @@ test('API/SSE Validation escalation and Budget pause continue through author dec
     const done = await f.resume(paused, { kind: 'continue', budget: { maxModelCalls: 4 } })
     assert.equal(done.inspection?.status, 'completed')
     assert.equal(done.inspection?.budget.maxModelCalls, 4)
+    const previousTrace = readTrace(paused.messages.at(-1)!.payloadJson)
+    const resumedTrace = readTrace(done.messages.at(-1)!.payloadJson)
+    assert.equal(previousTrace?.status, 'paused')
+    assert.equal(resumedTrace?.status, 'completed')
+    assert.notEqual(resumedTrace?.id, previousTrace?.id)
+    assert.ok(resumedTrace!.usage.calls >= previousTrace!.usage.calls)
+    assert.ok(done.messages.some(message => message.payloadJson === paused.messages.at(-1)!.payloadJson))
     assert.equal(f.git('rev-list', '--count', f.base + '..HEAD'), '1')
   })
 })
@@ -797,6 +833,11 @@ async function checkpointWorkflow(t: import('node:test').TestContext, database?:
   assert.equal(f.gitAt(f.source, 'rev-parse', 'HEAD'), f.base)
   assert.deepEqual((await f.snapshot()).inspection, alternate.inspection)
   assert.ok(alternate.messages.some(m => m.kind === 'system_notice' && m.body.includes('Rewind')))
+  const traces = alternate.messages.filter(m => m.kind === 'turn_summary').map(m => readTrace(m.payloadJson))
+  assert.ok(traces.every(Boolean))
+  assert.equal(new Set(traces.map(trace => trace?.id)).size, traces.length)
+  assert.deepEqual(alternate.messages.filter(m => m.kind === 'turn_summary').slice(0, -1), advanced.messages.filter(m => m.kind === 'turn_summary'))
+  assert.equal(traces.at(-1)?.steps[0]?.title, 'Turn resumed')
   // Steering queued during a Work unit is delivered after a safe Pause/Resume.
   let writerReady!: () => void
   let releaseWriter!: () => void
@@ -977,4 +1018,52 @@ test('SSE abort unsubscribes during initial inspection and after opening', async
   connected.abort()
   assert.equal((await reader.read()).done, true)
   assert.equal(unsubscribed, 2)
+})
+
+test('paused cancellation preserves its previous Trace and starts a distinct cancellation segment', async t => {
+  const f = await hitlFixture(t, [request => tool(request, 'ask_author', { questions: [{ id: 'setting', prompt: 'Where?' }] })])
+  const paused = await f.start()
+  assert.equal(paused.inspection?.status, 'paused')
+  const trace = readTrace(paused.messages.at(-1)!.payloadJson)
+  assert.equal(trace?.status, 'paused')
+  assert.equal((await f.request('POST', { action: 'cancel' })).status, 202)
+  const cancelled = await f.settle()
+  assert.equal(cancelled.inspection?.status, 'cancelled')
+  const last = readTrace(cancelled.messages.at(-1)!.payloadJson)
+  assert.equal(last?.status, 'cancelled')
+  assert.equal(last?.steps[0]?.title, 'Cancellation started')
+  assert.notEqual(last?.id, trace?.id)
+  assert.deepEqual(cancelled.messages.slice(0, -1), paused.messages)
+  assert.deepEqual((await f.snapshot()).messages, cancelled.messages)
+})
+
+test('SSE initial inspection retries when versioned progress overlaps the snapshot', async () => {
+  const key = { ownerId: 'owner', threadId: 'thread' }
+  let listener!: (event: ServiceEvent) => void
+  let inspections = 0
+  const initial = newTrace('segment', 'start')
+  const step = { ...key, type: 'node_started', node: 'author_unit' } as const
+  const live = projectTrace(initial, step)
+  const base: ThreadView = { messages: [], inspection: null, busy: true, defaultMode: 'collaborative', activeTrace: initial, traceVersion: { epoch: 'worker', sequence: 1 } }
+  const newer: ThreadView = { ...base, activeTrace: live, traceVersion: { epoch: 'worker', sequence: 2 } }
+  const service = {
+    subscribeEvents: async (_key: unknown, callback: typeof listener) => { listener = callback; return () => {} },
+    inspectThread: async () => {
+      if (++inspections === 1) { listener({ ...step, activeTrace: live, traceVersion: newer.traceVersion }); return base }
+      return newer
+    },
+  } as unknown as TurnService
+  const response = await threadEventResponse(service, key, new AbortController().signal)
+  const reader = response.body!.getReader()
+  try {
+    assert.equal(inspections, 2)
+    const first = await readFrame(reader)
+    assert.equal(first.name, 'snapshot')
+    assert.deepEqual(first.data, newer)
+    const next = projectTrace(live, step)
+    listener({ ...step, activeTrace: next, traceVersion: { epoch: 'worker', sequence: 3 } })
+    const progress = await readFrame(reader)
+    assert.equal(progress.name, 'progress')
+    assert.deepEqual(progress.data.activeTrace, next)
+  } finally { await reader.cancel() }
 })

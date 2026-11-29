@@ -3,9 +3,21 @@ import { test } from 'node:test'
 import { JSDOM } from 'jsdom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { ThreadChat, ThreadChatView, activityFromSnapshot, applyActivityEvent } from '../src/components/thread-chat'
-import { subscribeThreadEvents } from '../src/lib/thread-events'
-import type { ThreadView } from '../src/lib/turn-service'
+import { newTrace, projectTrace, settleTrace } from '../src/lib/turn-trace'
+import type { TurnEvent } from '@noveltea/engine'
+import { subscribeThreadEvents, reconcileThreadFetch } from '../src/lib/thread-events'
+import type { ThreadView, ServiceEvent } from '../src/lib/turn-service'
+const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost', pretendToBeVisual: true })
+Object.assign(globalThis, {
+  window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
+  Node: dom.window.Node, MutationObserver: dom.window.MutationObserver,
+  getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+  requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+  cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+  Element: dom.window.Element, ShadowRoot: dom.window.ShadowRoot,
+  ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+})
+const { ThreadChat, ThreadChatView } = await import('../src/components/thread-chat')
 const tick = () => new Promise<void>(resolve => setImmediate(resolve))
 function testStream(signal?: AbortSignal | null) {
   let controller!: ReadableStreamDefaultController<Uint8Array>
@@ -125,38 +137,87 @@ const view: ThreadView = {
 }
 const noop = () => {}
 test('Thread chat renders durable messages and reconnect activity without duplication', () => {
-  const activity = activityFromSnapshot(view)
-  const changed = applyActivityEvent(activity, { ...key, type: 'review_completed', reviewRound: 2, feedback: [] })
-  assert.equal(applyActivityEvent(changed, { ...key, type: 'review_completed', reviewRound: 2, feedback: [] }).reviewRound, 2)
-  const live = applyActivityEvent(changed, { ...key, type: 'node_started', node: 'independent_review', lens: 'continuity' })
-  const html = renderToStaticMarkup(<ThreadChatView view={view} activity={live} mode="autonomous"
+  let trace = newTrace('segment', 'start')
+  trace = projectTrace(trace, { ...key, type: 'unit_dispatched', unit: { objective: 'Fix typo', draftStep: 'step', skills: [] }, plan: [] })
+  trace = projectTrace(trace, { ...key, type: 'node_started', node: 'independent_review', lens: 'continuity' })
+  trace = projectTrace(trace, { ...key, type: 'usage_updated', delta: usage, total: usage })
+  const html = renderToStaticMarkup(<ThreadChatView view={{ ...view, activeTrace: trace }} mode="autonomous"
     setMode={noop} prompt="" setPrompt={noop} submit={noop} pending={false} connection="Live" control={noop} />)
   assert.match(html, /Turn running/)
   assert.match(html, /Work unit: Fix typo/)
   assert.match(html, /independent review · continuity/)
-  assert.match(html, /Review round 2/)
   assert.match(html, /21 tokens/)
-  assert.equal((html.match(/<article>/g) ?? []).length, 1)
-  const settled = { ...view, busy: false, inspection: { ...view.inspection!, status: 'completed' as const, activeNodes: [] } }
-  const refreshed = renderToStaticMarkup(<ThreadChatView view={settled} activity={activityFromSnapshot(settled)} mode="collaborative"
+  assert.match(html, /aria-expanded="true"/)
+  const settled = { ...view, busy: false, inspection: { ...view.inspection!, status: 'completed' as const, activeNodes: [] },
+    activeTrace: trace, messages: [...view.messages, { ...view.messages[0]!, id: 'summary', kind: 'turn_summary',
+      body: 'Turn completed', payloadJson: JSON.stringify({ trace: settleTrace(trace, { ...view.inspection!, status: 'completed' }) }) }] }
+  const refreshed = renderToStaticMarkup(<ThreadChatView view={settled} mode="collaborative"
     setMode={noop} prompt="Next" setPrompt={noop} submit={noop} pending={false} connection="Live" control={noop} />)
   assert.doesNotMatch(refreshed, /Turn running/)
   assert.match(refreshed, /Author prompt/)
-  assert.equal((refreshed.match(/<article>/g) ?? []).length, 1)
+  assert.match(refreshed, /aria-expanded="false"/)
+  assert.equal((refreshed.match(/Work unit: Fix typo/g) ?? []).length, 1)
 })
 
 
+test('Trace hover is passive, keyboard pinning is exclusive, and navigation preserves full SHAs and approval binding', async () => {
+  const { render, cleanup, screen, within } = await import('@testing-library/react')
+  const { default: userEvent } = await import('@testing-library/user-event')
+  const user = userEvent.setup()
+  const draftSha = 'a'.repeat(40), commitSha = 'b'.repeat(40)
+  const approval = { checkpointId: 'approval', commitSha, draftSha }
+  const historical = settleTrace(projectTrace(newTrace('history', 'start'), { ...key, type: 'checkpoint_committed', commitSha, changedPaths: ['characters/old.md'] }),
+    { ...view.inspection!, status: 'completed', commitSha })
+  const activeTrace = projectTrace(newTrace('active', 'resume'), { ...key, type: 'draft_snapshotted', draftSha, changedPaths: ['characters/new.md'] })
+  const highlights: unknown[] = [], selections: unknown[] = []
+  const current: ThreadView = { ...view, activeTrace, inspection: { ...view.inspection!, ...approval,
+    pendingAuthorPrompt: { kind: 'foundation_approval', summary: 'Approve', draftSha, foundationId: 'creative-direction.harbor', foundationTitle: 'Harbor', foundationPath: 'creative-direction/harbor.md', decisions: [] } },
+    messages: [...view.messages, { ...view.messages[0]!, id: 'history', kind: 'turn_summary', body: 'Turn completed', payloadJson: JSON.stringify({ trace: historical }) },
+      { ...view.messages[0]!, id: 'legacy', kind: 'turn_summary', body: 'Legacy summary', payloadJson: '{"trace":{"steps":[null]}}' }] }
+  try {
+    render(<ThreadChatView view={current} mode="collaborative" setMode={noop} prompt="" setPrompt={noop} submit={noop}
+      pending={false} connection="Live" control={noop} threadId={key.threadId}
+      onHighlight={highlight => highlights.push(highlight)} onNavigate={selection => selections.push(selection)} />)
+    assert.ok(screen.getByText('Legacy summary'))
+    const live = within(screen.getByRole('region', { name: 'Active Trace' }))
+    const old = within(screen.getByRole('region', { name: 'Settled Trace' }))
+    await user.click(old.getByRole('button', { name: /Turn completed/ }))
+    const liveStep = live.getByRole('button', { name: 'Staged draft' })
+    const oldStep = old.getByRole('button', { name: 'Checkpoint committed' })
+    await user.hover(liveStep)
+    assert.deepEqual(highlights.at(-1), { threadId: key.threadId, paths: ['characters/new.md'], milestoneId: undefined, pinned: false })
+    assert.equal(selections.length, 0)
+    await user.unhover(liveStep)
+    assert.equal(highlights.at(-1), null)
+    liveStep.focus()
+    await user.keyboard('{Enter}')
+    assert.equal(liveStep.getAttribute('aria-pressed'), 'true')
+    assert.deepEqual(highlights.at(-1), { threadId: key.threadId, paths: ['characters/new.md'], milestoneId: undefined, pinned: true })
+    const count = highlights.length
+    await user.hover(oldStep)
+    await user.unhover(oldStep)
+    assert.equal(highlights.length, count)
+    oldStep.focus()
+    await user.keyboard('{Enter}')
+    assert.equal(liveStep.getAttribute('aria-pressed'), 'false')
+    assert.equal(oldStep.getAttribute('aria-pressed'), 'true')
+    await user.click(live.getByRole('button', { name: '1 changed files' }))
+    await user.click(live.getByRole('button', { name: 'Open file' }))
+    assert.deepEqual(selections.at(-1), { threadId: key.threadId, tab: 'explorer', path: 'characters/new.md', revision: draftSha })
+    await user.click(live.getByRole('button', { name: 'Review draft' }))
+    assert.deepEqual(selections.at(-1), { threadId: key.threadId, tab: 'diff', revision: approval })
+    await user.click(old.getByRole('button', { name: 'Review commit' }))
+    assert.deepEqual(selections.at(-1), { threadId: key.threadId, tab: 'diff', revision: commitSha })
+  } finally { cleanup() }
+})
+
 test('composer submits both modes and reconnect replaces, rather than appends, the active view', async () => {
-  const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost' })
   const originalFetch = globalThis.fetch
-  Object.assign(globalThis, {
-    window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
-    Node: dom.window.Node, MutationObserver: dom.window.MutationObserver,
-    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
-  })
   const { render, cleanup, screen, waitFor, act } = await import('@testing-library/react')
   const { default: userEvent } = await import('@testing-library/user-event')
-  let snapshot: ThreadView = { ...view, inspection: null, busy: false, messages: [] }
+  let seq = 0
+  const version = () => ({ epoch: 'test', sequence: ++seq })
+  let snapshot: ThreadView = { ...view, inspection: null, busy: false, messages: [], activeTrace: null, traceVersion: version() }
   let stream!: ReturnType<typeof testStream>
   let gets = 0
   const posted: unknown[] = []
@@ -176,12 +237,13 @@ test('composer submits both modes and reconnect replaces, rather than appends, t
       } else if (request.action === 'pause') {
         snapshot = { ...snapshot, inspection: { ...snapshot.inspection!, pauseRequested: true } }
       } else if (request.action === 'cancel') {
-        snapshot = { ...snapshot, busy: false, inspection: { ...snapshot.inspection!, status: 'cancelled', cancelled: true, pauseRequested: false },
+        snapshot = { ...snapshot, activeTrace: null, busy: false, inspection: { ...snapshot.inspection!, status: 'cancelled', cancelled: true, pauseRequested: false },
           messages: [...snapshot.messages, { ...view.messages[0]!, id: 'cancelled', kind: 'turn_summary', body: 'Turn cancelled',
             commitSha: 'base', payloadJson: JSON.stringify({ status: 'cancelled', rescueRef: 'refs/noveltea/rescue/thread/draft' }) }] }
       } else if (request.objective) {
         snapshot = { ...snapshot, messages: [...snapshot.messages, { ...view.messages[0]!, id: String(posted.length), body: request.objective }] }
       }
+      snapshot = { ...snapshot, traceVersion: version() }
       return new Response(null, { status: 202 })
     }
     gets++
@@ -192,51 +254,62 @@ test('composer submits both modes and reconnect replaces, rather than appends, t
     const user = userEvent.setup()
     render(<QueryClientProvider client={client}><ThreadChat threadId={key.threadId} /></QueryClientProvider>)
     await waitFor(() => assert.equal((screen.getByLabelText('Author prompt') as HTMLTextAreaElement).disabled, false))
-    await user.type(screen.getByLabelText('Author prompt'), 'Collaborative work')
-    await user.click(screen.getByRole('button', { name: 'Send' }))
-    await screen.findByText('Collaborative work')
-    await user.selectOptions(screen.getByLabelText('Creative mode'), 'autonomous')
+    await user.type(screen.getByLabelText('Author prompt'), 'Collaborative work{Enter}line')
+    assert.equal(posted.length, 0)
+    await user.keyboard('{Control>}{Enter}{/Control}')
+    await screen.findByText(/Collaborative work/)
+    await waitFor(() => assert.equal((screen.getByRole('combobox', { name: 'Creative mode' }) as HTMLButtonElement).disabled, false))
+    screen.getByRole('combobox', { name: 'Creative mode' }).focus()
+    await user.keyboard('{Enter}')
+    await user.click(await screen.findByRole('option', { name: 'Autonomous' }))
     await user.type(screen.getByLabelText('Author prompt'), 'Autonomous work')
     await user.click(screen.getByRole('button', { name: 'Send' }))
     await screen.findByText('Autonomous work')
     assert.deepEqual(posted, [
-      { objective: 'Collaborative work', mode: 'collaborative' },
+      { objective: 'Collaborative work\nline', mode: 'collaborative' },
       { objective: 'Autonomous work', mode: 'autonomous' },
     ])
-    snapshot = { ...view, messages: snapshot.messages }
+    snapshot = { ...view, messages: snapshot.messages, activeTrace: newTrace('live', 'start'), traceVersion: version() }
     const emit = (type: string, data: unknown) => stream.emit(type, data)
+    const progress = (event: ServiceEvent) => {
+      const trace = snapshot.activeTrace
+      const activeTrace = trace && event.type !== 'thread_changed' && event.type !== 'steering_changed' ? projectTrace(trace, event as TurnEvent) : trace
+      snapshot = { ...snapshot, activeTrace, traceVersion: version() }
+      const frame = { ...event, activeTrace, traceVersion: snapshot.traceVersion }
+      emit('progress', frame)
+      return frame
+    }
     await act(async () => { emit('snapshot', snapshot); emit('snapshot', snapshot) })
     await screen.findByText('Turn running')
     assert.equal(screen.getAllByText('Autonomous work').length, 1)
     const beforeProgress = gets
     const cumulative = { calls: 5, tokens: 42, costUsd: 0.05, elapsedMs: 50 }
-    await act(async () => { emit('progress', { ...key, type: 'usage_updated', total: cumulative, delta: usage }); emit('progress', { ...key, type: 'usage_updated', total: cumulative, delta: usage }) })
+    await act(async () => { const frame = progress({ ...key, type: 'usage_updated', total: cumulative, delta: usage }); emit('progress', frame) })
     await screen.findByText(/42 tokens/)
     assert.equal(gets, beforeProgress)
     const validation = { diagnostics: [{ code: 'missing-field', message: 'Motivation is missing', path: 'characters/mara.md' }], protectionUnverified: false, milestoneReadiness: null }
     const review = { verdict: 'revise', summary: 'Clarify motivation', blockers: ['Explain the stakes'], suggestions: ['Tighten prose'] } as const
     snapshot = { ...snapshot, inspection: { ...snapshot.inspection!, validationFeedback: validation } }
-    await act(async () => { emit('progress', { ...key, type: 'validation_completed', feedback: validation, needsRepair: true }) })
+    await act(async () => { progress({ ...key, type: 'validation_completed', feedback: validation, needsRepair: true }) })
     await screen.findByText('Native validation: Needs repair')
     await screen.findByText(/Motivation is missing/)
     const lens = { verdict: 'pass', summary: 'Continuity holds', blockers: [], suggestions: [] } as const
     snapshot = { ...snapshot, inspection: { ...snapshot.inspection!, reviewLensFeedback: { continuity: { ...lens, blockers: [], suggestions: [] } } } }
-    await act(async () => { emit('progress', { ...key, type: 'review_lens_completed', lens: 'continuity', feedback: lens }) })
+    await act(async () => { progress({ ...key, type: 'review_lens_completed', lens: 'continuity', feedback: { ...lens, blockers: [], suggestions: [] } }) })
     await screen.findByText('Editorial continuity: Pass')
     await act(async () => { emit('snapshot', snapshot) })
     await screen.findByText('Editorial continuity: Pass')
     const feedback = [{ ...review, blockers: [...review.blockers], suggestions: [...review.suggestions] }]
     snapshot = { ...snapshot, inspection: { ...snapshot.inspection!, reviewRound: 2, reviewerFeedback: feedback, reviewLensFeedback: {} } }
-    await act(async () => { emit('progress', { ...key, type: 'review_completed', reviewRound: 2, feedback }) })
-    await screen.findByText('Review round 2')
-    await screen.findByText('Editorial review: Revise')
+    await act(async () => { progress({ ...key, type: 'review_completed', reviewRound: 2, feedback }) })
+    await screen.findByText('Editorial review: Revise · Round 2')
     await screen.findByText('Blocker: Explain the stakes')
     await act(async () => { emit('snapshot', snapshot); emit('snapshot', snapshot) })
-    assert.equal(screen.getAllByText('Editorial review: Revise').length, 1)
+    assert.equal(screen.getAllByText('Editorial review: Revise · Round 2').length, 1)
     assert.equal(screen.getAllByText('Native validation: Needs repair').length, 1)
     const passedValidation = { ...validation, diagnostics: [] }
     snapshot = { ...snapshot, inspection: { ...snapshot.inspection!, validationFeedback: passedValidation } }
-    await act(async () => { emit('progress', { ...key, type: 'validation_completed', feedback: passedValidation, needsRepair: false }) })
+    await act(async () => { progress({ ...key, type: 'validation_completed', feedback: passedValidation, needsRepair: false }) })
     await screen.findByText('Native validation: Passed')
     assert.equal(gets, beforeProgress, 'Transient events must not refetch Thread data')
     await user.type(screen.getByLabelText('Steering'), 'Keep the harbor quiet')
@@ -246,28 +319,28 @@ test('composer submits both modes and reconnect replaces, rather than appends, t
     assert.deepEqual(posted.at(-1), { action: 'steer', message: 'Keep the harbor quiet' })
     snapshot = { ...snapshot, messages: snapshot.messages.map(message => message.kind === 'steering'
       ? { ...message, payloadJson: JSON.stringify({ status: 'delivered' }) } : message) }
-    await act(async () => { emit('progress', { ...key, type: 'steering_changed' }) })
+    await act(async () => { progress({ ...key, type: 'steering_changed' }) })
     await screen.findByText('Delivered')
     assert.equal(screen.getAllByText('Keep the harbor quiet').length, 1)
     await user.click(screen.getByRole('button', { name: 'Pause' }))
     await screen.findByText('Pause requested · waiting for the active node to finish')
     assert.equal((screen.getByRole('button', { name: 'Pausing…' }) as HTMLButtonElement).disabled, true)
     assert.deepEqual(posted.at(-1), { action: 'pause' })
-    snapshot = { ...snapshot, busy: false, inspection: { ...snapshot.inspection!, status: 'paused', draftSha: 'staged',
+    snapshot = { ...snapshot, activeTrace: null, busy: false, inspection: { ...snapshot.inspection!, status: 'paused', draftSha: 'staged',
       pauseRequested: false, pendingAuthorPrompt: { kind: 'turn_pause', reason: 'requested' } } }
-    await act(async () => { emit('progress', { ...key, type: 'thread_changed' }) })
+    await act(async () => { progress({ ...key, type: 'thread_changed' }) })
     await screen.findByText('Paused at a safe boundary')
     assert.match(screen.getByRole('region', { name: 'Author interaction' }).textContent!, /Staged draft preserved: staged/)
     assert.equal((screen.getByLabelText('Author prompt') as HTMLTextAreaElement).disabled, true)
     await user.click(screen.getByRole('button', { name: 'Resume Turn' }))
     await waitFor(() => assert.deepEqual(posted.at(-1), { checkpointId: 'one', response: { kind: 'continue' } }))
-    snapshot = { ...snapshot, busy: true, inspection: { ...snapshot.inspection!, status: 'active', pendingAuthorPrompt: null } }
+    snapshot = { ...snapshot, activeTrace: newTrace('resumed', 'resume'), traceVersion: version(), busy: true, inspection: { ...snapshot.inspection!, status: 'active', pendingAuthorPrompt: null } }
     await act(async () => { emit('snapshot', snapshot) })
     await screen.findByText('Turn running')
     await user.click(screen.getByRole('button', { name: 'Cancel Turn' }))
-    await screen.findByRole('group', { name: 'Confirm cancellation' })
+    await screen.findByRole('alertdialog', { name: 'Confirm cancellation' })
     await user.click(screen.getByRole('button', { name: 'Keep working' }))
-    assert.equal(screen.queryByRole('group', { name: 'Confirm cancellation' }), null)
+    await waitFor(() => assert.equal(screen.queryByRole('alertdialog', { name: 'Confirm cancellation' }), null))
     assert.deepEqual(posted.at(-1), { checkpointId: 'one', response: { kind: 'continue' } })
     await user.click(screen.getByRole('button', { name: 'Cancel Turn' }))
     await user.click(screen.getByRole('button', { name: 'Confirm Cancel' }))
@@ -279,4 +352,35 @@ test('composer submits both modes and reconnect replaces, rather than appends, t
     cleanup(); client.clear(); dom.window.close()
     globalThis.fetch = originalFetch
   }
+})
+
+test('versioned shared streams retain progress for late subscribers and reject stale GETs', async () => {
+  const originalFetch = globalThis.fetch
+  let stream!: ReturnType<typeof testStream>
+  globalThis.fetch = async (_url, init) => {
+    stream = testStream(init?.signal)
+    return stream.response
+  }
+  const seen: number[] = []
+  const initial: ThreadView = { ...view, activeTrace: newTrace('live', 'start'), traceVersion: { epoch: 'worker', sequence: 1 } }
+  const unsubscribe = subscribeThreadEvents(key.threadId, { onProgress: e => seen.push(e.traceVersion!.sequence) })
+  let late: (() => void) | undefined
+  try {
+    stream.emit('snapshot', initial)
+    await tick()
+    const event = { ...key, type: 'node_started', node: 'independent_review', lens: 'continuity' } as const
+    const first = projectTrace(initial.activeTrace!, event)
+    const second = projectTrace(first, event)
+    const frame = { ...event, activeTrace: first, traceVersion: { epoch: 'worker', sequence: 2 } }
+    stream.emit('progress', frame)
+    stream.emit('progress', frame)
+    stream.emit('progress', { ...frame, threadId: 'other', traceVersion: { epoch: 'worker', sequence: 3 } })
+    stream.emit('progress', { ...frame, activeTrace: second, traceVersion: { epoch: 'worker', sequence: 3 } })
+    await tick()
+    assert.deepEqual(seen, [2, 3])
+    assert.deepEqual(reconcileThreadFetch(key.threadId, initial).activeTrace, second)
+    let received: ThreadView | undefined
+    late = subscribeThreadEvents(key.threadId, { onSnapshot: snapshot => { received = snapshot } })
+    assert.deepEqual(received?.activeTrace, second)
+  } finally { late?.(); unsubscribe(); globalThis.fetch = originalFetch }
 })
