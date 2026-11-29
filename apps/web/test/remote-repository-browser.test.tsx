@@ -1,23 +1,66 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
-import { renderToStaticMarkup } from 'react-dom/server'
-import { RemoteRepositoryBrowser, StorySourcePicker } from '../src/components/remote-repository-browser'
+import { after, afterEach, test } from 'node:test'
+import { JSDOM } from 'jsdom'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { CreateStoryRequest } from '../src/components/remote-repository-browser'
+import type { GitProvider } from '../src/lib/auth-config'
 
-test('Story source picker gates providers and keeps managed Stories available', () => {
-  const html = renderToStaticMarkup(<StorySourcePicker value="github" local={false} hosts={['github']} onChange={() => {}} />)
-  assert.match(html, /Studio-managed repository/)
-  assert.match(html, /aria-pressed="true"[^>]*>GitHub/)
-  assert.doesNotMatch(html, /GitLab|Connect local Git repository/)
-  const local = renderToStaticMarkup(<StorySourcePicker value="managed" local hosts={[]} onChange={() => {}} />)
-  assert.match(local, /Connect local Git repository/)
-  assert.doesNotMatch(local, /GitHub|GitLab/)
+const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost' })
+Object.assign(globalThis, {
+  window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
+  Node: dom.window.Node, MutationObserver: dom.window.MutationObserver,
+  getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
 })
-test('remote browser renders repository selection and required Story subdirectory', () => {
-  const html = renderToStaticMarkup(<RemoteRepositoryBrowser repositories={[{ id: '1', fullName: 'org/story', defaultBranch: 'main' }]}
-    repositoryId="1" onRepository={() => {}} subdir="story" onSubdir={() => {}} loading={false} />)
-  assert.match(html, /aria-pressed="true"[^>]*>org\/story/)
-  assert.match(html, /Story subdirectory/)
-  assert.match(html, /required=""/)
-  assert.match(html, /value="story"/)
-  assert.match(html, /data-slot="input"/)
+const { render, cleanup, screen, waitFor } = await import('@testing-library/react')
+const { default: userEvent } = await import('@testing-library/user-event')
+const { NewStoryForm } = await import('../src/components/remote-repository-browser')
+afterEach(cleanup)
+after(() => dom.window.close())
+
+function setup(hosts: GitProvider[], local = false) {
+  const user = userEvent.setup()
+  const requests: CreateStoryRequest[] = []
+  const loaded: GitProvider[] = []
+  const client = new QueryClient({ defaultOptions: { queries: { gcTime: 0 } } })
+  render(<QueryClientProvider client={client}><NewStoryForm local={local} hosts={hosts} busy={false}
+    loadRepositories={async host => { loaded.push(host); return [{ id: '10', fullName: host + '/story', defaultBranch: 'main' }] }}
+    onCreate={request => requests.push(request)} onCancel={() => {}} /></QueryClientProvider>)
+  return { user, requests, loaded }
+}
+test('only enabled linked hosts are offered; managed creation submits no repository fields', async () => {
+  const { user, requests, loaded } = setup(['github'])
+  assert.equal(screen.queryByRole('button', { name: 'GitLab' }), null)
+  assert.equal(screen.queryByRole('button', { name: 'Connect local Git repository' }), null)
+  assert.ok(screen.getByRole('button', { name: 'GitHub' }))
+  await user.type(screen.getByLabelText('Title'), 'Managed Story')
+  await user.click(screen.getByRole('button', { name: 'Create' }))
+  assert.deepEqual(requests, [{ title: 'Managed Story', sourceKind: 'managed' }])
+  assert.deepEqual(loaded, [])
+})
+test('remote creation switches hosts, resets repository selection and submits the chosen Story subdirectory', async () => {
+  const { user, requests, loaded } = setup(['github', 'gitlab'])
+  await user.type(screen.getByLabelText('Title'), 'Connected Story')
+  await user.click(screen.getByRole('button', { name: 'GitHub' }))
+  await user.click(await screen.findByRole('button', { name: 'github/story' }))
+  await user.click(screen.getByRole('button', { name: 'GitLab' }))
+  const gitlab = await screen.findByRole('button', { name: 'gitlab/story' })
+  assert.equal((screen.getByRole('button', { name: 'Create' }) as HTMLButtonElement).disabled, true)
+  await user.click(gitlab)
+  const subdir = screen.getByLabelText('Story subdirectory')
+  await user.clear(subdir)
+  assert.equal((screen.getByRole('button', { name: 'Create' }) as HTMLButtonElement).disabled, true)
+  await user.type(subdir, 'nested/story')
+  await user.click(screen.getByRole('button', { name: 'Create' }))
+  await waitFor(() => assert.equal(requests.length, 1))
+  assert.deepEqual(requests, [{ title: 'Connected Story', sourceKind: 'gitlab', remoteRepoId: '10', storySubdir: 'nested/story' }])
+  assert.deepEqual(loaded, ['github', 'gitlab'])
+})
+test('local mode offers local and managed Stories without remote hosts', async () => {
+  const { user, requests } = setup([], true)
+  assert.equal(screen.queryByRole('button', { name: 'GitHub' }), null)
+  await user.click(screen.getByRole('button', { name: 'Connect local Git repository' }))
+  await user.type(screen.getByLabelText('Title'), 'Local Story')
+  await user.type(screen.getByLabelText('Absolute repository path'), '/repo')
+  await user.click(screen.getByRole('button', { name: 'Create' }))
+  assert.deepEqual(requests, [{ title: 'Local Story', sourceKind: 'local', repoPath: '/repo', storySubdir: '' }])
 })

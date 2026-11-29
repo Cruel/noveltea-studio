@@ -8,7 +8,7 @@ import { Inspector, type InspectorSelection } from './story-inspector'
 import type { InspectorRevision } from '../lib/story-inspector'
 import { archiveThread, createStory, createThread, deleteThread, getWorkspace, getRemoteRepositories, renameThread } from '../lib/studio.functions'
 
-import { RemoteRepositoryBrowser, StorySourcePicker, sourceLabels, type StorySource } from './remote-repository-browser'
+import { NewStoryForm, sourceLabels, type StorySource } from './remote-repository-browser'
 import { Input } from './ui/input'
 
 type Workspace = Awaited<ReturnType<typeof getWorkspace>>
@@ -25,23 +25,8 @@ export function StudioWorkspace() {
   const [restoredSelection, setRestoredSelection] = useState(false)
   const [form, setForm] = useState<'story' | 'thread' | 'rename' | null>(null)
   const [name, setName] = useState('')
-  const [sourceKind, setSourceKind] = useState<StorySource>('managed')
-  const [remoteRepoId, setRemoteRepoId] = useState('')
-  const [repoPath, setRepoPath] = useState('')
-  const [storySubdir, setStorySubdir] = useState('')
   const [actionError, setActionError] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<Workspace['threads'][number] | null>(null)
-
-  const remoteHost = sourceKind === 'github' || sourceKind === 'gitlab' ? sourceKind : undefined
-  const repositories = useQuery({
-    queryKey: ['remote-repositories', remoteHost],
-    queryFn: () => getRemoteRepositories({ data: remoteHost! }),
-    enabled: form === 'story' && !!remoteHost,
-    retry: false,
-  })
-  function changeSource(source: StorySource) {
-    setSourceKind(source); setRemoteRepoId(''); setStorySubdir(source === 'github' || source === 'gitlab' ? 'story' : '')
-  }
 
   const story = data?.stories.find(s => s.id === storyId) ?? data?.stories[0]
   const threads = data?.threads.filter(t => t.storyId === story?.id) ?? []
@@ -74,19 +59,13 @@ export function StudioWorkspace() {
   const busy = mutation.isPending
 
   function openForm(next: typeof form, initial = '') {
-    if (next === 'story') changeSource('managed')
     setName(initial); setActionError(''); setDeleteTarget(null); setForm(next)
   }
 
   function submit(event: FormEvent) {
     event.preventDefault()
     mutation.mutate(async () => {
-      if (form === 'story') {
-        const result = await createStory({ data: sourceKind === 'managed'
-          ? { title: name, sourceKind }
-          : sourceKind === 'local' ? { title: name, sourceKind, repoPath, storySubdir } : { title: name, sourceKind, remoteRepoId, storySubdir } })
-        setStoryId(result.id); setThreadId('')
-      } else if (form === 'thread' && story) {
+      if (form === 'thread' && story) {
         const result = await createThread({ data: { storyId: story.id, title: name } })
         setThreadId(result.id)
       } else if (form === 'rename' && thread) {
@@ -121,18 +100,16 @@ export function StudioWorkspace() {
           {isPending && <p className="hint">Loading workspace…</p>}
           {error && <p role="alert">{error.message}</p>}
           {actionError && <p className="error" role="alert">{actionError}</p>}
-          {form && <form className="editor" onSubmit={submit}>
-            <h2>{form === 'story' ? 'New Story' : form === 'thread' ? 'New Thread' : 'Rename Thread'}</h2>
-            {form === 'story' && <StorySourcePicker value={sourceKind} local={data?.authMode !== 'oauth'} hosts={data?.gitHosts ?? []} onChange={changeSource} />}
+          {form === 'story' && <NewStoryForm local={data?.authMode !== 'oauth'} hosts={data?.gitHosts ?? []}
+            loadRepositories={host => getRemoteRepositories({ data: host })} busy={busy} onCancel={() => setForm(null)}
+            onCreate={request => mutation.mutate(async () => {
+              const result = await createStory({ data: request })
+              setStoryId(result.id); setThreadId('')
+            })} />}
+          {form && form !== 'story' && <form className="editor" onSubmit={submit}>
+            <h2>{form === 'thread' ? 'New Thread' : 'Rename Thread'}</h2>
             <label>Title<Input autoFocus required maxLength={200} value={name} onChange={e => setName(e.target.value)} /></label>
-            {form === 'story' && remoteHost && <RemoteRepositoryBrowser repositories={repositories.data ?? []} repositoryId={remoteRepoId}
-              onRepository={setRemoteRepoId} subdir={storySubdir} onSubdir={setStorySubdir} loading={repositories.isPending}
-              error={repositories.error ? 'Unable to load repositories. Reconnect your Git account if needed.' : undefined} />}
-            {form === 'story' && sourceKind === 'local' && <>
-              <label>Absolute repository path<input required value={repoPath} onChange={e => setRepoPath(e.target.value)} placeholder="/home/author/my-story" /></label>
-              <label>Story subdirectory (optional)<input value={storySubdir} onChange={e => setStorySubdir(e.target.value)} placeholder="story" /></label>
-            </>}
-            <div className="actions"><Button type="submit" disabled={busy || !name.trim() || (form === 'story' && !!remoteHost && (!remoteRepoId || !storySubdir.trim()))}>{busy ? 'Saving…' : form === 'rename' ? 'Save' : 'Create'}</Button>
+            <div className="actions"><Button type="submit" disabled={busy || !name.trim()}>{busy ? 'Saving…' : form === 'rename' ? 'Save' : 'Create'}</Button>
               <Button type="button" variant="ghost" disabled={busy} onClick={() => setForm(null)}>Cancel</Button></div>
           </form>}
           {deleteTarget && <div className="editor" role="alertdialog" aria-label="Delete Thread">

@@ -1,3 +1,5 @@
+import { useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import type { GitProvider } from '../lib/auth-config'
 import type { RemoteRepository } from '../lib/git-hosting.server'
 import { Button } from './ui/button'
@@ -32,4 +34,55 @@ export function RemoteRepositoryBrowser({ repositories, repositoryId, onReposito
     <Label htmlFor="remote-story-subdir">Story subdirectory</Label>
     <Input id="remote-story-subdir" required value={subdir} onChange={e => onSubdir(e.target.value)} placeholder="story" />
   </div>
+}
+
+export type CreateStoryRequest = { title: string } & (
+  { sourceKind: 'managed' } |
+  { sourceKind: 'local'; repoPath: string; storySubdir: string } |
+  { sourceKind: GitProvider; remoteRepoId: string; storySubdir: string }
+)
+
+export function NewStoryForm({ local, hosts, loadRepositories, onCreate, onCancel, busy }: {
+  local: boolean; hosts: GitProvider[]; loadRepositories: (host: GitProvider) => Promise<RemoteRepository[]>
+  onCreate: (request: CreateStoryRequest) => void; onCancel: () => void; busy: boolean
+}) {
+  const [title, setTitle] = useState('')
+  const [sourceKind, setSourceKind] = useState<StorySource>('managed')
+  const [remoteRepoId, setRemoteRepoId] = useState('')
+  const [repoPath, setRepoPath] = useState('')
+  const [storySubdir, setStorySubdir] = useState('')
+  const remoteHost = sourceKind === 'github' || sourceKind === 'gitlab' ? sourceKind : undefined
+  const repositories = useQuery({
+    queryKey: ['remote-repositories', remoteHost],
+    queryFn: () => loadRepositories(remoteHost!),
+    enabled: !!remoteHost && hosts.includes(remoteHost),
+    retry: false,
+  })
+  function changeSource(source: StorySource) {
+    setSourceKind(source); setRemoteRepoId(''); setStorySubdir(source === 'github' || source === 'gitlab' ? 'story' : '')
+  }
+  const ready = !!title.trim() && (sourceKind === 'managed' || (sourceKind === 'local' && local && !!repoPath.trim()) ||
+    (!!remoteHost && hosts.includes(remoteHost) && !!storySubdir.trim() && !!repositories.data?.some(r => r.id === remoteRepoId)))
+  return <form className="editor" onSubmit={event => {
+    event.preventDefault()
+    if (!ready || busy) return
+    onCreate(sourceKind === 'managed' ? { title, sourceKind }
+      : sourceKind === 'local' ? { title, sourceKind, repoPath, storySubdir } : { title, sourceKind, remoteRepoId, storySubdir })
+  }}>
+    <h2>New Story</h2>
+    <StorySourcePicker value={sourceKind} local={local} hosts={hosts} onChange={changeSource} />
+    <Label htmlFor="new-story-title">Title</Label>
+    <Input id="new-story-title" autoFocus required maxLength={200} value={title} onChange={e => setTitle(e.target.value)} />
+    {remoteHost && <RemoteRepositoryBrowser repositories={repositories.data ?? []} repositoryId={remoteRepoId}
+      onRepository={setRemoteRepoId} subdir={storySubdir} onSubdir={setStorySubdir} loading={repositories.isPending}
+      error={repositories.error ? 'Unable to load repositories. Reconnect your Git account if needed.' : undefined} />}
+    {sourceKind === 'local' && <>
+      <Label htmlFor="local-repo-path">Absolute repository path</Label>
+      <Input id="local-repo-path" required value={repoPath} onChange={e => setRepoPath(e.target.value)} placeholder="/home/author/my-story" />
+      <Label htmlFor="local-story-subdir">Story subdirectory (optional)</Label>
+      <Input id="local-story-subdir" value={storySubdir} onChange={e => setStorySubdir(e.target.value)} placeholder="story" />
+    </>}
+    <div className="actions"><Button type="submit" disabled={busy || !ready}>{busy ? 'Saving…' : 'Create'}</Button>
+      <Button type="button" variant="ghost" disabled={busy} onClick={onCancel}>Cancel</Button></div>
+  </form>
 }

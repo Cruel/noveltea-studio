@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { mkdtemp, mkdir, rm, writeFile, readFile, stat, symlink } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -22,7 +22,7 @@ const commit = async (cwd: string) => {
 }
 const status = (code: number) => (error: unknown) => error instanceof Response && error.status === code
 
-async function fixture() {
+async function fixture(httpGit = false) {
   const dir = await mkdtemp(join(tmpdir(), 'studio-remote-'))
   const origin = join(dir, 'origin')
   const source = join(dir, 'source')
@@ -36,8 +36,40 @@ async function fixture() {
   await git(origin, 'clone', '--bare', source, bare)
   const token = 'sensitive-token-test'
   const requests: string[] = []
+  const gitAuth: string[] = []
+  let denyGit = false
   const server = createServer((req, res) => {
     requests.push(req.url!)
+    if (req.url!.startsWith('/git/')) {
+      const url = new URL(req.url!, 'http://localhost')
+      const auth = req.headers.authorization ?? ''
+      if (denyGit || !['x-access-token', 'oauth2'].some(user => auth === 'Basic ' + Buffer.from(user + ':' + token).toString('base64'))) {
+        res.writeHead(401); res.end('provider-private-token=' + token); return
+      }
+      gitAuth.push(Buffer.from(auth.slice(6), 'base64').toString().split(':')[0]!)
+      const child = spawn('git', ['http-backend'], { env: { PATH: process.env.PATH, GIT_PROJECT_ROOT: origin,
+        GIT_HTTP_EXPORT_ALL: '1', PATH_INFO: url.pathname.slice(4), QUERY_STRING: url.search.slice(1),
+        REQUEST_METHOD: req.method, CONTENT_TYPE: req.headers['content-type'], CONTENT_LENGTH: req.headers['content-length'],
+        HTTP_GIT_PROTOCOL: String(req.headers['git-protocol'] ?? '') }, stdio: ['pipe', 'pipe', 'ignore'] })
+      req.pipe(child.stdin)
+      const chunks: Buffer[] = []
+      child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
+      child.on('close', code => {
+        if (code) { res.writeHead(500); res.end(); return }
+        const bytes = Buffer.concat(chunks)
+        const split = bytes.indexOf('\r\n\r\n')
+        if (split < 0) { res.writeHead(500); res.end(); return }
+        for (const line of bytes.subarray(0, split).toString().split('\r\n')) {
+          const colon = line.indexOf(':')
+          if (colon < 0) continue
+          const key = line.slice(0, colon), value = line.slice(colon + 1).trim()
+          if (key.toLowerCase() === 'status') res.statusCode = Number(value.split(' ')[0])
+          else res.setHeader(key, value)
+        }
+        res.end(bytes.subarray(split + 4))
+      })
+      return
+    }
     if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(401); res.end(); return }
     const path = new URL(req.url!, 'http://localhost').pathname
     const body = path === '/user/installations' ? { total_count: 2, installations: [
@@ -56,14 +88,14 @@ async function fixture() {
   const addr = server.address()
   assert.ok(addr && typeof addr !== 'string')
   const apiURL = 'http://127.0.0.1:' + addr.port
-  const gitURL = pathToFileURL(origin).href
+  const gitURL = httpGit ? apiURL + '/git' : pathToFileURL(origin).href
   const hosting = new GitHosting({ github: new GitHubHostingProvider({ apiURL, gitURL }),
     gitlab: new GitLabHostingProvider({ apiURL: apiURL + '/api/v4', gitURL }) }, async () => token)
   const db = await openMigratedDatabase({ backend: 'sqlite', path: ':memory:' })
   const store = new StudioStore(db.shared)
   for (const id of ['alice', 'bob']) await store.ensureUser({ id, name: id, email: id + '@local.invalid', role: 'author' })
   const manager = new StoryRepoManager(store, join(dir, 'data'), 'oauth', hosting, { workspaceDir: workspace, sandbox: true })
-  return { dir, source, bare, workspace, token, hosting, store, manager, firstSha, requests,
+  return { dir, source, bare, workspace, token, hosting, store, manager, firstSha, requests, gitAuth, denyGit() { denyGit = true },
     async close() { await db.shared.close(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }) } }
 }
 
@@ -180,5 +212,34 @@ test('an unsafe or over-size remote refresh leaves the previous default branch a
     await git(f.source, 'push', f.bare, 'main')
     await assert.rejects(manager.createThread('alice', story.id, 'Submodule'), status(400))
     assert.equal(await git(story.repoPath, 'rev-parse', 'refs/remotes/origin/main'), f.firstSha)
+  } finally { await f.close() }
+})
+
+test('GitHub and GitLab smart HTTP Git credentials are ephemeral, including on failure', async () => {
+  const f = await fixture(true)
+  try {
+    for (const kind of ['github', 'gitlab'] as const) {
+      const story = await f.manager.createStory('alice', { sourceKind: kind, title: kind, remoteRepoId: '10', storySubdir: 'story' })
+      const [thread] = await f.store.listThreads('alice', story.id)
+      assert.ok(thread)
+      const username = kind === 'github' ? 'x-access-token' : 'oauth2'
+      assert.ok(f.gitAuth.includes(username))
+      const encoded = Buffer.from(username + ':' + f.token).toString('base64')
+      for (const path of [join(story.repoPath, '.git', 'config'), join(thread.worktreePath, '.git'), join(thread.worktreePath, 'story', 'record.md')]) {
+        const contents = await readFile(path, 'utf8')
+        assert.ok(!contents.includes(f.token) && !contents.includes(encoded))
+      }
+    }
+    f.denyGit()
+    try {
+      await f.manager.createStory('alice', { sourceKind: 'github', title: 'Denied', remoteRepoId: '10', storySubdir: 'story' })
+      assert.fail('Expected Git denial')
+    } catch (error) {
+      assert.ok(error instanceof Response)
+      assert.equal(error.status, 409)
+      const body = await error.text()
+      assert.match(body, /reconnect/i)
+      assert.ok(!body.includes(f.token))
+    }
   } finally { await f.close() }
 })
