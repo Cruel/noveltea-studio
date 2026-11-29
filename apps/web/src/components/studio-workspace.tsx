@@ -6,7 +6,10 @@ import { Button } from './ui/button'
 import { SettingsPanel } from './settings-panel'
 import { Inspector, type InspectorSelection } from './story-inspector'
 import type { InspectorRevision } from '../lib/story-inspector'
-import { archiveThread, createStory, createThread, deleteThread, getWorkspace, renameThread } from '../lib/studio.functions'
+import { archiveThread, createStory, createThread, deleteThread, getWorkspace, getRemoteRepositories, renameThread } from '../lib/studio.functions'
+
+import { RemoteRepositoryBrowser, StorySourcePicker, sourceLabels, type StorySource } from './remote-repository-browser'
+import { Input } from './ui/input'
 
 type Workspace = Awaited<ReturnType<typeof getWorkspace>>
 type Action = () => Promise<void>
@@ -22,11 +25,23 @@ export function StudioWorkspace() {
   const [restoredSelection, setRestoredSelection] = useState(false)
   const [form, setForm] = useState<'story' | 'thread' | 'rename' | null>(null)
   const [name, setName] = useState('')
-  const [sourceKind, setSourceKind] = useState<'managed' | 'local'>('managed')
+  const [sourceKind, setSourceKind] = useState<StorySource>('managed')
+  const [remoteRepoId, setRemoteRepoId] = useState('')
   const [repoPath, setRepoPath] = useState('')
   const [storySubdir, setStorySubdir] = useState('')
   const [actionError, setActionError] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<Workspace['threads'][number] | null>(null)
+
+  const remoteHost = sourceKind === 'github' || sourceKind === 'gitlab' ? sourceKind : undefined
+  const repositories = useQuery({
+    queryKey: ['remote-repositories', remoteHost],
+    queryFn: () => getRemoteRepositories({ data: remoteHost! }),
+    enabled: form === 'story' && !!remoteHost,
+    retry: false,
+  })
+  function changeSource(source: StorySource) {
+    setSourceKind(source); setRemoteRepoId(''); setStorySubdir(source === 'github' || source === 'gitlab' ? 'story' : '')
+  }
 
   const story = data?.stories.find(s => s.id === storyId) ?? data?.stories[0]
   const threads = data?.threads.filter(t => t.storyId === story?.id) ?? []
@@ -59,6 +74,7 @@ export function StudioWorkspace() {
   const busy = mutation.isPending
 
   function openForm(next: typeof form, initial = '') {
+    if (next === 'story') changeSource('managed')
     setName(initial); setActionError(''); setDeleteTarget(null); setForm(next)
   }
 
@@ -68,7 +84,7 @@ export function StudioWorkspace() {
       if (form === 'story') {
         const result = await createStory({ data: sourceKind === 'managed'
           ? { title: name, sourceKind }
-          : { title: name, sourceKind, repoPath, storySubdir } })
+          : sourceKind === 'local' ? { title: name, sourceKind, repoPath, storySubdir } : { title: name, sourceKind, remoteRepoId, storySubdir } })
         setStoryId(result.id); setThreadId('')
       } else if (form === 'thread' && story) {
         const result = await createThread({ data: { storyId: story.id, title: name } })
@@ -85,8 +101,8 @@ export function StudioWorkspace() {
       <section className="conversation" aria-label="Story and Thread workspace">
         <aside className="sidebar">
           <div className="section-heading"><span>Stories</span><Button size="icon-sm" variant="ghost" aria-label="New Story" disabled={busy} onClick={() => openForm('story')}><Plus /></Button></div>
-          {data?.stories.map(s => <button key={s.id} className="navigation" aria-description={s.sourceKind === 'local' ? 'Connected local repository' : 'Studio-managed repository'} aria-current={story?.id === s.id ? 'true' : undefined}
-            disabled={busy} onClick={() => { setStoryId(s.id); setThreadSettingsId(null); setThreadId(''); setForm(null); setDeleteTarget(null) }}>{s.sourceKind === 'local' ? <FolderGit2 size={16} aria-hidden="true" /> : <Folder size={16} aria-hidden="true" />}<span>{s.title}</span><small className="nav-badge" title={s.sourceKind === 'local' ? 'Connected local repository' : 'Studio-managed repository'} aria-hidden="true">{s.sourceKind === 'local' ? 'Local' : 'Managed'}</small></button>)}
+          {data?.stories.map(s => <button key={s.id} className="navigation" aria-description={s.sourceKind === 'managed' ? 'Studio-managed repository' : s.sourceKind === 'local' ? 'Connected local repository' : 'Connected ' + sourceLabels[s.sourceKind as StorySource] + ' repository'} aria-current={story?.id === s.id ? 'true' : undefined}
+            disabled={busy} onClick={() => { setStoryId(s.id); setThreadSettingsId(null); setThreadId(''); setForm(null); setDeleteTarget(null) }}>{s.sourceKind !== 'managed' ? <FolderGit2 size={16} aria-hidden="true" /> : <Folder size={16} aria-hidden="true" />}<span>{s.title}</span><small className="nav-badge" title={s.sourceKind === 'managed' ? 'Studio-managed repository' : s.sourceKind === 'local' ? 'Connected local repository' : 'Connected ' + sourceLabels[s.sourceKind as StorySource] + ' repository'} aria-hidden="true">{s.sourceKind === 'managed' ? 'Managed' : s.sourceKind === 'local' ? 'Local' : sourceLabels[s.sourceKind as StorySource]}</small></button>)}
           {!data?.stories.length && <p className="hint">Create or connect a Story to begin.</p>}
           <div className="section-heading thread-heading"><span>Threads</span><Button size="icon-sm" variant="ghost" aria-label="New Thread" disabled={busy || !story} onClick={() => openForm('thread')}><Plus /></Button></div>
           {threads.map(t => <button key={t.id} className="navigation" aria-description={t.parentThreadId ? 'Forked Thread' : undefined} aria-current={thread?.id === t.id ? 'true' : undefined}
@@ -107,14 +123,16 @@ export function StudioWorkspace() {
           {actionError && <p className="error" role="alert">{actionError}</p>}
           {form && <form className="editor" onSubmit={submit}>
             <h2>{form === 'story' ? 'New Story' : form === 'thread' ? 'New Thread' : 'Rename Thread'}</h2>
-            {form === 'story' && <label>Source<select aria-label="Source" value={sourceKind} onChange={e => setSourceKind(e.target.value === 'local' ? 'local' : 'managed')}>
-              <option value="managed">Studio-managed repository</option>{data?.authMode !== 'oauth' && <option value="local">Connect local Git repository</option>}</select></label>}
-            <label>Title<input autoFocus required maxLength={200} value={name} onChange={e => setName(e.target.value)} /></label>
+            {form === 'story' && <StorySourcePicker value={sourceKind} local={data?.authMode !== 'oauth'} hosts={data?.gitHosts ?? []} onChange={changeSource} />}
+            <label>Title<Input autoFocus required maxLength={200} value={name} onChange={e => setName(e.target.value)} /></label>
+            {form === 'story' && remoteHost && <RemoteRepositoryBrowser repositories={repositories.data ?? []} repositoryId={remoteRepoId}
+              onRepository={setRemoteRepoId} subdir={storySubdir} onSubdir={setStorySubdir} loading={repositories.isPending}
+              error={repositories.error ? 'Unable to load repositories. Reconnect your Git account if needed.' : undefined} />}
             {form === 'story' && sourceKind === 'local' && <>
               <label>Absolute repository path<input required value={repoPath} onChange={e => setRepoPath(e.target.value)} placeholder="/home/author/my-story" /></label>
               <label>Story subdirectory (optional)<input value={storySubdir} onChange={e => setStorySubdir(e.target.value)} placeholder="story" /></label>
             </>}
-            <div className="actions"><Button type="submit" disabled={busy || !name.trim()}>{busy ? 'Saving…' : form === 'rename' ? 'Save' : 'Create'}</Button>
+            <div className="actions"><Button type="submit" disabled={busy || !name.trim() || (form === 'story' && !!remoteHost && (!remoteRepoId || !storySubdir.trim()))}>{busy ? 'Saving…' : form === 'rename' ? 'Save' : 'Create'}</Button>
               <Button type="button" variant="ghost" disabled={busy} onClick={() => setForm(null)}>Cancel</Button></div>
           </form>}
           {deleteTarget && <div className="editor" role="alertdialog" aria-label="Delete Thread">

@@ -8,6 +8,7 @@ import { openMigratedDatabase } from '../src/db/migrations'
 import { StudioStore } from '../src/db/studio-store'
 import type { DatabaseOptions } from '../src/db/kysely-connection'
 import { withDisposablePostgres } from '../src/db/disposable-postgres'
+import { repositoryToken } from '../src/lib/git-hosting.server'
 import { createStudioAuth } from '../src/lib/auth.server'
 import { requireUser } from '../src/lib/session.server'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
@@ -123,5 +124,23 @@ test('OAuth callbacks link distinct provider emails only through explicit authen
     assert.equal(new URL(explicit.headers.get('location')!, config.baseURL).href, config.baseURL + '/')
     const accounts = await auth.api.listUserAccounts({ headers: new Headers({ cookie: sessionCookie }) })
     assert.deepEqual(accounts.map(account => account.providerId).sort(), ['github', 'gitlab'])
+    const store = new StudioStore(db.shared)
+    const ownerId = session.user.id
+    assert.equal(await repositoryToken(auth, store, ownerId, 'github'), 'test-access')
+    const githubId = await store.gitAccountId(ownerId, 'github')
+    assert.ok(githubId)
+    await db.db.updateTable('accounts').set({ accessTokenExpiresAt: new Date(0).toISOString() }).where('id', '=', githubId).execute()
+    const provider = ctx.socialProviders.find(p => p.id === 'github')!
+    provider.refreshAccessToken = async token => {
+      assert.equal(token, 'test-refresh')
+      return { accessToken: 'rotated-access', refreshToken: 'rotated-refresh', accessTokenExpiresAt: new Date(Date.now() + 600000) }
+    }
+    assert.equal(await repositoryToken(auth, store, ownerId, 'github'), 'rotated-access')
+    const stored = await db.db.selectFrom('accounts').selectAll().where('id', '=', githubId).executeTakeFirstOrThrow()
+    assert.notEqual(stored.accessToken, 'rotated-access')
+    assert.notEqual(stored.refreshToken, 'rotated-refresh')
+    await db.db.updateTable('accounts').set({ accessTokenExpiresAt: new Date(0).toISOString() }).where('id', '=', githubId).execute()
+    provider.refreshAccessToken = async () => { throw new Error('private-provider-error') }
+    await assert.rejects(repositoryToken(auth, store, ownerId, 'github'), error => error instanceof Response && error.status === 409)
   } finally { await db.shared.close() }
 })

@@ -280,7 +280,7 @@ initial_knowledge: []
     for (let i = 0; i < 105; i++) git('-c', 'user.name=Test', '-c', 'user.email=test@local.invalid', 'commit', '--allow-empty', '-m', 'Pre-attachment commit ' + i)
     await writeFile(join(local, 'story', 'characters', 'ada.md'), 'dirty')
     await page.getByRole('button', { name: 'New Story', exact: true }).click()
-    await page.getByLabel('Source', { exact: true }).selectOption('local')
+    await page.getByRole('button', { name: 'Connect local Git repository' }).click()
     await page.getByLabel('Title', { exact: true }).fill('Connected Story')
     await page.getByLabel('Absolute repository path').fill(local)
     await page.getByLabel('Story subdirectory (optional)').fill('story')

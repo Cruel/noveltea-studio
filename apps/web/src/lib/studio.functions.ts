@@ -1,6 +1,6 @@
 import { createMiddleware, createServerFn } from '@tanstack/react-start'
 import { z } from 'zod'
-import { setResponseStatus } from '@tanstack/react-start/server'
+import { getRequest, setResponseStatus } from '@tanstack/react-start/server'
 import { NoResultError } from 'kysely'
 import { authError } from './session.server'
 import { studioContext } from './studio.server'
@@ -19,15 +19,24 @@ const title = z.string().trim().min(1).max(200)
 export const storyInput = z.discriminatedUnion('sourceKind', [
   z.object({ sourceKind: z.literal('managed'), title }),
   z.object({ sourceKind: z.literal('local'), title, repoPath: z.string().min(1), storySubdir: z.string().optional() }),
+  z.object({ sourceKind: z.enum(['github', 'gitlab']), title, remoteRepoId: z.string().regex(/^\d+$/), storySubdir: z.string().max(1024) }),
 ])
 
 export const getWorkspace = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).handler(async () => {
-  const { user, store, config } = await studioContext()
+  const { user, store, config, auth, hosting } = await studioContext()
   const stories = (await store.listStories(user.id)).filter(s => config.mode === 'local' || s.sourceKind !== 'local')
   const threads = (await Promise.all(stories.map(story => store.listThreads(user.id, story.id)))).flat()
-  return { authMode: config.mode, stories: stories.map(({ id, title, sourceKind, storySubdir }) => ({ id, title, sourceKind, storySubdir })),
+  const connected = auth ? await auth.api.listUserAccounts({ headers: getRequest().headers }) : []
+  const gitHosts = hosting.kinds.filter(kind => connected.some(a => a.providerId === kind))
+  return { gitHosts, authMode: config.mode, stories: stories.map(({ id, title, sourceKind, storySubdir }) => ({ id, title, sourceKind, storySubdir })),
     threads: threads.map(({ id, storyId, title, defaultMode, parentThreadId }) => ({ id, storyId, title, defaultMode, parentThreadId })) }
 })
+
+export const getRemoteRepositories = createServerFn({ method: 'GET' }).middleware([ownerBoundary])
+  .validator(z.enum(['github', 'gitlab'])).handler(async ({ data }) => {
+    const { user, hosting } = await studioContext()
+    return hosting.list(user.id, data)
+  })
 
 export const getMessages = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).validator(id).handler(async ({ data }) => {
   const { user, turns } = await studioContext()

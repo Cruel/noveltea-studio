@@ -6,7 +6,7 @@ import { storedStudioJson, studioTimestamp } from './kysely-values'
 const now = () => studioTimestamp(new Date())
 const guard = (ownerId: string, kind: WriteGuard['kind'], id: string): WriteGuard => ({ ownerId, kind, id })
 
-export type StoryInput = Pick<Stories, 'id' | 'title' | 'repoPath' | 'storySubdir'> & { sourceKind: 'managed' | 'local' }
+export type StoryInput = Pick<Stories, 'id' | 'title' | 'repoPath' | 'storySubdir'> & { sourceKind: 'managed' | 'local' | 'github' | 'gitlab' } & Partial<Pick<Stories, 'remoteRepoId' | 'remoteFullName' | 'defaultBranch'>>
 export type ThreadInput = Pick<Threads, 'id' | 'storyId' | 'title' | 'branchName' | 'worktreePath'> & Partial<Pick<Threads, 'parentThreadId' | 'forkedFromCheckpointId' | 'forkedFromCommitSha' | 'defaultMode' | 'roleOverridesJson' | 'budgetOverridesJson' | 'baseSha'>>
 
 export class StudioStore {
@@ -26,6 +26,16 @@ export class StudioStore {
 
   listStories(ownerId: string) {
     return this.db.read.selectFrom('stories').selectAll().where('ownerId', '=', ownerId).orderBy('createdAt').orderBy('id').execute()
+  }
+
+  async gitAccountId(ownerId: string, providerId: string) {
+    const account = await this.db.read.selectFrom('accounts').select('id').where('userId', '=', ownerId)
+      .where('providerId', '=', providerId).orderBy('createdAt').orderBy('id').executeTakeFirst()
+    return account?.id
+  }
+
+  listRemoteStories() {
+    return this.db.read.selectFrom('stories').selectAll().where('sourceKind', 'in', ['github', 'gitlab']).execute()
   }
 
   getStory(ownerId: string, id: string) {

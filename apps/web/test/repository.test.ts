@@ -25,7 +25,7 @@ test('managed and connected Stories have independent Thread worktrees and preser
     const [initial] = await store.listThreads(user.id, managed.id)
     assert.ok(initial)
     assert.equal(await git(initial.worktreePath, 'branch', '--show-current'), initial.branchName)
-    assert.equal((await manager.resolveThread(user.id, initial.id)).storyRoot, initial.worktreePath)
+    assert.equal((await manager.resolveThread(user.id, initial.id)).storyRoot, join(initial.worktreePath, "story"))
     const other = await store.ensureUser({ id: 'other', name: 'Other', email: 'other@local.invalid', role: 'author' })
     await assert.rejects(manager.resolveThread(other.id, initial.id))
     await assert.rejects(manager.createThread(other.id, managed.id, 'Unauthorized'))

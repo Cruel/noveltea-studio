@@ -261,7 +261,7 @@ export class EmbeddedTurnService implements TurnService {
   }
 
   async forkThread(input: ForkRequest) {
-    return this.withLifecycle(input, () => this.createFork(input))
+    return this.withLifecycle(input, () => this.repos.serializeAttachments(() => this.createFork(input)))
   }
 
   private async createFork(input: ForkRequest) {
@@ -270,7 +270,7 @@ export class EmbeddedTurnService implements TurnService {
     const result = await this.engine.forkThread({
       ownerId: input.ownerId, sourceThreadId: input.threadId, targetThreadId: target.id,
       targetStoryRoot: storyRoot, targetBranch: target.branchName, checkpointId: input.checkpointId,
-    })
+    }, revision => this.repos.admitFork(input.ownerId, source.storyId, revision))
     await this.store.createThread(input.ownerId, { ...target, parentThreadId: source.id,
       baseSha: source.baseSha, forkedFromCheckpointId: result.sourceCheckpointId, forkedFromCommitSha: result.commitSha,
       defaultMode: source.defaultMode, roleOverridesJson: source.roleOverridesJson, budgetOverridesJson: source.budgetOverridesJson })

@@ -33,6 +33,15 @@ export function studioDataDir() {
   return resolve(process.env.STUDIO_DATA_DIR || '.local/studio')
 }
 
+export function studioWorkspaceDir() {
+  loadStudioEnv()
+  const data = studioDataDir()
+  const workspace = resolve(process.env.STUDIO_GIT_CACHE_DIR || data + '-git')
+  if (workspace === data || workspace.startsWith(data + '/') || data.startsWith(workspace + '/'))
+    throw new Error('STUDIO_GIT_CACHE_DIR must be separate from STUDIO_DATA_DIR')
+  return workspace
+}
+
 export function databaseOptions(): DatabaseOptions {
   loadStudioEnv()
   return process.env.DATABASE_URL

@@ -65,7 +65,7 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
   }
   const a = await user('author-a')
   const b = await user('author-b')
-  const repos = new StoryRepoManager(store, dataDir, 'oauth')
+  const repos = new StoryRepoManager(store, dataDir, 'oauth', undefined, { workspaceDir: dataDir + '-git' })
   const story = await repos.createStory(a.id, { sourceKind: 'managed', title: 'Private Story A' })
   const [thread] = await store.listThreads(a.id, story.id)
   assert.ok(thread)
@@ -182,7 +182,7 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
     await bPage.getByText('Create or connect a Story to begin.').waitFor()
     assert.equal(await bPage.getByRole('button', { name: 'Private Story A' }).count(), 0)
     await bPage.getByRole('button', { name: 'New Story', exact: true }).click()
-    assert.equal(await bPage.getByRole('option', { name: 'Connect local Git repository' }).count(), 0)
+    assert.equal(await bPage.getByRole('button', { name: 'Connect local Git repository' }).count(), 0)
     await bPage.getByLabel('Title', { exact: true }).fill('Private Story B')
     await bPage.getByRole('button', { name: 'Create', exact: true }).click()
     await bPage.getByRole('button', { name: 'Private Story B' }).waitFor()

@@ -23,7 +23,8 @@ After building, run `pnpm --filter @noveltea/studio test:auth:http` to verify th
 ## Persistence
 
 - `.env` (at the repository root, copied from `.env.example`): loaded automatically for local development, Vite, and LangGraph Studio without overwriting shell environment variables.
-- `STUDIO_DATA_DIR`: directory for managed repositories, linked Thread worktrees and the default SQLite database (defaults to `.local/studio` relative to the Web package).
+- `STUDIO_DATA_DIR`: directory for Pi sessions, checkpoints and the default SQLite database (defaults to `.local/studio` relative to the Web package).
+- `STUDIO_GIT_CACHE_DIR`: separate workspace root (defaults to the data directory path with a `-git` suffix). It must not overlap the data directory.
 - `DATABASE_URL`: optional PostgreSQL connection URL. When set, startup migrates that database's selected schema instead of SQLite. The Git data directory remains local.
 - `pnpm --filter @noveltea/studio migrate`: apply the Kysely migrations explicitly; normal startup also migrates.
 - `pnpm --filter @noveltea/studio typegen` / `typegen:check`: regenerate or verify the physical schema types from a fresh SQLite database.
@@ -34,7 +35,11 @@ Kysely owns application records only. LangGraph execution state, Pi conversation
 
 ## Stories and Threads
 
-Managed Stories start with an empty initial commit on `main`; both managed and connected Stories receive an initial Main Thread. Connect a local repository by its absolute Git root and optionally provide a committed Story subdirectory (e.g. `story`). New Threads branch from the repository's committed HEAD, never from dirty files in the primary checkout. Each Thread has its own linked worktree. Archiving hides the Thread but preserves it. Deletion removes the linked worktree and cascades message/steering rows; committed branches are retained. Deletion refuses dirty or mismatched worktrees to avoid losing uncommitted work.
+Managed Stories start with a `story/` directory tracked by an empty `.gitkeep` on `main`; both managed and connected Stories receive an initial Main Thread. Connect a local repository by its absolute Git root and optionally provide a committed Story subdirectory (e.g. `story`). New Threads branch from the repository's committed HEAD (or freshly fetched remote default branch), never from dirty files in the primary checkout. Each Thread records its attachment base SHA independently.
+
+In OAuth mode, New Story lists linked, enabled Git hosts. GitHub discovery uses writable GitHub App installations; GitLab lists writable member projects. Select a repository and enter its committed Story subdirectory. Remote repository URLs are derived server-side, never accepted from the browser. Reconnect expired accounts in Connected Git Accounts.
+
+The workspace root contains durable `managed/<owner>/<story>/` repositories and linked worktrees, evictable `remotes/<owner>/<story>/` repositories and linked worktrees, and local-mode host-repository worktrees. Remote limits are configured by `STUDIO_GIT_OWNER_BYTES`, `STUDIO_GIT_GLOBAL_BYTES`, `STUDIO_GIT_STORY_BYTES`, and `STUDIO_GIT_STORY_BLOBS` (defaults in `.env.example`). Active or archived Thread rows, unpushed Studio branches, and retained NovelTea refs prevent eviction. A previously evicted remote Story can be attached again. Cache limits are application-level admission and eviction limits, not filesystem quotas: operators should also bound the workspace volume itself to constrain transient Git transfer and agent-write growth. Existing pre-segmentation local-mode Thread paths are retained in unsandboxed local mode so persisted checkpoints are not invalidated; migrating an existing workspace into sandboxed OAuth deployment requires a separate data migration. Each Thread has its own linked worktree. Archiving hides the Thread but preserves it. Deletion removes the linked worktree and cascades message/steering rows; committed branches are retained. Deletion refuses dirty or mismatched worktrees to avoid losing uncommitted work.
 
 ## Role profiles and Turn budgets
 

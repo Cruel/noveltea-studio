@@ -50,7 +50,7 @@ export function ConnectedAccountsView({ providers, accounts }: { providers: GitP
           {index > 0 && <Separator />}
           <div className="flex items-center justify-between gap-3">
             <span>{names[provider]}</span>
-            {accounts.some(account => account.providerId === provider) ? <Badge variant="secondary">Connected</Badge> :
+            {accounts.some(account => account.providerId === provider) ? <div className="flex items-center gap-2"><Badge variant="secondary">Connected</Badge><Button variant="outline" size="sm" disabled={busy} onClick={() => void link(provider)}>Reconnect {names[provider]}</Button></div> :
               <Button variant="outline" disabled={busy} onClick={() => void link(provider)}>Connect {names[provider]}</Button>}
           </div>
         </div>)}

@@ -1,16 +1,18 @@
 import { createPiRuntimeProvider } from '@noveltea/engine'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
+import { mkdir, realpath } from 'node:fs/promises'
 import { KyselySteeringStore } from '../db/steering-store'
 import { EmbeddedTurnService } from './embedded-turn-service.server'
 import { openCheckpointer } from './checkpointer.server'
 import { openMigratedDatabase } from '../db/migrations'
-import { databaseOptions, studioDataDir } from '../db/options'
+import { databaseOptions, studioDataDir, studioWorkspaceDir } from '../db/options'
 import { StudioStore } from '../db/studio-store'
 import { getRequest } from '@tanstack/react-start/server'
 import { readAuthConfig } from './auth-config'
 import { createStudioAuth } from './auth.server'
 import { requireUser } from './session.server'
 import { SettingsService } from './settings.server'
+import { createGitHosting } from './git-hosting.server'
 import { StoryRepoManager } from './story-repo.server'
 
 async function initializeStudio() {
@@ -26,7 +28,15 @@ async function initializeStudio() {
       const user = await requireUser(store)
       await settings.get(user.id)
     }
-    const repos = new StoryRepoManager(store, studioDataDir(), config.mode)
+    const hosting = createGitHosting(config, store, auth)
+    const workspaceDir = studioWorkspaceDir()
+    await mkdir(workspaceDir, { recursive: true, mode: 0o700 })
+    await mkdir(studioDataDir(), { recursive: true, mode: 0o700 })
+    const dataRoot = await realpath(studioDataDir())
+    const workspaceRoot = await realpath(workspaceDir)
+    if (workspaceRoot !== workspaceDir || workspaceRoot === dataRoot || workspaceRoot.startsWith(dataRoot + sep) || dataRoot.startsWith(workspaceRoot + sep))
+      throw new Error('STUDIO_GIT_CACHE_DIR must be a separate non-symlink workspace root')
+    const repos = new StoryRepoManager(store, studioDataDir(), config.mode, hosting, { workspaceDir })
     const turns = new EmbeddedTurnService(store, repos, settings, {
       runtime: config.mode === 'local'
         ? createPiRuntimeProvider({ sessionsDir: join(studioDataDir(), 'pi-sessions') })
@@ -35,7 +45,7 @@ async function initializeStudio() {
       steeringStore: new KyselySteeringStore(connection.shared),
     })
     const inspector = turns.inspector
-    return { store, repos, turns, settings, inspector, config, auth }
+    return { store, repos, turns, settings, inspector, config, auth, hosting }
   } catch (error) {
     await connection.shared.close()
     throw error
