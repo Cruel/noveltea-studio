@@ -12,6 +12,7 @@ export interface SandboxIdentity { ownerId: string; threadId: string; mode: Sand
 export interface SandboxTransport {
   acquire(identity: SandboxIdentity): Promise<string>;
   execute(identity: SandboxIdentity, lease: string, tool: FileTool, params: unknown): Promise<unknown>;
+  renew(identity: SandboxIdentity, lease: string): Promise<void>;
   dispose(identity: SandboxIdentity, lease: string): Promise<void>;
 }
 export const SANDBOX_REQUEST_LIMIT = 8 * 1024 * 1024;
@@ -59,6 +60,9 @@ export class SandboxClient implements SandboxTransport {
   execute(identity: SandboxIdentity, lease: string, tool: FileTool, params: unknown) {
     return this.call("/execute", { ...identity, lease, tool, params });
   }
+  async renew(identity: SandboxIdentity, lease: string) {
+    await this.call("/renew", { ...identity, lease });
+  }
   async dispose(identity: SandboxIdentity, lease: string) {
     await this.call("/dispose", { ...identity, lease });
   }
@@ -72,6 +76,15 @@ export async function createDockerWorkspaceBackend(context: WorkspaceBackendCont
   // planner or reviewer session. A writer owns exactly one step-scoped lease.
   const writerLease = identity.mode === "rw" ? await transport.acquire(identity) : undefined;
   let disposed = false;
+  // A long model-thinking interval is not an orphaned writer. Renew only
+  // while this worker owns the step; process death naturally stops renewal.
+  let renewal: Promise<void> | undefined;
+  const heartbeat = writerLease ? setInterval(() => {
+    if (!disposed) renewal ??= transport.renew(identity, writerLease)
+      .catch(() => { /* A subsequent tool or disposal must still verify the lease. */ })
+      .finally(() => { renewal = undefined; });
+  }, 60_000) : undefined;
+  heartbeat?.unref();
   const call = async <T>(tool: FileTool, params: unknown): Promise<T> => {
     if (disposed) throw new Error("Workspace has been disposed.");
     if (identity.mode === "ro" && !READ_ONLY_FILE_TOOLS.includes(tool)) throw new Error("Read-only workspace.");
@@ -83,6 +96,8 @@ export async function createDockerWorkspaceBackend(context: WorkspaceBackendCont
     installedSkills: context.installedSkills,
     async dispose() {
       disposed = true;
+      if (heartbeat) clearInterval(heartbeat);
+      await renewal;
       if (writerLease) await transport.dispose(identity, writerLease);
     },
     read: async params => {

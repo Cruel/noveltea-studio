@@ -5,10 +5,12 @@ import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { request } from 'node:http'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ACTIVE_NOVELTEA_SKILLS, SandboxClient, StoryEngine, createStoryGraph, createDockerWorkspaceBackend, createLocalWorkspaceBackend, requiredSandboxFactory, resolveInstalledSkills, type PiRunRequest, type SandboxIdentity } from '@noveltea/engine'
 import { openMigratedDatabase } from '../src/db/migrations'
+import { withDisposablePostgres } from '../src/db/disposable-postgres'
+import type { DatabaseOptions } from '../src/db/kysely-connection'
 import { StudioStore } from '../src/db/studio-store'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
 import { createControllerServer, createSandboxDocker, dockerCommand, resolveSandboxMount, SandboxController, SandboxError, type SandboxDocker, type SandboxMount } from '../src/lib/sandbox-controller.server'
@@ -18,9 +20,11 @@ const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd,
 const record = (type: string, name: string, fields: string, body: string) =>
   `---\nschema: '0.1'\ntype: ${type}\nid: ${type}.${name}\ntitle: ${name}\nstatus: draft\ndecisions: []\n${fields}---\n${body}\n`
 
-async function fixture(t: TestContext, real: boolean) {
+async function fixture(t: TestContext, real: boolean, options?: DatabaseOptions) {
   const dir = await mkdtemp(join(tmpdir(), 'nt-sandbox-'))
-  const db = await openMigratedDatabase({ backend: 'sqlite', path: ':memory:' })
+  const dataDir = join(dir, 'data')
+  await mkdir(dataDir)
+  const db = await openMigratedDatabase(options ?? { backend: 'sqlite', path: join(dataDir, 'studio.sqlite') })
   const namespace = 'cert-' + randomUUID()
   const volumes: string[] = []
   const volume = async (suffix: string) => {
@@ -119,7 +123,7 @@ async function fixture(t: TestContext, real: boolean) {
     req.on('error', no); req.end(data)
   })
   const backend = (step: 'planner' | 'author' | 'reviewer') => createDockerWorkspaceBackend({ ...key, storyRoot, step, installedSkills: inventory }, client)
-  return { dir, db, store, story, thread, storyRoot, skills, key, ro, rw, client, raw, controller, backend, containers, calls,
+  return { dir, dataDir, cache, namespace, db, store, story, thread, storyRoot, skills, key, ro, rw, client, raw, controller, backend, containers, calls,
     advance: () => { clock += 101 }, parallel: () => parallel, docker, inventory }
 }
 
@@ -202,6 +206,97 @@ test('Controller authorizes only owner-scoped, canonical catalog projections', a
   assert.equal(await f.raw(f.ro), 200)
   assert.equal([...f.containers.values()][0]?.mount.storyRoot, f.storyRoot)
   assert.equal([...f.containers.values()][0]?.mount.subpath, `managed/owner/${f.story.id}/worktrees/${f.thread.id}/story`)
+})
+
+
+test('Writer renewal preserves a live author step and orphan TTL removes an abandoned writer', async t => {
+  const f = await fixture(t, false)
+  const lease = await f.client.acquire(f.rw)
+  f.advance()
+  await f.client.renew(f.rw, lease)
+  await f.controller.reap()
+  assert.equal((await f.docker.list()).length, 1)
+  await assert.rejects(f.client.acquire(f.rw), /HTTP 409/)
+  f.advance()
+  await f.controller.reap()
+  assert.deepEqual(await f.docker.list(), [])
+  await assert.rejects(f.client.renew(f.rw, lease), /HTTP 409/)
+  const replacement = await f.client.acquire(f.rw)
+  assert.notEqual(lease, replacement)
+  await assert.rejects(f.client.execute(f.rw, lease, 'write', { path: 'late.md', content: 'stale' }), /HTTP 409/)
+  await f.client.dispose(f.rw, replacement)
+})
+
+const pgUrl = process.env.NT_TEST_PG_URL ?? process.env.DATABASE_URL
+test('Postgres catalog authorizes a remote Story mount only for its owner', { skip: !pgUrl }, async t => {
+  await withDisposablePostgres(pgUrl!, async options => {
+    await t.test('owner-scoped remotes namespace', async sub => {
+      const f = await fixture(sub, false, options)
+      const worktreePath = join(f.cache.path, 'remotes', 'other', 'remote-story', 'worktrees', 'remote-thread')
+      const storyRoot = join(worktreePath, 'nested', 'story')
+      await mkdir(storyRoot, { recursive: true })
+      await f.store.createStory('other', { id: 'remote-story', title: 'Remote', sourceKind: 'github',
+        repoPath: join(f.cache.path, 'remotes', 'other', 'remote-story', 'repo'), storySubdir: 'nested/story',
+        remoteRepoId: '123', remoteFullName: 'owner/repo', defaultBranch: 'main' }, {
+        id: 'remote-thread', storyId: 'remote-story', title: 'Remote Thread', branchName: 'studio/remote-thread',
+        worktreePath, baseSha: 'a'.repeat(40),
+      })
+      const identity: SandboxIdentity = { ownerId: 'other', threadId: 'remote-thread', mode: 'ro' }
+      assert.equal(await f.raw({ ...identity, ownerId: 'owner' }), 404)
+      assert.equal(await f.raw(identity), 200)
+      assert.equal([...f.containers.values()][0]?.mount.subpath, 'remotes/other/remote-story/worktrees/remote-thread/nested/story')
+    })
+  })
+})
+
+test('Standalone controller reaps real orphan containers at startup and serves its private Unix socket', {
+  skip: process.env.NT_DOCKER_TEST !== '1', timeout: 60_000,
+}, async t => {
+  const f = await fixture(t, true)
+  await f.client.acquire(f.rw)
+  const [orphan] = await f.docker.list()
+  assert.ok(orphan)
+  const socket = join(f.dir, 'standalone.sock')
+  const tokenFile = join(f.dir, 'token')
+  const env = { ...process.env,
+    STUDIO_DATA_DIR: f.dataDir, STUDIO_GIT_CACHE_DIR: f.cache.path,
+    NT_SANDBOX_SOCKET: socket, NT_SANDBOX_TOKEN_FILE: tokenFile,
+    NT_SANDBOX_CACHE_VOLUME: f.cache.name, NT_SANDBOX_SKILLS_VOLUME: f.skills.name,
+    NT_SANDBOX_NAMESPACE: f.namespace, NT_SANDBOX_IMAGE: process.env.NT_SANDBOX_TEST_IMAGE ?? 'noveltea-studio-sandbox:local',
+  }
+  delete (env as NodeJS.ProcessEnv).DATABASE_URL
+  const child = spawn(process.execPath, ['--import', 'tsx', 'src/lib/sandbox-controller-cli.ts'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+  let logs = ''
+  child.stderr.on('data', chunk => { logs += chunk })
+  child.stdout.resume()
+  const exited = new Promise<number | null>((yes, no) => { child.once('error', no); child.once('exit', yes) })
+  const health = () => new Promise<number>((yes, no) => {
+    const req = request({ socketPath: socket, method: 'GET', path: '/health', headers: { Authorization: 'Bearer ' + token } }, res => {
+      res.resume(); res.on('end', () => yes(res.statusCode!))
+    })
+    req.on('error', no); req.end()
+  })
+  try {
+    let ready = false
+    for (let i = 0; i < 150 && child.exitCode === null; i++) {
+      if (await health().catch(() => 0) === 200) { ready = true; break }
+      await delay(50)
+    }
+    assert.ok(ready, logs)
+    assert.ok(!(await f.docker.list()).includes(orphan))
+    const client = new SandboxClient(socket, tokenFile)
+    const lease = await client.acquire(f.ro)
+    const result = await client.execute(f.ro, lease, 'read', { path: 'characters/mara.md' }) as { content: string }
+    assert.match(result.content, /harbr/)
+    await client.acquire(f.rw)
+    child.kill('SIGTERM')
+    assert.equal(await exited, 0, logs)
+    assert.deepEqual(await f.docker.list(), [])
+    await assert.rejects(health())
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    await exited.catch(() => {})
+  }
 })
 
 for (const real of [false, true]) {

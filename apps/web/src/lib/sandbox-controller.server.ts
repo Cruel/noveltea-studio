@@ -234,6 +234,15 @@ export class SandboxController {
       lease.touched = this.now()
     }
   }
+  async renew(identity: SandboxIdentity, id: string) {
+    const key = this.key(identity)
+    await this.locked(key, async () => {
+      const lease = this.leases.get(key)
+      if (identity.mode !== 'rw' || !lease || lease.id !== id || lease.poisoned)
+        throw new SandboxError(409, 'Writer sandbox lease is not active.')
+      lease.touched = this.now()
+    })
+  }
   async dispose(identity: SandboxIdentity, id: string) {
     const key = this.key(identity)
     await this.locked(key, async () => {
@@ -295,6 +304,11 @@ export function createControllerServer(controller: SandboxController, token: str
       if (req.url === '/execute') {
         const { lease, tool, params, ...identity } = z.strictObject({ ...leaseFields, tool: z.enum(FILE_TOOLS), params: z.unknown() }).parse(body)
         return send(200, await controller.execute(identity, lease, tool, params))
+      }
+      if (req.url === '/renew') {
+        const { lease, ...identity } = z.strictObject(leaseFields).parse(body)
+        await controller.renew(identity, lease)
+        return send(200, { renewed: true })
       }
       if (req.url === '/dispose') {
         const { lease, ...identity } = z.strictObject(leaseFields).parse(body)

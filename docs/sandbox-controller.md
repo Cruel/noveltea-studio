@@ -44,7 +44,9 @@ The native CLI and Git are deliberately not installed in the Alpine sandbox.
 Read-only steps share a container with concurrent execution. Writable steps
 acquire an exclusive lease; disposal stops the container with zero grace
 period and removes it before the engine snapshots the draft. The controller
-reaps idle leases after five minutes, and reconciles containers in its
+reaps idle leases after five minutes; a live writer renews its lease once a
+minute even while the model is thinking. Worker death stops renewal. The
+controller reconciles containers in its
 deployment namespace at startup. If a controller dies without unlinking its
 Unix socket, verify the previous process is gone before removing the stale
 socket and restarting; never unlink an active controller socket. If the
