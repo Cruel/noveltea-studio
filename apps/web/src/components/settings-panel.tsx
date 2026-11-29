@@ -1,6 +1,7 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { RoleScope, TurnBudget } from '@noveltea/engine'
+import { PiCredentialsPanel } from './pi-credentials-panel'
 import { Button } from './ui/button'
 import { getSettings, getThreadSettings, saveSettings, saveThreadSettings } from '../lib/studio.functions'
 import { baseScopes, preferredThinking, validateProfiles, budgetSchema, type LocalPiModel, type ModelCatalog, type OwnerSettings, type RoleProfile, type ThreadSettings } from '../lib/settings'
@@ -95,6 +96,9 @@ export function OwnerSettingsForm({ initial, catalog, onSave, onCancel, onRefres
   initial: OwnerSettings; catalog: ModelCatalog; onSave: (settings: OwnerSettings) => Promise<unknown>; onCancel: () => void; onRefresh: () => Promise<OwnerSettings | undefined>
 }) {
   const [draft, setDraft] = useState(initial)
+  useEffect(() => {
+    if (initial.profiles.length) setDraft(d => d.profiles.length ? d : { ...d, profiles: initial.profiles })
+  }, [initial.profiles])
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   async function submit(e: FormEvent) {
@@ -160,7 +164,7 @@ export function ThreadSettingsForm({ initial, owner, catalog, onSave, onCancel }
   </form>
 }
 
-export function SettingsPanel({ threadId, onClose }: { threadId?: string; onClose: () => void }) {
+export function SettingsPanel({ threadId, onClose, authMode }: { threadId?: string; authMode?: 'local' | 'oauth'; onClose: () => void }) {
   const client = useQueryClient()
   const owner = useQuery({ queryKey: ['settings'], queryFn: () => getSettings(), staleTime: 0 })
   const thread = useQuery({ queryKey: ['thread-settings', threadId], queryFn: () => getThreadSettings({ data: threadId! }), enabled: !!threadId })
@@ -182,5 +186,5 @@ export function SettingsPanel({ threadId, onClose }: { threadId?: string; onClos
   if (!owner.data || (threadId && !thread.data)) return <div className="editor"><p>Loading settings…</p><Button onClick={onClose}>Cancel</Button></div>
   return threadId && thread.data
     ? <ThreadSettingsForm key={threadId} initial={thread.data} owner={owner.data.settings} catalog={owner.data.catalog} onSave={save.mutateAsync} onCancel={onClose} />
-    : <OwnerSettingsForm initial={owner.data.settings} catalog={owner.data.catalog} onSave={save.mutateAsync} onCancel={onClose} onRefresh={async () => (await owner.refetch({ throwOnError: true })).data?.settings} />
+    : <div className="flex flex-col items-center">{authMode === 'oauth' && <div className="w-full max-w-[760px] px-3 pt-3"><PiCredentialsPanel onChanged={async () => { await owner.refetch() }} /></div>}<OwnerSettingsForm initial={owner.data.settings} catalog={owner.data.catalog} onSave={save.mutateAsync} onCancel={onClose} onRefresh={async () => (await owner.refetch({ throwOnError: true })).data?.settings} /></div>
 }

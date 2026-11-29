@@ -25,10 +25,10 @@ function threadSettings(row: Threads): ThreadSettings {
 
 /** Local catalog is injected for deterministic tests; no credential payload crosses this boundary. */
 export class SettingsService {
-  constructor(private readonly store: StudioStore, private readonly discover = localModelCatalog) {}
+  constructor(private readonly store: StudioStore, private readonly discover: (ownerId: string) => Promise<ModelCatalog> = localModelCatalog) {}
 
   async get(ownerId: string) {
-    const catalog = await this.discover()
+    const catalog = await this.discover(ownerId)
     let row = await this.store.getSettings(ownerId)
     if (row.roleProfilesJson === '{}' && catalog.models.length) {
       await this.store.seedProfiles(ownerId, starterProfiles(catalog.models))
@@ -44,7 +44,7 @@ export class SettingsService {
     if (JSON.stringify(settings.profiles) === JSON.stringify(current.profiles)) {
       return ownerSettings(await this.store.setDefaultBudget(ownerId, settings.budget))
     }
-    validateProfiles(settings.profiles, (await this.discover()).models, current.profiles)
+    validateProfiles(settings.profiles, (await this.discover(ownerId)).models, current.profiles)
     await this.store.setSettings(ownerId, settings.profiles, settings.budget)
     return settings
   }
@@ -56,7 +56,7 @@ export class SettingsService {
   async saveThread(ownerId: string, threadId: string, input: ThreadSettings) {
     const settings = threadSettingsSchema.parse(input)
     const current = await this.getThread(ownerId, threadId)
-    if (settings.profiles) validateProfiles(settings.profiles, (await this.discover()).models, current.profiles ?? [])
+    if (settings.profiles) validateProfiles(settings.profiles, (await this.discover(ownerId)).models, current.profiles ?? [])
     await this.store.setThreadSettings(ownerId, threadId, settings)
     return settings
   }

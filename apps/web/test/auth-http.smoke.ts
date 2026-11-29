@@ -43,7 +43,7 @@ test('production OAuth HTTP boundary rejects invalid boot configuration before l
   }
 })
 
-test('production OAuth pages, API/SSE, and server functions isolate tenants', { timeout: 60_000 }, async () => {
+test('production OAuth pages, API/SSE, and server functions isolate tenants', { timeout: 180_000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'studio-auth-http-'))
   const dataDir = join(dir, 'data')
   await mkdir(dataDir)
@@ -75,7 +75,7 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
   await connection.shared.close()
   const server = spawn(process.execPath, ['.output/server/index.mjs'], { env: {
     PATH: process.env.PATH, HOME: dir, PORT: String(port), HOST: '127.0.0.1', STUDIO_DATA_DIR: dataDir,
-    STUDIO_AUTH_MODE: 'oauth', BETTER_AUTH_URL: base, BETTER_AUTH_SECRET: config.secret,
+    STUDIO_AUTH_MODE: 'oauth', PI_OFFLINE: '1', BETTER_AUTH_URL: base, BETTER_AUTH_SECRET: config.secret,
     GITHUB_CLIENT_ID: 'test-id', GITHUB_CLIENT_SECRET: 'test-secret', NT_PI_CREDENTIAL_KEY: Buffer.alloc(32, 1).toString('base64'),
   }, stdio: ['ignore', 'pipe', 'pipe'] })
   let logs = ''
@@ -98,6 +98,23 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
         headers: { origin: base, 'content-type': 'application/json' }, body: '{}' })).status, 404)
     }
     assert.equal((await request('/api/auth/callback/gitlab?code=test&state=test')).status, 404)
+    const pi = '/api/pi-credentials'
+    const credentialAction = (cookie: string, action: object, origin = base) => request(pi, cookie, {
+      method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify(action),
+    })
+    const secret = 'sk-http-fixture-not-a-real-key'
+    const add = { action: 'save', provider: 'openai', key: secret }
+    assert.equal((await request(pi)).status, 401)
+    assert.equal((await credentialAction(a.cookie, add, 'https://evil.example')).status, 403)
+    const saved = await credentialAction(a.cookie, add)
+    assert.equal(saved.status, 200)
+    assert.doesNotMatch(await saved.text(), new RegExp(secret))
+    assert.deepEqual((await (await request(pi, b.cookie)).json()).connected, [])
+    assert.equal((await credentialAction(b.cookie, { action: 'test', provider: 'openai' })).status, 409)
+    assert.equal((await credentialAction(b.cookie, { action: 'remove', provider: 'openai' })).status, 200)
+    assert.deepEqual((await (await request(pi, a.cookie)).json()).connected, [{ providerId: 'openai', type: 'api_key' }])
+    assert.equal((await credentialAction(a.cookie, { action: 'remove', provider: 'openai' })).status, 200)
+    assert.doesNotMatch(logs, new RegExp(secret))
     const turn = '/api/threads/' + thread.id + '/turn'
     const events = '/api/threads/' + thread.id + '/events'
     for (const path of [turn, events]) {

@@ -13,6 +13,7 @@ import { createStudioAuth } from './auth.server'
 import { requireUser } from './session.server'
 import { SettingsService } from './settings.server'
 import { createGitHosting } from './git-hosting.server'
+import { PiVault } from './pi-credentials.server'
 import { StoryRepoManager } from './story-repo.server'
 
 async function initializeStudio() {
@@ -22,8 +23,8 @@ async function initializeStudio() {
   try {
     const store = new StudioStore(connection.shared)
     const auth = config.mode === 'oauth' ? createStudioAuth(connection.db, config) : undefined
-    const settings = new SettingsService(store, config.mode === 'oauth'
-      ? async () => ({ models: [], message: 'Configure your Pi credentials before starting a Turn.' }) : undefined)
+    const vault = config.mode === 'oauth' ? new PiVault(connection.shared) : undefined
+    const settings = new SettingsService(store, vault ? owner => vault.catalog(owner) : undefined)
     if (config.mode === 'local') {
       const user = await requireUser(store)
       await settings.get(user.id)
@@ -40,12 +41,14 @@ async function initializeStudio() {
     const turns = new EmbeddedTurnService(store, repos, settings, {
       runtime: config.mode === 'local'
         ? createPiRuntimeProvider({ sessionsDir: join(studioDataDir(), 'pi-sessions') })
-        : { async run() { throw new Error('Per-user Pi credentials are not configured') } },
+        : createPiRuntimeProvider({ sessionsDir: join(studioDataDir(), 'pi-sessions'),
+          suppressAmbientHostCredentials: true, modelRuntime: owner => vault!.runtime(owner) }),
+      ...(vault ? { tracing: { enabled: false } } : {}),
       checkpointer: await openCheckpointer(options, studioDataDir()),
       steeringStore: new KyselySteeringStore(connection.shared),
     })
     const inspector = turns.inspector
-    return { store, repos, turns, settings, inspector, config, auth, hosting }
+    return { store, repos, turns, settings, inspector, config, auth, hosting, vault }
   } catch (error) {
     await connection.shared.close()
     throw error

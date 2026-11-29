@@ -76,7 +76,7 @@ export function StudioWorkspace() {
 
   return <main className="workspace">
     <header className="topbar"><BookOpen size={19} /><strong>NovelTea Studio</strong><span className="muted">{data?.authMode === 'oauth' ? 'Authenticated workspace' : 'Local workspace'}</span>{data?.authMode === 'oauth' && <a href="/accounts" className="text-primary">Connected Git Accounts</a>}<Button variant="ghost" aria-label="Settings" onClick={() => { setSettingsOpen(v => !v); setThreadSettingsId(null) }}><Settings />Settings</Button></header>
-    {settingsOpen ? <SettingsPanel onClose={() => setSettingsOpen(false)} /> : <div className="panes">
+    {settingsOpen ? <SettingsPanel authMode={data?.authMode} onClose={() => setSettingsOpen(false)} /> : <div className="panes">
       <section className="conversation" aria-label="Story and Thread workspace">
         <aside className="sidebar">
           <div className="section-heading"><span>Stories</span><Button size="icon-sm" variant="ghost" aria-label="New Story" disabled={busy} onClick={() => openForm('story')}><Plus /></Button></div>

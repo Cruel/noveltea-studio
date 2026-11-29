@@ -312,9 +312,9 @@ async function resolveOwnerAuth(
   const provider = typeof model === "string" ? model : model.provider;
   await requireOwnerCredential(runtime, provider);
   // Pi exposes separate string and model overloads, so narrow before invoking.
-  const auth = typeof model === "string"
-    ? await runtime.getAuth(model, { signal })
-    : await runtime.getAuth(model, { signal });
+  const auth = await (typeof model === "string"
+    ? runtime.getAuth(model, { signal })
+    : runtime.getAuth(model, { signal })).catch(() => undefined);
   if (!auth || (auth.source !== "stored credential" && auth.source !== "OAuth") || !auth.auth.apiKey) {
     throw new Error(`No usable Pi credential for owner provider "${provider}".`);
   }
@@ -356,8 +356,20 @@ function wrapModelRuntimeForRun(
               const requestModel = auth.auth.baseUrl ? { ...model, baseUrl: auth.auth.baseUrl } : model;
               const source = target.streamSimple(requestModel, context, { ...streamOptions, apiKey: auth.auth.apiKey,
                 headers: { ...streamOptions?.headers, ...auth.auth.headers }, env: auth.env });
-              for await (const event of source) stream.push(event);
-              stream.end(await source.result());
+              // Provider diagnostics and error bodies can echo request headers or
+              // credential values. Never persist them in an isolated Pi session.
+              const sanitize = (message: AssistantMessage): AssistantMessage => {
+                const clean = { ...message };
+                delete clean.diagnostics;
+                if (clean.errorMessage !== undefined) clean.errorMessage = "Owner Pi credential or request unavailable.";
+                return clean;
+              };
+              for await (const event of source) {
+                if (event.type === "error") stream.push({ ...event, error: sanitize(event.error) });
+                else if (event.type === "done") stream.push({ ...event, message: sanitize(event.message) });
+                else stream.push({ ...event, partial: sanitize(event.partial) });
+              }
+              stream.end(sanitize(await source.result()));
             } catch {
               const error = { ...abortedAssistantMessage(model), stopReason: "error" as const, errorMessage: "Owner Pi credential or request unavailable." };
               stream.push({ type: "error", reason: "error", error });

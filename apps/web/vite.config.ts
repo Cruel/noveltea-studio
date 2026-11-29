@@ -13,7 +13,7 @@ export default defineConfig({
   resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
   // Pi's OAuth and provider loaders resolve variable imports relative to
   // their installed module URLs. Preserve their package layout in production.
-  ssr: { external: ['@noveltea/engine'] },
+  ssr: { external: ['@noveltea/engine', '@earendil-works/pi-ai', '@earendil-works/pi-coding-agent'] },
   plugins: [{ name: 'studio-auth-listener', configResolved(config) {
     if (config.command !== 'serve') return
     loadStudioEnv()
