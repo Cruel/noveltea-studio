@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createHmac } from 'node:crypto'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:net'
@@ -218,6 +218,97 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
   finally {
     await browser?.close()
     if (server.exitCode === null) { server.kill(); await once(server, 'exit') }
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+
+test('split production web and agent-worker start with disjoint credentials and proxy owner-scoped SSE', { timeout: 30_000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'studio-split-http-'))
+  const dataDir = join(dir, 'data')
+  await mkdir(dataDir)
+  const base = 'http://127.0.0.1:' + await freePort()
+  const workerPort = await freePort()
+  const workerUrl = 'http://127.0.0.1:' + workerPort
+  const token = 'test-agent-rpc-token-0123456789abcdef'
+  const config = { mode: 'oauth' as const, baseURL: base, secret: 'test-secret-for-studio-0123456789-abcdef',
+    providers: { github: { clientId: 'test-id', clientSecret: 'test-secret' } } }
+  const connection = await openMigratedDatabase({ backend: 'sqlite', path: join(dataDir, 'studio.sqlite') })
+  const ctx = await createStudioAuth(connection.db, config).$context
+  const store = new StudioStore(connection.shared)
+  async function user(name: string) {
+    const user = await ctx.internalAdapter.createUser({ name, email: name + '@example.test', emailVerified: true }, { method: 'test' })
+    const session = await ctx.internalAdapter.createSession(user.id, false)
+    assert.ok(session)
+    const sig = createHmac('sha256', config.secret).update(session.token).digest('base64')
+    return { id: user.id, cookie: ctx.authCookies.sessionToken.name + '=' + encodeURIComponent(session.token + '.' + sig) }
+  }
+  const a = await user('split-a')
+  const b = await user('split-b')
+  const workerGit = join(dir, 'worker-git')
+  const repos = new StoryRepoManager(store, dataDir, 'oauth', undefined, { workspaceDir: workerGit })
+  const story = await repos.createStory(a.id, { sourceKind: 'managed', title: 'Split story' })
+  const [thread] = await store.listThreads(a.id, story.id)
+  assert.ok(thread)
+  await connection.shared.close()
+  const common = { HOME: dir, STUDIO_DATA_DIR: dataDir, STUDIO_AUTH_MODE: 'oauth', NT_AGENT_RPC_TOKEN: token, PI_OFFLINE: '1' }
+  const workerEnv = { ...common, PATH: process.env.PATH, STUDIO_GIT_CACHE_DIR: workerGit,
+    NT_AGENT_RPC_PORT: String(workerPort), NT_PI_CREDENTIAL_KEY: Buffer.alloc(32, 1).toString('base64') }
+  const webEnv = { ...common, PATH: '/nonexistent', PORT: new URL(base).port, HOST: '127.0.0.1', NT_AGENT_RPC_URL: workerUrl,
+    BETTER_AUTH_URL: base, BETTER_AUTH_SECRET: config.secret, GITHUB_CLIENT_ID: 'test-id', GITHUB_CLIENT_SECRET: 'test-secret' }
+  const children: ReturnType<typeof spawn>[] = []
+  let logs = ''
+  function launch(args: string[], env: NodeJS.ProcessEnv) {
+    const child = spawn(process.execPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    children.push(child)
+    child.stdout?.on('data', chunk => { logs += chunk })
+    child.stderr?.on('data', chunk => { logs += chunk })
+    return child
+  }
+  async function ready(url: string, headers?: Record<string, string>) {
+    for (let i = 0; i < 100; i++) {
+      try { if ((await fetch(url, { headers })).ok) return } catch {}
+      await delay(100)
+    }
+    throw new Error('Split service did not start: ' + url + '\n' + logs)
+  }
+  const workerArgs = ['--import', 'tsx', 'src/lib/agent-worker-cli.ts']
+  const webArgs = ['.output/server/index.mjs']
+  try {
+    for (const [args, env] of [[workerArgs, { ...workerEnv, NT_PI_CREDENTIAL_KEY: undefined }],
+      [workerArgs, { ...workerEnv, NT_AGENT_RPC_TOKEN: undefined }],
+      [webArgs, { ...webEnv, NT_AGENT_RPC_TOKEN: undefined }]] as const) {
+      const child = launch([...args], env)
+      const [code] = await Promise.race([once(child, 'exit'), delay(5000).then(() => { throw new Error('Invalid split configuration did not exit') })])
+      assert.notEqual(code, 0)
+    }
+    launch(workerArgs, workerEnv)
+    await ready(workerUrl + '/health', { authorization: 'Bearer ' + token })
+    launch(webArgs, webEnv)
+    await ready(base + '/login')
+    // Web has no Git executable and has not initialized its default workspace.
+    await assert.rejects(access(dataDir + '-git'), { code: 'ENOENT' })
+    const path = base + '/api/threads/' + thread.id + '/events'
+    assert.equal((await fetch(path)).status, 401)
+    assert.equal((await fetch(path, { headers: { cookie: b.cookie } })).status, 404)
+    const response = await fetch(path, { headers: { cookie: a.cookie } })
+    assert.equal(response.status, 200)
+    assert.match(response.headers.get('content-type') ?? '', /text\/event-stream/)
+    const reader = response.body!.getReader()
+    try {
+      const frame = await reader.read()
+      assert.match(new TextDecoder().decode(frame.value), /event: snapshot/)
+    } finally { await reader.cancel() }
+    const pi = await fetch(base + '/api/pi-credentials', { headers: { cookie: a.cookie } })
+    assert.equal(pi.status, 200)
+    assert.deepEqual((await pi.json()).connected, [])
+    await assert.rejects(access(dataDir + '-git'), { code: 'ENOENT' })
+  } finally {
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, 'exit')
+      child.kill('SIGKILL')
+      await exited
+    }
     await rm(dir, { recursive: true, force: true })
   }
 })

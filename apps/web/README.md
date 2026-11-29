@@ -16,7 +16,7 @@ Set `STUDIO_AUTH_MODE=oauth` in the root environment to test multi-user authenti
 - GitHub: `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` from a GitHub App with repository and pull-request permissions, not a classic OAuth App. Register the callback `<origin>/api/auth/callback/github`.
 - GitLab: `GITLAB_CLIENT_ID` and `GITLAB_CLIENT_SECRET` from an OAuth application with `api` and `write_repository` permissions. Register `<origin>/api/auth/callback/gitlab`.
 
-Use Connected Git Accounts to explicitly link the second provider, even when its email differs. OAuth mode disallows host-path repositories and does not use local Pi credentials. Model execution is unavailable until the per-user vault is implemented (#25); remote worker and deployment configuration are separate tickets. Better Auth's state and rate limits are stored in the shared Kysely database; raw Git provider tokens are not available through browser auth endpoints.
+Use Connected Git Accounts to explicitly link the second provider, even when its email differs. OAuth mode disallows host-path repositories and does not use local Pi credentials. Model execution uses the encrypted per-user Pi credential vault. Better Auth's state and rate limits are stored in the shared Kysely database; raw Git provider tokens are not available through browser auth endpoints.
 
 After building, run `pnpm --filter @noveltea/studio test:auth:http` to verify the production authentication boundary without live provider credentials.
 
@@ -57,3 +57,13 @@ SQLite checkpoints live in a separate `checkpoints.sqlite` under `STUDIO_DATA_DI
 ## Milestone 1 live verification
 
 After `pnpm build`, run `pnpm --filter @noveltea/studio test:browser:live` with working local Pi credentials, the native CLI and installed authoring skills. This opt-in smoke test runs against the production Web server, makes real model calls and uses an isolated temporary SQLite database and Story repository. It defaults to `openai-codex/gpt-6.2-sol`; set `NT_LIVE_WEB_MODEL` to another available model if needed. Set `NT_KEEP_LIVE_WEB_DATA=1` to retain diagnostics. The offline integration workflow also runs with PostgreSQL when `DATABASE_URL` or `NT_TEST_PG_URL` is configured.
+
+
+## Split OAuth worker
+
+Build the workspace, then run `pnpm --filter @noveltea/studio agent-worker` on the trusted host and `pnpm --filter @noveltea/studio start` on web. Both processes use the same Studio database. Supply explicit environment allowlists, rather than sourcing the entire root .env:
+
+- Web: OAuth/Better Auth configuration, `NT_AGENT_RPC_URL` (private HTTP(S) origin), and a random shared `NT_AGENT_RPC_TOKEN` (at least 32 non-whitespace characters). No Pi key, Git workspace or native CLI is needed.
+- Worker: `STUDIO_AUTH_MODE=oauth`, `NT_AGENT_RPC_TOKEN`, `NT_PI_CREDENTIAL_KEY`, the Git workspace, installed skills and native CLI. Set `NT_AGENT_RPC_HOST` and `NT_AGENT_RPC_PORT` to configure its private listener (default loopback:3001). Never provide Better Auth or OAuth client secrets. When sandbox tools are required, provide the controller socket and private token file.
+
+The worker must be the single active owner of its workspaces and Turn execution. It reconciles interrupted checkpointed Turns before accepting requests. OAuth Git tokens are resolved on web and supplied only per operation. Keep the RPC listener private; do not expose it to browsers or publish its port from a container. The readiness endpoint GET /health also requires the shared bearer token. Embedded local/OAuth development remains available with no RPC configuration. Container orchestration and volume configuration are separate deployment work (#30).

@@ -187,6 +187,22 @@ export class EmbeddedTurnService implements TurnService {
     return true
   }
 
+  /** Before serving requests, settle the durable summary for orphaned graph work.
+   * The engine derives interrupted from checkpoint.next plus the absence of a live
+   * invocation. Its resumable nodes reconcile Git idempotently (including a
+   * promotion completed immediately before a process crash). */
+  async recoverInterruptedThreads() {
+    for (const { ownerId, id: threadId } of await this.store.listRecoveryThreads()) {
+      const key = { ownerId, threadId }
+      const inspection = await this.engine.inspectThread({ ...key, historyLimit: 1 })
+      if (inspection?.status === 'interrupted') {
+        const { storyRoot, thread } = await this.repos.resolveThread(ownerId, threadId)
+        await this.engine.recoverInterruptedThread({ ...key, storyRoot, branchName: thread.branchName })
+        await this.summarize(key, inspection)
+      }
+    }
+  }
+
   async inspectStoryRevision(key: ThreadKey, includeHistory = false) {
     await this.store.getThread(key.ownerId, key.threadId)
     return this.engine.inspectThread({ ...key, historyLimit: includeHistory ? undefined : 1 })

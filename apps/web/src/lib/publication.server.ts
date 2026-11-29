@@ -4,7 +4,7 @@ import type { ThreadKey } from '@noveltea/engine'
 import type { StudioStore } from '../db/studio-store'
 import type { StoryRepoManager } from './story-repo.server'
 import type { EmbeddedTurnService } from './embedded-turn-service.server'
-import type { GitHosting } from './git-hosting.server'
+import { defaultGitProvider, assertRemoteAccess, type RemoteAccess, type GitHosting } from './git-hosting.server'
 import type { DraftReview, PublicationPreview, PublishRequest } from './publication'
 import { authError } from './session.server'
 import { commitShaSchema, pinnedHead, preflightRevision, pushPublication, verifyRemoteBranch } from './publication-git.server'
@@ -18,12 +18,12 @@ function assertDraft(link: DraftReview | null) {
  * take only an explicit revision and ephemeral credentials for the worker seam. */
 export class PublicationService {
   constructor(private readonly store: StudioStore, private readonly repos: StoryRepoManager,
-    private readonly turns: Pick<EmbeddedTurnService, 'withIdleThread'>, private readonly hosting: GitHosting) {}
+    private readonly turns: Pick<EmbeddedTurnService, 'withIdleThread'>, private readonly hosting: GitHosting, private readonly remoteProvider = defaultGitProvider) {}
 
-  preview(key: ThreadKey) { return this.run(key) }
-  publish(key: ThreadKey, request: PublishRequest) { return this.run(key, request) }
+  preview(key: ThreadKey, access?: RemoteAccess) { return this.run(key, undefined, access) }
+  publish(key: ThreadKey, request: PublishRequest, access?: RemoteAccess) { return this.run(key, request, access) }
 
-  private async run(key: ThreadKey, request?: PublishRequest): Promise<PublicationPreview> {
+  private async run(key: ThreadKey, request?: PublishRequest, access?: RemoteAccess): Promise<PublicationPreview> {
     let entered = false
     try {
       return await this.turns.withIdleThread(key, async () => {
@@ -35,10 +35,13 @@ export class PublicationService {
           throw conflict('Thread has no verified remote baseline.')
         const revision = { worktreePath: thread.worktreePath, storyRoot, baseSha: thread.baseSha!, remoteBranch: thread.branchName }
         const commitSha = await pinnedHead(revision, request?.commitSha)
-        const { repo, provider, token } = await this.hosting.select(key.ownerId, story.sourceKind, story.remoteRepoId)
+        const { repo, provider, token } = access
+          ? { ...assertRemoteAccess(access, story.sourceKind, story.remoteRepoId),
+              provider: this.remoteProvider(access.kind) }
+          : await this.hosting.select(key.ownerId, story.sourceKind, story.remoteRepoId)
         if (repo.fullName !== story.remoteFullName || repo.defaultBranch !== story.defaultBranch)
           throw conflict('Repository identity or default branch changed. Reconnect the Story.')
-        const credentials = { provider: provider.kind, cloneURL: provider.cloneURL(repo), token }
+        const credentials = { provider: provider.kind, cloneURL: access?.cloneURL ?? provider.cloneURL(repo), token }
         const prior = await this.store.getPublication(key.ownerId, key.threadId)
         if (prior && (prior.provider !== provider.kind || prior.remoteBranch !== thread.branchName || prior.targetBranch !== repo.defaultBranch ||
           (prior.phase === 'linked' && prior.number === null)))

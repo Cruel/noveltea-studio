@@ -17,3 +17,23 @@ test('OAuth boot rejects incomplete configuration and enables only configured pr
     assert.throws(() => readAuthConfig({ ...env, ...change }))
   }
 })
+
+test('split web requires an authenticated internal URL and no worker credential key', () => {
+  const split = { ...env, NT_PI_CREDENTIAL_KEY: undefined, NT_AGENT_RPC_URL: 'http://agent-worker:3001', NT_AGENT_RPC_TOKEN: 'r'.repeat(48) }
+  assert.equal(readAuthConfig(split, '0.0.0.0').mode, 'oauth')
+  for (const change of [{ NT_AGENT_RPC_TOKEN: undefined }, { NT_AGENT_RPC_URL: 'file:///tmp/socket' },
+    { NT_PI_CREDENTIAL_KEY: env.NT_PI_CREDENTIAL_KEY }]) {
+    assert.throws(() => readAuthConfig({ ...split, ...change }, '0.0.0.0'))
+  }
+})
+
+test('worker requires only its own secrets and rejects web credentials', async () => {
+  const { readAgentWorkerConfig } = await import('../src/lib/auth-config')
+  const worker = { STUDIO_AUTH_MODE: 'oauth', NT_PI_CREDENTIAL_KEY: env.NT_PI_CREDENTIAL_KEY, NT_AGENT_RPC_TOKEN: 'r'.repeat(48) }
+  assert.equal(readAgentWorkerConfig(worker).token, worker.NT_AGENT_RPC_TOKEN)
+  for (const change of [{ NT_PI_CREDENTIAL_KEY: undefined }, { NT_AGENT_RPC_TOKEN: undefined },
+    { BETTER_AUTH_SECRET: env.BETTER_AUTH_SECRET }, { GITHUB_CLIENT_SECRET: 'secret' },
+    { NT_REQUIRE_SANDBOX_TOOLS: '1' }, { STUDIO_AUTH_MODE: 'local' }]) {
+    assert.throws(() => readAgentWorkerConfig({ ...worker, ...change }))
+  }
+})

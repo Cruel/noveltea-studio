@@ -1,3 +1,5 @@
+import { isAbsolute } from 'node:path'
+
 export type GitProvider = 'github' | 'gitlab'
 export type OAuthCredentials = { clientId: string; clientSecret: string }
 export type AuthConfig = { mode: 'local' } | {
@@ -11,6 +13,7 @@ function loopback(host: string) {
 export function readAuthConfig(env: NodeJS.ProcessEnv = process.env, host = env.NITRO_HOST ?? env.HOST ?? '127.0.0.1'): AuthConfig {
   const mode = env.STUDIO_AUTH_MODE ?? 'local'
   if (mode === 'local') {
+    if (env.NT_AGENT_RPC_URL !== undefined || env.NT_AGENT_RPC_TOKEN !== undefined) throw new Error('Split mode requires OAuth')
     if (!loopback(host) || env.NITRO_UNIX_SOCKET) throw new Error('Local Studio authentication requires a loopback listener')
     return { mode }
   }
@@ -32,11 +35,38 @@ export function readAuthConfig(env: NodeJS.ProcessEnv = process.env, host = env.
     }
   }
   if (!Object.keys(providers).length) throw new Error('At least one OAuth provider is required')
-  // Until the remote worker is implemented, embedded operation must never use host Pi credentials.
-  if (!env.NT_AGENT_RPC_URL) {
-    const key = env.NT_PI_CREDENTIAL_KEY ?? ''
-    if (!/^[A-Za-z0-9+/]{43}=$/.test(key) || Buffer.from(key, 'base64').toString('base64') !== key)
-      throw new Error('NT_PI_CREDENTIAL_KEY must be a base64-encoded 32-byte key')
-  }
+  if (env.NT_AGENT_RPC_URL !== undefined || env.NT_AGENT_RPC_TOKEN !== undefined) {
+    readAgentRpcConfig(env)
+    if (env.NT_PI_CREDENTIAL_KEY) throw new Error('Split web must not hold NT_PI_CREDENTIAL_KEY')
+  } else requirePiKey(env)
   return { mode, baseURL: url.origin, secret, providers }
+}
+
+
+function requirePiKey(env: NodeJS.ProcessEnv) {
+  const key = env.NT_PI_CREDENTIAL_KEY ?? ''
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(key) || Buffer.from(key, 'base64').toString('base64') !== key)
+    throw new Error('NT_PI_CREDENTIAL_KEY must be a base64-encoded 32-byte key')
+}
+function rpcToken(env: NodeJS.ProcessEnv) {
+  const token = env.NT_AGENT_RPC_TOKEN ?? ''
+  if (!/^[!-~]{32,}$/.test(token)) throw new Error('NT_AGENT_RPC_TOKEN must contain at least 32 non-whitespace characters')
+  return token
+}
+export function readAgentRpcConfig(env: NodeJS.ProcessEnv = process.env) {
+  const token = rpcToken(env)
+  const url = new URL(env.NT_AGENT_RPC_URL ?? '')
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || url.hash)
+    throw new Error('NT_AGENT_RPC_URL must be an HTTP(S) origin')
+  return { url: url.origin, token }
+}
+export function readAgentWorkerConfig(env: NodeJS.ProcessEnv = process.env) {
+  if (env.STUDIO_AUTH_MODE !== 'oauth') throw new Error('agent-worker requires OAuth mode')
+  for (const name of ['BETTER_AUTH_SECRET', 'GITHUB_CLIENT_SECRET', 'GITLAB_CLIENT_SECRET', 'GITHUB_CLIENT_ID', 'GITLAB_CLIENT_ID', 'NT_AGENT_RPC_URL'])
+    if (env[name]) throw new Error('agent-worker must not hold ' + name)
+  requirePiKey(env)
+  const token = rpcToken(env)
+  if (env.NT_REQUIRE_SANDBOX_TOOLS === '1' && (!isAbsolute(env.NT_SANDBOX_SOCKET ?? '') || !isAbsolute(env.NT_SANDBOX_TOKEN_FILE ?? '')))
+    throw new Error('Required sandbox socket and token file must be absolute')
+  return { token }
 }

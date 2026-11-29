@@ -61,6 +61,10 @@ export class StudioStore {
     return query.orderBy('createdAt').orderBy('id').execute()
   }
 
+  listRecoveryThreads() {
+    return this.db.read.selectFrom('threads').select(['ownerId', 'id']).execute()
+  }
+
   getThread(ownerId: string, id: string) {
     return this.db.read.selectFrom('threads').selectAll().where('ownerId', '=', ownerId).where('id', '=', id).executeTakeFirstOrThrow()
   }

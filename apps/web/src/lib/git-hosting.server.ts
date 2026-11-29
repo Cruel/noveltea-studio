@@ -209,3 +209,17 @@ export function createGitHosting(config: AuthConfig, store: StudioStore, auth?: 
     return repositoryToken(auth, store, ownerId, kind)
   })
 }
+
+/** Per-call credential envelope. Never stored in the application database or Git configuration. */
+export type RemoteAccess = { kind: GitProvider; repo: RemoteRepository; cloneURL: string; token: string }
+export async function resolveRemoteAccess(hosting: GitHosting, ownerId: string, kind: GitProvider, id: string): Promise<RemoteAccess> {
+  const { repo, provider, token } = await hosting.select(ownerId, kind, id)
+  return { kind, repo, cloneURL: provider.cloneURL(repo), token }
+}
+export function assertRemoteAccess(access: RemoteAccess, kind: GitProvider, id: string) {
+  if (access.kind !== kind || access.repo.id !== id || !access.token) throw authError(403, 'Repository access mismatch.')
+  return access
+}
+
+export const defaultGitProvider = (kind: GitProvider): GitHostingProvider =>
+  kind === 'github' ? new GitHubHostingProvider() : new GitLabHostingProvider()

@@ -19,6 +19,9 @@ import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite'
 import { PublicationService } from '../src/lib/publication.server'
 import { threadPublicationResponse } from '../src/lib/publication-http.server'
 import { diskBytes } from '../src/lib/remote-cache.server'
+import { PiVault } from '../src/lib/pi-credentials.server'
+import { workerFixture } from './worker-fixture'
+import type { GitProvider } from '../src/lib/auth-config'
 
 const git = async (cwd: string, ...args: string[]) => (await promisify(execFile)('git', args, { cwd })).stdout.trim()
 const commit = async (cwd: string) => {
@@ -133,13 +136,15 @@ async function fixture(httpGit = false) {
   assert.ok(addr && typeof addr !== 'string')
   const apiURL = 'http://127.0.0.1:' + addr.port
   const gitURL = httpGit ? apiURL + '/git' : pathToFileURL(origin).href
-  const hosting = new GitHosting({ github: new GitHubHostingProvider({ apiURL, gitURL }),
-    gitlab: new GitLabHostingProvider({ apiURL: apiURL + '/api/v4', gitURL }) }, async () => token)
+  const providers = { github: new GitHubHostingProvider({ apiURL, gitURL }),
+    gitlab: new GitLabHostingProvider({ apiURL: apiURL + '/api/v4', gitURL }) }
+  const hosting = new GitHosting(providers, async () => token)
+  const providerFor = (kind: GitProvider) => providers[kind]
   const db = await openMigratedDatabase({ backend: 'sqlite', path: ':memory:' })
   const store = new StudioStore(db.shared)
   for (const id of ['alice', 'bob']) await store.ensureUser({ id, name: id, email: id + '@local.invalid', role: 'author' })
   const manager = new StoryRepoManager(store, join(dir, 'data'), 'oauth', hosting, { workspaceDir: workspace, sandbox: true })
-  return { dir, source, bare, workspace, token, hosting, store, manager, firstSha, requests, gitAuth, db, reviews, get createCount() { return createCount }, loseCreateResponse() { loseCreateResponse = true },
+  return { dir, source, bare, workspace, token, hosting, providerFor, store, manager, firstSha, requests, gitAuth, db, reviews, get createCount() { return createCount }, loseCreateResponse() { loseCreateResponse = true },
     holdReviewLookup() {
       let started!: () => void, release!: () => void
       const ready = new Promise<void>(resolve => { started = resolve })
@@ -493,4 +498,52 @@ test('Publication refuses invalid native history and structural errors, but veri
       assert.equal(published.linked?.headSha, valid)
     }
   } finally { saver.db.close(); await f.close() }
+})
+
+
+test('Worker RPC attaches remote Git Stories, refreshes Threads and publishes a verified Draft without worker OAuth secrets', async () => {
+  const f = await fixture(true)
+  const saver = SqliteSaver.fromConnString(':memory:')
+  const workerHosting = new GitHosting({}, async () => { throw new Error('Worker must not resolve OAuth credentials') })
+  const repos = new StoryRepoManager(f.store, f.dir, 'oauth', workerHosting, { workspaceDir: f.workspace })
+  const turns = new EmbeddedTurnService(f.store, repos, new SettingsService(f.store), {
+    runtime: { async run() { throw new Error('Unexpected agent invocation') } },
+    checkpointer: saver, steeringStore: new KyselySteeringStore(f.db.shared),
+  })
+  const publication = new PublicationService(f.store, repos, turns, workerHosting, f.providerFor)
+  const worker = await workerFixture({ store: f.store, turns, repos, inspector: turns.inspector, publication,
+    vault: new PiVault(f.db.shared, Buffer.alloc(32, 8)) }, f.hosting, f.providerFor)
+  try {
+    await rm(join(f.source, 'story/record.md'))
+    await mkdir(join(f.source, 'story/creative-direction'))
+    await writeFile(join(f.source, 'story/creative-direction/harbor.md'), direction())
+    await commit(f.source)
+    await git(f.source, 'push', f.bare, 'main')
+    for (const kind of ['github', 'gitlab'] as const) {
+      const story = await worker.repos.createStory('alice', { sourceKind: kind, title: kind, remoteRepoId: '10', storySubdir: 'story' })
+      const initial = (await f.store.listThreads('alice', story.id))[0]!
+      const key = { ownerId: 'alice', threadId: initial.id }
+      await assert.rejects(worker.inspector.catalog({ ...key, ownerId: 'bob' }), status(404))
+      const next = await worker.repos.createThread('alice', story.id, 'New Thread')
+      assert.equal(next.baseSha, initial.baseSha)
+      await worker.repos.renameThread('alice', next.id, 'Renamed')
+      assert.equal((await f.store.getThread('alice', next.id)).title, 'Renamed')
+      await writeFile(join(initial.worktreePath, 'story/creative-direction/harbor.md'), direction('Set on Mars.'))
+      const head = await commit(initial.worktreePath)
+      const preview = await worker.publication.preview(key)
+      assert.equal(preview.commitSha, head)
+      assert.equal(preview.protectedFindings.length, 1)
+      assert.deepEqual(preview.blockers, [])
+      await assert.rejects(worker.publication.publish(key, { commitSha: head, confirmProtectedCanon: false }), status(409))
+      const linked = await worker.publication.publish(key, { commitSha: head, confirmProtectedCanon: true })
+      assert.equal(linked.linked?.headSha, head)
+      assert.equal(await git(f.bare, 'rev-parse', initial.branchName), head)
+      const config = await readFile(join(story.repoPath, '.git/config'), 'utf8')
+      assert.ok(!config.includes(f.token) && !config.includes('extraheader'))
+      // The RPC schema rejects arbitrary credential forwarding destinations.
+      await assert.rejects(worker.rpc.call('createStory', 'alice', {
+        sourceKind: kind, title: 'Bad URL', remoteRepoId: '10', storySubdir: 'story',
+      }, { kind, repo: { id: '10', fullName: 'org/repo', defaultBranch: 'main' }, cloneURL: 'https://other.invalid/repo.git', token: f.token }), status(400))
+    }
+  } finally { await worker.close(); saver.db.close(); await f.close() }
 })

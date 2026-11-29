@@ -18,7 +18,11 @@ import { StoryRepoManager } from '../src/lib/story-repo.server'
 import { SettingsService } from '../src/lib/settings.server'
 import { EmbeddedTurnService } from '../src/lib/embedded-turn-service.server'
 import { threadEventResponse, threadTurnResponse } from '../src/lib/turn-http.server'
-import type { ThreadView, ServiceEvent } from '../src/lib/turn-service'
+import { PiVault } from '../src/lib/pi-credentials.server'
+import { PublicationService } from '../src/lib/publication.server'
+import { GitHosting } from '../src/lib/git-hosting.server'
+import { workerFixture } from './worker-fixture'
+import type { TurnService, ThreadView, ServiceEvent } from '../src/lib/turn-service'
 
 const record = (type: string, name: string, fields: string, body: string) =>
   `---\nschema: '0.1'\ntype: ${type}\nid: ${type}.${name}\ntitle: ${name}\nstatus: draft\ndecisions: []\n${fields}---\n${body}\n`
@@ -27,11 +31,19 @@ async function tool(request: PiRunRequest, name: string, args: Record<string, un
   assert.ok(match, 'Expected tool ' + name)
   return match.execute('scripted', args, undefined, undefined, {} as Parameters<typeof match.execute>[4])
 }
+const frameBuffers = new WeakMap<ReadableStreamDefaultReader<Uint8Array>, { pending: string; decoder: TextDecoder }>()
 async function readFrame(reader: ReadableStreamDefaultReader<Uint8Array>) {
-  const next = await reader.read()
-  assert.equal(next.done, false)
-  const frame = new TextDecoder().decode(next.value)
-  const match = /^event: (\w+)\ndata: (.+)\n\n$/.exec(frame)
+  let buffer = frameBuffers.get(reader)
+  if (!buffer) { buffer = { pending: '', decoder: new TextDecoder() }; frameBuffers.set(reader, buffer) }
+  while (!buffer.pending.includes('\n\n')) {
+    const next = await reader.read()
+    assert.equal(next.done, false)
+    buffer.pending += buffer.decoder.decode(next.value, { stream: true })
+  }
+  const end = buffer.pending.indexOf('\n\n')
+  const frame = buffer.pending.slice(0, end)
+  buffer.pending = buffer.pending.slice(end + 2)
+  const match = /^event: (\w+)\ndata: (.+)$/.exec(frame)
   assert.ok(match, frame)
   return { name: match[1], data: JSON.parse(match[2]!) }
 }
@@ -43,6 +55,7 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
   const db = await openMigratedDatabase({ backend: 'sqlite', path: join(root, 'app.sqlite') })
   let saver = SqliteSaver.fromConnString(join(root, 'checkpoints.sqlite'))
   const readers: ReadableStreamDefaultReader<Uint8Array>[] = []
+  let crashWorker: Awaited<ReturnType<typeof workerFixture>> | undefined
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
   let plannerStarted!: () => void
@@ -141,9 +154,10 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     } }
     const settings = new SettingsService(store, async () => ({ models: ['first', 'override', 'second', 'author'].map(id => ({ provider: 'test', id, thinkingLevels: ['medium', 'high'] })), message: null }))
     const createService = () => new EmbeddedTurnService(store, repos, settings, { runtime, checkpointer: saver, skillsDir, steeringStore: new KyselySteeringStore(db.shared) })
-    let service = createService()
+    let service: TurnService = createService()
     const connect = async () => {
-      const response = await threadEventResponse(service, key, new AbortController().signal)
+      const signal = new AbortController().signal
+      const response = await (crashWorker ? crashWorker.turns.eventResponse(key, signal) : threadEventResponse(service, key, signal))
       assert.match(response.headers.get('content-type')!, /text\/event-stream/)
       const reader = response.body!.getReader()
       readers.push(reader)
@@ -317,10 +331,13 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
 
     // An actual process death, rather than a thrown planner error, leaves the
     // Kysely delivery batch unacknowledged. Resume with a new service and saver.
-    for (const crashAt of ['queued', 'drained'] as const) {
+    for (const crashAt of ['queued', 'drained', 'cancel'] as const) {
       const message = 'Steer after restart: ' + crashAt
-      const oldText = crashAt === 'queued' ? 'scans' : 'observes'
-      const newText = crashAt === 'queued' ? 'observes' : 'surveys'
+      const oldText = crashAt === 'queued' ? 'scans' : crashAt === 'drained' ? 'observes' : 'surveys'
+      const newText = crashAt === 'queued' ? 'observes' : crashAt === 'drained' ? 'surveys' : 'unfinished'
+      const committedBefore = git(thread.worktreePath, 'rev-parse', 'HEAD')
+      await crashWorker?.close()
+      crashWorker = undefined
       saver.db.close()
       const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
         import assert from 'node:assert/strict'
@@ -332,6 +349,10 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
         import { SettingsService } from './src/lib/settings.server.ts'
         import { EmbeddedTurnService } from './src/lib/embedded-turn-service.server.ts'
         import { threadTurnResponse } from './src/lib/turn-http.server.ts'
+        import { workerFixture } from './test/worker-fixture.ts'
+        import { GitHosting } from './src/lib/git-hosting.server.ts'
+        import { PiVault } from './src/lib/pi-credentials.server.ts'
+        import { PublicationService } from './src/lib/publication.server.ts'
         import { join } from 'node:path'
         const { root, skillsDir, key, crashAt, message, oldText, newText } = JSON.parse(process.argv[1])
         const db = await openMigratedDatabase({ backend: 'sqlite', path: join(root, 'app.sqlite') })
@@ -345,7 +366,8 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
           await match.execute('scripted', args, undefined, undefined, {})
         }
         let planner = 0
-        const service = new EmbeddedTurnService(store, new StoryRepoManager(store, join(root, 'data')), settings, {
+        const repos = new StoryRepoManager(store, join(root, 'data'))
+        const embedded = new EmbeddedTurnService(store, repos, settings, {
           skillsDir, checkpointer: saver, steeringStore: new KyselySteeringStore(db.shared),
           runtime: { async run(request) {
             if (request.role === 'planner') {
@@ -362,10 +384,15 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
               assert.equal((await post({ action: 'steer', message })).status, 202)
               if (crashAt === 'queued') process.kill(process.pid, 'SIGKILL')
               await tool(request, 'edit', { path: '/story/characters/mara.md', oldText, newText })
+              if (crashAt === 'cancel') process.kill(process.pid, 'SIGKILL')
             }
             return { tokens: 7, costUsd: 0.01 }
           } },
         })
+        const worker = await workerFixture({ store, repos, turns: embedded, inspector: embedded.inspector,
+          publication: new PublicationService(store, repos, embedded, new GitHosting({}, async () => { throw new Error('Unexpected Git') })),
+          vault: new PiVault(db.shared, Buffer.alloc(32, 6)) })
+        const service = worker.turns
         assert.equal((await post({ objective: 'Crash recovery ' + crashAt, mode: 'autonomous' })).status, 202)
         for (;;) {
           const view = await service.inspectThread(key)
@@ -377,7 +404,7 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
       saver = SqliteSaver.fromConnString(join(root, 'checkpoints.sqlite'))
       assert.equal(child.signal, 'SIGKILL', child.stderr + child.stdout)
       const before: import('../src/db/studio-db').ThreadSteering = (await store.listSteering(ownerId, thread.id)).find(row => row.message === message)!
-      assert.equal(before.status, crashAt === 'queued' ? 'pending' : 'delivered')
+      assert.equal(before.status, crashAt === 'drained' ? 'delivered' : 'pending')
       assert.equal(Boolean(before.deliveryId), crashAt === 'drained')
       let deliveries = 0
       runtime = { async run(request) {
@@ -394,10 +421,24 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
         }
         return { tokens: 7, costUsd: 0.01 }
       } }
-      service = createService()
+      const embedded = createService()
+      await embedded.recoverInterruptedThreads()
+      crashWorker = await workerFixture({ store, repos, turns: embedded, inspector: embedded.inspector,
+        publication: new PublicationService(store, repos, embedded, new GitHosting({}, async () => { throw new Error('Unexpected Git') })),
+        vault: new PiVault(db.shared, Buffer.alloc(32, 6)) })
+      service = crashWorker.turns
       const restored = await connect()
       assert.equal(restored.view.inspection?.status, 'interrupted')
       assert.equal(restored.view.messages.filter(m => m.id === before.id).length, 1)
+      if (crashAt === 'cancel') {
+        assert.equal((await control({ action: 'cancel' })).status, 202)
+        do { await delay(10); view = await inspect() } while (view.busy)
+        assert.equal(view.inspection?.status, 'cancelled')
+        assert.equal(view.inspection?.commitSha, committedBefore)
+        assert.equal(git(thread.worktreePath, 'rev-parse', 'HEAD'), committedBefore)
+        await restored.reader.cancel()
+        continue
+      }
       assert.equal((await resume(restored.view.inspection!.checkpointId!)).status, 202)
       do { await delay(10); view = await inspect() } while (view.busy)
       assert.equal(view.inspection?.status, 'completed', JSON.stringify(view.messages))
@@ -414,6 +455,7 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
   } finally {
     release(); releasePauseWriter(); releaseSteeringPlanner()
     for (const reader of readers) await reader.cancel().catch(() => {})
+    await crashWorker?.close()
     saver.db.close()
     await db.shared.close()
     await rm(root, { recursive: true, force: true })
@@ -432,7 +474,7 @@ const dispatch = (review = 'trivial') => (request: PiRunRequest) => tool(request
 const finish: Step = request => tool(request, 'complete_turn')
 const pass: Step = request => tool(request, 'submit_review', { verdict: 'pass', summary: 'Works', blockers: [], suggestions: [] })
 
-async function hitlFixture(t: import('node:test').TestContext, steps: Step[], existing = true, database?: DatabaseOptions) {
+async function hitlFixture(t: import('node:test').TestContext, steps: Step[], existing = true, database?: DatabaseOptions, remote = false) {
   const root = await mkdtemp(join(tmpdir(), 'studio-hitl-'))
   const source = join(root, 'repo')
   const skillsDir = join(root, 'skills')
@@ -476,8 +518,14 @@ async function hitlFixture(t: import('node:test').TestContext, steps: Step[], ex
   if (saver instanceof PostgresSaver) await saver.setup()
   const closeSaver = async () => { if (saver instanceof SqliteSaver) saver.db.close(); else await pool!.end() }
   const createService = () => new EmbeddedTurnService(store, repos, settings, { runtime, checkpointer: saver, skillsDir, steeringStore: new KyselySteeringStore(db.shared) })
-  let service = createService()
-  t.after(async () => { await closeSaver(); await db.shared.close(); await rm(root, { recursive: true, force: true }) })
+  let embedded = createService()
+  const hosting = new GitHosting({}, async () => { throw new Error('Unexpected Git access') })
+  const vault = new PiVault(db.shared, Buffer.alloc(32, 5))
+  const startWorker = () => workerFixture({ store, turns: embedded, repos, inspector: embedded.inspector,
+    publication: new PublicationService(store, repos, embedded, hosting), vault })
+  let worker = remote ? await startWorker() : undefined
+  let service: TurnService = worker?.turns ?? embedded
+  t.after(async () => { await worker?.close(); await closeSaver(); await db.shared.close(); await rm(root, { recursive: true, force: true }) })
   const request = (method: string, body?: unknown, query = '', target = key) => threadTurnResponse(service, target,
     new Request('http://localhost/turn' + query, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }))
   const inspect = async (target = key) => await (await request('GET', undefined, '', target)).json() as ThreadView
@@ -488,7 +536,8 @@ async function hitlFixture(t: import('node:test').TestContext, steps: Step[], ex
     return view
   }
   const snapshot = async (target = key) => {
-    const reader = (await threadEventResponse(service, target, new AbortController().signal)).body!.getReader()
+    const signal = new AbortController().signal
+    const reader = (await (worker ? worker.turns.eventResponse(target, signal) : threadEventResponse(service, target, signal))).body!.getReader()
     try { const frame = await readFrame(reader); assert.equal(frame.name, 'snapshot'); return frame.data as ThreadView }
     finally { await reader.cancel() }
   }
@@ -526,7 +575,16 @@ async function hitlFixture(t: import('node:test').TestContext, steps: Step[], ex
       assert.equal(result.status, 202, await result.text())
       return settle()
     },
-    restart: () => { if (!(saver instanceof SqliteSaver)) throw new Error('SQLite restart only'); saver.db.close(); saver = SqliteSaver.fromConnString(join(root, 'checkpoints.sqlite')); service = createService() },
+    restart: async () => {
+      if (!(saver instanceof SqliteSaver)) throw new Error('SQLite restart only')
+      await worker?.close()
+      saver.db.close()
+      saver = SqliteSaver.fromConnString(join(root, 'checkpoints.sqlite'))
+      embedded = createService()
+      await embedded.recoverInterruptedThreads()
+      worker = remote ? await startWorker() : undefined
+      service = worker?.turns ?? embedded
+    },
     setBudget: (budget: import('@noveltea/engine').TurnBudget) => store.setSettings(ownerId, [{ id: 'all', name: 'All roles', provider: 'test', modelId: 'model', thinking: 'medium', scopes: ['planner', 'author', 'reviewer'] }], budget),
     git: (...args: string[]) => git(thread.worktreePath, ...args),
   }
@@ -558,7 +616,7 @@ test('API/SSE Baseline discovery and selective Foundation approval survive a res
   assert.equal(staged.inspection?.pendingAuthorPrompt?.kind, 'foundation_approval')
   assert.ok(staged.inspection.pendingAuthorPrompt.direction?.some(field => field.label === 'Premise' && field.value === 'A watchkeeper races the tide.'))
   assert.equal(f.git('rev-parse', 'HEAD'), f.base)
-  f.restart()
+  await f.restart()
   assert.deepEqual(await f.snapshot(), staged)
   await assertStagedReview(f, staged, 'creative-direction/harbor.md', /\+    statement: Balanced pacing/)
   const stale = await f.request('PATCH', { checkpointId: questions.inspection!.checkpointId, response: { kind: 'foundation_approval', decision: 'approve' } })
@@ -584,7 +642,7 @@ test('API/SSE Protected canon approval is bound to the exact draft across restar
     assert.equal(prompt?.kind, 'protected_canon_approval')
     assert.equal(prompt.findings[0]!.decisionId, 'creative-direction.harbor#setting')
     assert.equal(prompt.findings[0]!.after?.statement, 'Set in the mountains.')
-    f.restart()
+    await f.restart()
     assert.deepEqual((await f.snapshot()).inspection?.pendingAuthorPrompt, prompt)
     await assertStagedReview(f, staged, 'creative-direction/harbor.md', /\+.*Set in the mountains/)
     const wrong = await f.request('PATCH', { checkpointId: staged.inspection!.checkpointId, response: { kind: prompt.kind, decision: 'approve', draftSha: f.base } })
@@ -649,13 +707,13 @@ test('API/SSE Editorial escalation supports accepting, steering, and discarding'
   })
 })
 
-async function checkpointWorkflow(t: import('node:test').TestContext, database?: DatabaseOptions) {
+async function checkpointWorkflow(t: import('node:test').TestContext, database?: DatabaseOptions, remote = false) {
   const f = await hitlFixture(t, [
     request => tool(request, 'ask_author', { questions: [{ id: 'setting', prompt: 'Where?' }] }),
     request => tool(request, 'dispatch_units', { units: [{ objective: 'Draft Creative Direction', skills: ['nt-story-discovery'] }] }),
     request => tool(request, 'write', { path: 'creative-direction/harbor.md', content: foundation }),
     pass, finish,
-  ], false, database)
+  ], false, database, remote)
   const question = await f.start()
   const staged = await f.resume(question, { kind: 'question_set', answers: [{ kind: 'free_text', questionId: 'setting', text: 'Harbor' }] })
   assert.equal(staged.inspection?.pendingAuthorPrompt?.kind, 'foundation_approval')
@@ -780,6 +838,23 @@ async function checkpointWorkflow(t: import('node:test').TestContext, database?:
 }
 
 test('Milestone 1 API/SSE historical committed and draft forks and alternate Foundation rewind (SQLite)', { timeout: 60_000 }, t => checkpointWorkflow(t))
+test('Worker RPC/SSE historical forks, Author questions, Foundation rewind, Steering, Pause and Cancel (SQLite)', { timeout: 60_000 }, t => checkpointWorkflow(t, undefined, true))
+
+test('Worker RPC/SSE Protected canon approval survives worker restart', { timeout: 30_000 }, async t => {
+  const f = await hitlFixture(t, [dispatch(), request => tool(request, 'edit', {
+    path: 'creative-direction/harbor.md', oldText: 'Set on the harbor.', newText: 'Set in the mountains.',
+  }), finish], true, undefined, true)
+  const staged = await f.start()
+  const prompt = staged.inspection?.pendingAuthorPrompt
+  assert.equal(prompt?.kind, 'protected_canon_approval')
+  await f.restart()
+  assert.deepEqual((await f.snapshot()).inspection?.pendingAuthorPrompt, prompt)
+  await assertStagedReview(f, staged, 'creative-direction/harbor.md', /\+.*Set in the mountains/)
+  const done = await f.resume(staged, { kind: prompt.kind, draftSha: prompt.draftSha, decision: 'approve' })
+  assert.equal(done.inspection?.status, 'completed')
+  assert.equal(f.git('rev-list', '--count', f.base + '..HEAD'), '1')
+})
+
 const pgUrl = process.env.DATABASE_URL ?? process.env.NT_TEST_PG_URL
 test('Milestone 1 API/SSE historical committed and draft forks and alternate Foundation rewind (Postgres)', { timeout: 60_000, skip: !pgUrl },
   t => withDisposablePostgres(pgUrl!, options => checkpointWorkflow(t, options)))

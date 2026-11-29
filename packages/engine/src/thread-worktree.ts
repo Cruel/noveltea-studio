@@ -221,7 +221,7 @@ export async function openThreadWorktree(storyRoot: string) {
   }
 
   return {
-    head, assertHead, assertClean, matchesTree, reconcile,
+    head, assertHead, assertClean, matchesTree, reconcile, verifyCommit,
     async changedPaths(from: string, to: string): Promise<string[]> {
       const { stdout } = await exec("git", [
         "--literal-pathspecs", "diff", "--name-only", "-z", "--no-renames",

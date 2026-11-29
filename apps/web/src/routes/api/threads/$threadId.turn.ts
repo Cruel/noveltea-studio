@@ -10,7 +10,7 @@ async function handle({ params, request }: { params: { threadId: string }; reque
   const { user, store, turns } = context
   try { await store.getThread(user.id, params.threadId) }
   catch { return new Response('Thread not found', { status: 404 }) }
-  return threadTurnResponse(turns, { ownerId: user.id, threadId: params.threadId }, request)
+  return threadTurnResponse(turns, { ownerId: user.id, threadId: params.threadId }, request).catch(error => { if (error instanceof Response) return error; throw error })
 }
 
 export const Route = createFileRoute('/api/threads/$threadId/turn')({

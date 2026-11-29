@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import type { Selectable } from 'kysely'
 import type { Stories as StoriesTable, Threads } from '../db/studio-db'
 import { RemoteCache, cacheLimits, diskBytes, type CacheLimits } from './remote-cache.server'
-import { GitHosting, type RemoteRepository } from './git-hosting.server'
+import { GitHosting, assertRemoteAccess, resolveRemoteAccess, type RemoteAccess, type RemoteRepository } from './git-hosting.server'
 import { remoteGit } from './remote-git.server'
 import { authError } from './session.server'
 import type { GitProvider } from './auth-config'
@@ -33,7 +33,7 @@ function title(value: string) {
   return result
 }
 
-type CreateStory = { title: string } & (
+export type CreateStory = { title: string } & (
   { sourceKind: 'managed' } |
   { sourceKind: 'local'; repoPath: string; storySubdir?: string } |
   { sourceKind: GitProvider; remoteRepoId: string; storySubdir: string }
@@ -82,14 +82,13 @@ export class StoryRepoManager {
     return normalized
   }
 
-  private async clone(ownerId: string, path: string, kind: GitProvider, remoteRepoId: string, subdir: string) {
-    const { repo, provider } = await this.hosting.select(ownerId, kind, remoteRepoId)
+  private async clone(ownerId: string, path: string, kind: GitProvider, remoteRepoId: string, subdir: string, access?: RemoteAccess) {
+    const { repo, cloneURL, token } = assertRemoteAccess(access ?? await resolveRemoteAccess(this.hosting, ownerId, kind, remoteRepoId), kind, remoteRepoId)
     await this.cache.enforce(ownerId, path)
     await this.prepareParent(path)
     await mkdir(path, { mode: 0o700 })
     try {
-      const { token } = await this.hosting.access(ownerId, kind)
-      await remoteGit(resolve(path, '..'), kind, token, 'clone', '--no-checkout', '--no-recurse-submodules', '--branch', repo.defaultBranch, '--', provider.cloneURL(repo), path)
+      await remoteGit(resolve(path, '..'), kind, token, 'clone', '--no-checkout', '--no-recurse-submodules', '--branch', repo.defaultBranch, '--', cloneURL, path)
       await this.validateRemote(path, repo, subdir)
       await this.cache.enforce(ownerId, path)
       return repo
@@ -113,8 +112,8 @@ export class StoryRepoManager {
     return { commit, checkoutBytes }
   }
 
-  private async refreshRemote(ownerId: string, story: Stories, kind: GitProvider) {
-    const { provider, repo } = await this.hosting.select(ownerId, kind, story.remoteRepoId!)
+  private async refreshRemote(ownerId: string, story: Stories, kind: GitProvider, access?: RemoteAccess) {
+    const { repo, cloneURL, token } = assertRemoteAccess(access ?? await resolveRemoteAccess(this.hosting, ownerId, kind, story.remoteRepoId!), kind, story.remoteRepoId!)
     if (repo.fullName !== story.remoteFullName || repo.defaultBranch !== story.defaultBranch)
       throw authError(409, 'Repository identity or default branch changed. Reconnect the Story.')
     // Fetch into an isolated object store first, using the existing objects as
@@ -128,9 +127,8 @@ export class StoryRepoManager {
       await git(incoming, 'init', '--bare')
       const objects = await git(story.repoPath, 'rev-parse', '--path-format=absolute', '--git-path', 'objects')
       await writeFile(join(incoming, 'objects', 'info', 'alternates'), objects + '\n')
-      const { token } = await this.hosting.access(ownerId, kind)
       await remoteGit(incoming, kind, token, 'fetch', '--no-tags', '--no-auto-maintenance', '--no-recurse-submodules',
-        '--', provider.cloneURL(repo), '+refs/heads/' + repo.defaultBranch + ':' + ref)
+        '--', cloneURL, '+refs/heads/' + repo.defaultBranch + ':' + ref)
       const { checkoutBytes } = await this.validateRemote(incoming, repo, story.storySubdir)
       // While importing, both the staged pack and its copy can coexist.
       await this.cache.enforce(ownerId, story.repoPath, Math.max(await diskBytes(join(incoming, 'objects')), checkoutBytes))
@@ -155,12 +153,12 @@ export class StoryRepoManager {
     }
   }
 
-  async createStory(ownerId: string, input: CreateStory) {
+  async createStory(ownerId: string, input: CreateStory, access?: RemoteAccess) {
     if (this.authMode === 'oauth' && input.sourceKind === 'local') throw new Response('Local repositories are disabled in OAuth mode', { status: 403 })
-    return this.cache.serialize(() => this.createStoryLocked(ownerId, input))
+    return this.cache.serialize(() => this.createStoryLocked(ownerId, input, access))
   }
 
-  private async createStoryLocked(ownerId: string, input: CreateStory) {
+  private async createStoryLocked(ownerId: string, input: CreateStory, access?: RemoteAccess) {
     const id = randomUUID()
     const storyTitle = title(input.title)
     const remote = input.sourceKind === 'github' || input.sourceKind === 'gitlab' ? input : undefined
@@ -184,7 +182,7 @@ export class StoryRepoManager {
         await git(repoPath, '-c', 'user.name=NovelTea Studio', '-c', 'user.email=studio@local.invalid',
           '-c', 'commit.gpgsign=false', 'commit', '-m', 'Initialize Story')
       } else if (remote) {
-        const repo = await this.clone(ownerId, repoPath, remote.sourceKind, remote.remoteRepoId, storySubdir)
+        const repo = await this.clone(ownerId, repoPath, remote.sourceKind, remote.remoteRepoId, storySubdir, access)
         createdRepo = true
         Object.assign(story, { remoteRepoId: repo.id, remoteFullName: repo.fullName, defaultBranch: repo.defaultBranch })
       }
@@ -249,11 +247,11 @@ export class StoryRepoManager {
     await git(story.repoPath, 'branch', '-D', thread.branchName)
   }
 
-  async createThread(ownerId: string, storyId: string, name: string) {
-    return this.cache.serialize(() => this.createThreadLocked(ownerId, storyId, name))
+  async createThread(ownerId: string, storyId: string, name: string, access?: RemoteAccess) {
+    return this.cache.serialize(() => this.createThreadLocked(ownerId, storyId, name, access))
   }
 
-  private async createThreadLocked(ownerId: string, storyId: string, name: string) {
+  private async createThreadLocked(ownerId: string, storyId: string, name: string, access?: RemoteAccess) {
     const story = await this.store.getStory(ownerId, storyId)
     const threadTitle = title(name)
     this.assertStoryAllowed(story)
@@ -267,14 +265,14 @@ export class StoryRepoManager {
         if (!exists) {
           if ((await this.store.listThreads(ownerId, story.id, true)).length)
             throw authError(409, 'Remote cache is missing but Thread history exists; restore the workspace before continuing.')
-          const repo = await this.clone(ownerId, story.repoPath, kind, story.remoteRepoId!, story.storySubdir)
+          const repo = await this.clone(ownerId, story.repoPath, kind, story.remoteRepoId!, story.storySubdir, access)
           restored = true
           if (repo.fullName !== story.remoteFullName || repo.defaultBranch !== story.defaultBranch)
             throw authError(409, 'Repository identity or default branch changed. Reconnect the Story.')
         } else {
           if (await realpath(story.repoPath) !== story.repoPath || !(await lstat(story.repoPath)).isDirectory())
             throw new Error('Remote repository path mismatch')
-          await this.refreshRemote(ownerId, story, kind)
+          await this.refreshRemote(ownerId, story, kind, access)
         }
         await this.cache.enforce(ownerId, story.repoPath)
       }

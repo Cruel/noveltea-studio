@@ -1,21 +1,14 @@
-import { createPiRuntimeProvider } from '@noveltea/engine'
-import { join, sep } from 'node:path'
-import { mkdir, realpath } from 'node:fs/promises'
-import { KyselySteeringStore } from '../db/steering-store'
-import { EmbeddedTurnService } from './embedded-turn-service.server'
-import { openCheckpointer } from './checkpointer.server'
 import { openMigratedDatabase } from '../db/migrations'
-import { databaseOptions, studioDataDir, studioWorkspaceDir } from '../db/options'
+import { databaseOptions } from '../db/options'
 import { StudioStore } from '../db/studio-store'
 import { getRequest } from '@tanstack/react-start/server'
-import { readAuthConfig } from './auth-config'
+import { readAuthConfig, readAgentRpcConfig } from './auth-config'
 import { createStudioAuth } from './auth.server'
 import { requireUser } from './session.server'
 import { SettingsService } from './settings.server'
 import { createGitHosting } from './git-hosting.server'
-import { PiVault } from './pi-credentials.server'
-import { PublicationService } from './publication.server'
-import { StoryRepoManager } from './story-repo.server'
+import { AgentRpcClient, remoteWorkerClients } from './remote-turn-service.server'
+import { threadEventResponse } from './turn-http.server'
 
 async function initializeStudio() {
   const options = databaseOptions()
@@ -24,33 +17,21 @@ async function initializeStudio() {
   try {
     const store = new StudioStore(connection.shared)
     const auth = config.mode === 'oauth' ? createStudioAuth(connection.db, config) : undefined
-    const vault = config.mode === 'oauth' ? new PiVault(connection.shared) : undefined
-    const settings = new SettingsService(store, vault ? owner => vault.catalog(owner) : undefined)
+    const hosting = createGitHosting(config, store, auth)
+    if (process.env.NT_AGENT_RPC_URL) {
+      const remote = remoteWorkerClients(new AgentRpcClient(readAgentRpcConfig()), store, hosting)
+      const settings = new SettingsService(store, remote.catalog)
+      return { store, config, auth, hosting, settings, ...remote,
+        eventResponse: remote.turns.eventResponse.bind(remote.turns) }
+    }
+    const { createEmbeddedServices } = await import('./worker-services.server')
+    const embedded = await createEmbeddedServices(connection, options, config.mode, hosting)
     if (config.mode === 'local') {
       const user = await requireUser(store)
-      await settings.get(user.id)
+      await embedded.settings.get(user.id)
     }
-    const hosting = createGitHosting(config, store, auth)
-    const workspaceDir = studioWorkspaceDir()
-    await mkdir(workspaceDir, { recursive: true, mode: 0o700 })
-    await mkdir(studioDataDir(), { recursive: true, mode: 0o700 })
-    const dataRoot = await realpath(studioDataDir())
-    const workspaceRoot = await realpath(workspaceDir)
-    if (workspaceRoot !== workspaceDir || workspaceRoot === dataRoot || workspaceRoot.startsWith(dataRoot + sep) || dataRoot.startsWith(workspaceRoot + sep))
-      throw new Error('STUDIO_GIT_CACHE_DIR must be a separate non-symlink workspace root')
-    const repos = new StoryRepoManager(store, studioDataDir(), config.mode, hosting, { workspaceDir })
-    const turns = new EmbeddedTurnService(store, repos, settings, {
-      runtime: config.mode === 'local'
-        ? createPiRuntimeProvider({ sessionsDir: join(studioDataDir(), 'pi-sessions') })
-        : createPiRuntimeProvider({ sessionsDir: join(studioDataDir(), 'pi-sessions'),
-          suppressAmbientHostCredentials: true, modelRuntime: owner => vault!.runtime(owner) }),
-      ...(vault ? { tracing: { enabled: false } } : {}),
-      checkpointer: await openCheckpointer(options, studioDataDir()),
-      steeringStore: new KyselySteeringStore(connection.shared),
-    })
-    const inspector = turns.inspector
-    const publication = new PublicationService(store, repos, turns, hosting)
-    return { store, repos, turns, settings, inspector, config, auth, hosting, vault, publication }
+    return { config, auth, hosting, ...embedded,
+      eventResponse: (key: import('@noveltea/engine').ThreadKey, signal: AbortSignal) => threadEventResponse(embedded.turns, key, signal) }
   } catch (error) {
     await connection.shared.close()
     throw error

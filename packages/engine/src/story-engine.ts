@@ -537,6 +537,30 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
     }
   }
 
+  /** Startup-only recovery: cross-check durable execution against the owner-scoped
+   * attachment, settle steering, and retain Git state for idempotent node replay.
+   * In particular, never undo a promotion that preceded its LangGraph write. */
+  async recoverInterruptedThread(input: ThreadKey & { storyRoot: string; branchName: string }): Promise<void> {
+    const key = threadKeySchema.parse(input);
+    const id = threadCheckpointKey(key.ownerId, key.threadId);
+    if (this.#running.has(id)) throw new Error("Cannot recover a live Thread.");
+    const inspection = await this.inspectThread({ ...key, historyLimit: 1 });
+    if (inspection?.status !== "interrupted") return;
+    const storyRoot = await realpath(input.storyRoot);
+    if (await realpath(inspection.storyRoot) !== storyRoot ||
+        inspection.branchRef !== "refs/heads/" + input.branchName) {
+      throw new Error("Interrupted Thread checkpoint attachment mismatch.");
+    }
+    const worktree = await openThreadWorktree(storyRoot);
+    const actual = await worktree.head();
+    if (actual.branchRef !== inspection.branchRef) throw new Error("Interrupted Thread branch mismatch.");
+    await worktree.verifyCommit(inspection.commitSha);
+    if (inspection.draftSha) await worktree.verifyCommit(inspection.draftSha);
+    // Replaying the pending node restores/rescues dirty edits and reconciles
+    // Git promotion atomically. Do not rewind the branch at worker startup.
+    await this.#settleSteering(id, key);
+  }
+
   async inspectThread(input: InspectThreadInput): Promise<ThreadInspection | null> {
     const parsed = threadKeySchema.extend({
       historyLimit: z.int().positive().optional(),

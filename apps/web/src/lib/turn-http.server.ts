@@ -93,7 +93,7 @@ export async function threadTurnResponse(service: TurnService, key: ThreadKey, r
     const checkpointId = new URL(request.url).searchParams.get('stagedDiff')
     if (checkpointId) {
       try { return Response.json(await service.inspectStagedDiff(key, checkpointId), { headers: { 'Cache-Control': 'no-store' } }) }
-      catch (error) { return new Response(error instanceof Error ? error.message : 'Could not inspect staged draft', { status: 409 }) }
+      catch (error) { if (error instanceof Response) return error; return new Response(error instanceof Error ? error.message : 'Could not inspect staged draft', { status: 409 }) }
     }
     return Response.json(await service.inspectThread(key, new URL(request.url).searchParams.get('history') === '1'), { headers: { 'Cache-Control': 'no-store' } })
   }
@@ -103,7 +103,7 @@ export async function threadTurnResponse(service: TurnService, key: ThreadKey, r
     try {
       await service.resumeTurn({ ...key, checkpointId: parsed.data.checkpointId, rewind: parsed.data.rewind, response: parsed.data.response as ResumeTurnInput['response'] })
       return new Response(null, { status: 202 })
-    } catch (error) { return new Response(error instanceof Error ? error.message : 'Could not resume Turn', { status: 409 }) }
+    } catch (error) { if (error instanceof Response) return error; return new Response(error instanceof Error ? error.message : 'Could not resume Turn', { status: 409 }) }
   }
   const parsed = turnInput.safeParse(await request.json().catch(() => null))
   if (!parsed.success) return new Response('Invalid Turn request', { status: 400 })
@@ -118,6 +118,7 @@ export async function threadTurnResponse(service: TurnService, key: ThreadKey, r
     }
     return new Response(null, { status: 202 })
   } catch (error) {
+    if (error instanceof Response) return error
     return new Response(error instanceof Error ? error.message : 'Turn request failed', { status: 409 })
   }
 }
