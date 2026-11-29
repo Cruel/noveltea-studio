@@ -66,6 +66,8 @@ export function readAgentWorkerConfig(env: NodeJS.ProcessEnv = process.env) {
     if (env[name]) throw new Error('agent-worker must not hold ' + name)
   requirePiKey(env)
   const token = rpcToken(env)
+  if (env.NT_REQUIRE_SANDBOX_TOOLS !== undefined && !['0', '1'].includes(env.NT_REQUIRE_SANDBOX_TOOLS))
+    throw new Error('NT_REQUIRE_SANDBOX_TOOLS must be 0 or 1')
   if (env.NT_REQUIRE_SANDBOX_TOOLS === '1' && (!isAbsolute(env.NT_SANDBOX_SOCKET ?? '') || !isAbsolute(env.NT_SANDBOX_TOKEN_FILE ?? '')))
     throw new Error('Required sandbox socket and token file must be absolute')
   return { token }

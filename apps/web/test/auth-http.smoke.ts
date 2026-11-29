@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createHmac } from 'node:crypto'
-import { access, mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:net'
@@ -275,9 +275,14 @@ test('split production web and agent-worker start with disjoint credentials and 
   const workerArgs = ['--import', 'tsx', 'src/lib/agent-worker-cli.ts']
   const webArgs = ['.output/server/index.mjs']
   try {
+    const sandboxTokenFile = join(dir, 'sandbox-token')
+    await writeFile(sandboxTokenFile, 's'.repeat(48), { mode: 0o600 })
     for (const [args, env] of [[workerArgs, { ...workerEnv, NT_PI_CREDENTIAL_KEY: undefined }],
       [workerArgs, { ...workerEnv, NT_AGENT_RPC_TOKEN: undefined }],
-      [webArgs, { ...webEnv, NT_AGENT_RPC_TOKEN: undefined }]] as const) {
+      [workerArgs, { ...workerEnv, NT_REQUIRE_SANDBOX_TOOLS: '1' }],
+      [workerArgs, { ...workerEnv, NT_REQUIRE_SANDBOX_TOOLS: '1', NT_SANDBOX_SOCKET: join(dir, 'missing.sock'), NT_SANDBOX_TOKEN_FILE: sandboxTokenFile }],
+      [webArgs, { ...webEnv, NT_AGENT_RPC_TOKEN: undefined }],
+      [webArgs, { ...webEnv, NT_AGENT_RPC_URL: undefined }]] as const) {
       const child = launch([...args], env)
       const [code] = await Promise.race([once(child, 'exit'), delay(5000).then(() => { throw new Error('Invalid split configuration did not exit') })])
       assert.notEqual(code, 0)

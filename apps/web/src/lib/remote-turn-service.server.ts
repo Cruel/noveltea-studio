@@ -12,11 +12,16 @@ export class AgentRpcClient {
   constructor(private readonly config: { url: string; token: string }) {}
   async response(name: WorkerOperation | 'events' | 'piCredentials', ownerId: string, args: unknown[], signal?: AbortSignal) {
     try {
-      return await fetch(this.config.url + '/rpc/' + name, {
+      const response = await fetch(this.config.url + '/rpc/' + name, {
         method: 'POST', redirect: 'error', signal: signal ?? AbortSignal.timeout(180_000),
         headers: { Authorization: 'Bearer ' + this.config.token, 'Content-Type': 'application/json' },
         body: JSON.stringify({ ownerId, args }),
       })
+      if (response.status === 401) {
+        await response.body?.cancel().catch(() => {})
+        return authError(503, 'Agent worker authentication failed.')
+      }
+      return response
     } catch {
       throw authError(503, 'Agent worker unavailable.')
     }

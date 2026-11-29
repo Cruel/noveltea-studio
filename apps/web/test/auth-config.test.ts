@@ -33,7 +33,7 @@ test('worker requires only its own secrets and rejects web credentials', async (
   assert.equal(readAgentWorkerConfig(worker).token, worker.NT_AGENT_RPC_TOKEN)
   for (const change of [{ NT_PI_CREDENTIAL_KEY: undefined }, { NT_AGENT_RPC_TOKEN: undefined },
     { BETTER_AUTH_SECRET: env.BETTER_AUTH_SECRET }, { GITHUB_CLIENT_SECRET: 'secret' },
-    { NT_REQUIRE_SANDBOX_TOOLS: '1' }, { STUDIO_AUTH_MODE: 'local' }]) {
+    { NT_REQUIRE_SANDBOX_TOOLS: '1' }, { NT_REQUIRE_SANDBOX_TOOLS: 'true' }, { STUDIO_AUTH_MODE: 'local' }]) {
     assert.throws(() => readAgentWorkerConfig({ ...worker, ...change }))
   }
 })

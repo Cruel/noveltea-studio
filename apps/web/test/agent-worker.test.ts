@@ -14,6 +14,7 @@ import { SettingsService } from '../src/lib/settings.server'
 import { GitHosting } from '../src/lib/git-hosting.server'
 import { PublicationService } from '../src/lib/publication.server'
 import { PiVault } from '../src/lib/pi-credentials.server'
+import { AgentRpcClient } from '../src/lib/remote-turn-service.server'
 import { workerFixture } from './worker-fixture'
 
 test('Worker authenticates requests, scopes every resource, forwards SSE without polling, and keeps Pi credentials private', { timeout: 30_000 }, async t => {
@@ -47,6 +48,11 @@ test('Worker authenticates requests, scopes every resource, forwards SSE without
       assert.equal(reply.status, 401)
     }
   }
+  // A rejected service credential is a server configuration problem, not an
+  // expired browser session. SSE must retry rather than stop on browser 401.
+  const misconfigured = new AgentRpcClient({ url: worker.url, token: 'wrong-token' })
+  await assert.rejects(misconfigured.call('modelCatalog', 'alice'), error => error instanceof Response && error.status === 503)
+  assert.equal((await misconfigured.response('events', 'alice', [])).status, 503)
   const story = await worker.repos.createStory('alice', { sourceKind: 'managed', title: 'Managed' })
   const [thread] = await store.listThreads('alice', story.id)
   assert.ok(thread)

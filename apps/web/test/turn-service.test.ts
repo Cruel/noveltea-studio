@@ -423,6 +423,14 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
       } }
       const embedded = createService()
       await embedded.recoverInterruptedThreads()
+      // Startup must persist recovery before any browser inspection or resume.
+      const startupMessages = await store.listMessages(ownerId, thread.id)
+      assert.equal(startupMessages.at(-1)?.body, 'Turn interrupted')
+      const startupSteering: import('../src/db/studio-db').ThreadSteering = (await store.listSteering(ownerId, thread.id)).find(row => row.id === before.id)!
+      assert.equal(startupSteering.status, 'pending')
+      assert.equal(startupSteering.deliveryId, null)
+      await embedded.recoverInterruptedThreads()
+      assert.deepEqual(await store.listMessages(ownerId, thread.id), startupMessages)
       crashWorker = await workerFixture({ store, repos, turns: embedded, inspector: embedded.inspector,
         publication: new PublicationService(store, repos, embedded, new GitHosting({}, async () => { throw new Error('Unexpected Git') })),
         vault: new PiVault(db.shared, Buffer.alloc(32, 6)) })
@@ -542,6 +550,7 @@ async function hitlFixture(t: import('node:test').TestContext, steps: Step[], ex
     finally { await reader.cancel() }
   }
   return { key, base, steps, inspect, settle, snapshot, request, store, source, gitAt: git,
+    get inspector() { return worker?.inspector ?? embedded.inspector },
     deleteThread: (target = key) => service.deleteThread(target),
     checkpointIds: async (target = key) => {
       const ids: string[] = []
@@ -853,6 +862,19 @@ test('Worker RPC/SSE Protected canon approval survives worker restart', { timeou
   const done = await f.resume(staged, { kind: prompt.kind, draftSha: prompt.draftSha, decision: 'approve' })
   assert.equal(done.inspection?.status, 'completed')
   assert.equal(f.git('rev-list', '--count', f.base + '..HEAD'), '1')
+  const sha = done.inspection!.commitSha
+  const catalog = await f.inspector.catalog(f.key)
+  assert.equal(catalog.revision, sha)
+  assert.ok(catalog.records.some(r => r.id === 'creative-direction.harbor'))
+  assert.match((await f.inspector.file(f.key, 'creative-direction/harbor.md', sha)).markdown, /Set in the mountains/)
+  assert.equal((await f.inspector.diff(f.key, sha)).revision, sha)
+  assert.equal((await f.inspector.history(f.key, sha, 0)).commits[0]?.sha, sha)
+  const context = await f.inspector.context(f.key, 'creative-direction.harbor', sha)
+  assert.equal(context.success, true)
+  assert.ok((await f.inspector.checkpoints(f.key)).some(c => c.checkpointId === staged.inspection!.checkpointId))
+  await f.store.ensureUser({ id: 'other', name: 'Other', email: 'other@test.invalid', role: 'author' })
+  await assert.rejects(f.inspector.file({ ...f.key, ownerId: 'other' }, 'creative-direction/harbor.md', sha),
+    error => error instanceof Response && error.status === 404)
 })
 
 const pgUrl = process.env.DATABASE_URL ?? process.env.NT_TEST_PG_URL
