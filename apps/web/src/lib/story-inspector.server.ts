@@ -21,6 +21,12 @@ const markdownPath = (path: string) => safePath(path) && path.endsWith('.md')
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 
+function isNativeEnvelope(value: unknown, expectedExitCode?: number): value is Record<string, unknown> {
+  return isPlainObject(value) && value.protocolVersion === 1 &&
+    typeof value.exitCode === 'number' && Number.isSafeInteger(value.exitCode) &&
+    (expectedExitCode === undefined || value.exitCode === expectedExitCode) && Array.isArray(value.diagnostics)
+}
+
 function abortError(signal?: AbortSignal) {
   if (signal?.reason instanceof Error) return signal.reason
   return new DOMException('Request aborted', 'AbortError')
@@ -36,12 +42,10 @@ export function validateStoryGraphManifest(
 ): StoryGraph {
   const catalogById = new Map(catalog.records.map(record => [record.id, record]))
   if (!catalogById.has(selectedId)) throw new StudioClientError(404, 'Story record not found')
-  if (!isPlainObject(response) || response.protocolVersion !== 1 ||
+  if (!isNativeEnvelope(response, expectedExitCode) ||
       typeof response.success !== 'boolean' ||
-      typeof response.exitCode !== 'number' || !Number.isSafeInteger(response.exitCode) ||
       (response.success ? response.exitCode !== 0 : response.exitCode !== 1) ||
-      (expectedExitCode !== undefined && response.exitCode !== expectedExitCode) ||
-      !Array.isArray(response.diagnostics) || !isPlainObject(response.manifest)) {
+      !isPlainObject(response.manifest)) {
     throw new StudioClientError(409, 'Native Context Manifest returned an invalid protocol envelope.')
   }
   const manifest = response.manifest
@@ -206,7 +210,7 @@ async function native<T>(root: string, subcommand: 'validate' | 'metrics' | 'con
   const result = await runNovelteaNarrative({ subcommand, args }, { storyRoot: root, maxOutputBytes: 16 * 1024 * 1024, signal })
   if (result.truncated) throw new Error('Native Story inspector response exceeds the limit')
   const value = JSON.parse(result.stdout)
-  if (value.protocolVersion !== 1 || value.exitCode !== result.exitCode || !Array.isArray(value.diagnostics))
+  if (!isNativeEnvelope(value, result.exitCode))
     throw new Error('Invalid native Story inspector response')
   return value as T
 }
@@ -239,13 +243,13 @@ export class StoryInspectorService {
   private async select(source: Awaited<ReturnType<StoryInspectorService['source']>>, revision?: string) {
     const selected = revision ?? source.revision
     if (!SHA.test(selected)) throw new StudioClientError(400, 'Invalid Story revision')
-    if (selected === source.draftSha) return { revision: selected, base: source.commitSha }
+    if (selected === source.draftSha) return { revision: selected, base: source.commitSha, isDraft: true }
     if (selected === source.commitSha) return { revision: selected, base: await source.reader.parent(selected) }
     // Rewound and superseded drafts/commits are only authorized by this
     // Thread's durable Checkpoints, not by possession of a Git object ID.
     const history = await this.inspect(source.key, true)
     const draft = history?.checkpoints?.find(c => c.draftSha === selected && c.commitSha && SHA.test(c.commitSha))
-    if (draft?.commitSha) return { revision: selected, base: draft.commitSha }
+    if (draft?.commitSha) return { revision: selected, base: draft.commitSha, isDraft: true }
     if (history?.checkpoints?.some(c => c.commitSha === selected))
       return { revision: selected, base: await source.reader.parent(selected) }
     const commits = await source.reader.git('rev-list', '--first-parent', source.commitSha)
@@ -260,8 +264,13 @@ export class StoryInspectorService {
     if (commitSha !== source.commitSha) throw new StudioClientError(409, 'Thread revision changed; reload history')
     return source.reader.history(commitSha, offset)
   }
-  async catalog(key: ThreadKey): Promise<Catalog> {
-    const { reader, revision, commitSha, draftSha, inspection } = await this.source(key)
+  async catalog(key: ThreadKey, requestedRevision?: string): Promise<Catalog> {
+    const source = await this.source(key)
+    const { reader, inspection } = source
+    const selected = requestedRevision ? await this.select(source, requestedRevision) : undefined
+    const revision = selected?.revision ?? source.revision
+    const commitSha = selected ? (selected.isDraft ? selected.base! : selected.revision) : source.commitSha
+    const draftSha = selected ? (selected.isDraft ? selected.revision : null) : source.draftSha
     const cacheKey = JSON.stringify([key.ownerId, key.threadId, commitSha, draftSha])
     let pending = this.catalogs.get(cacheKey)
     if (!pending) {
@@ -270,7 +279,7 @@ export class StoryInspectorService {
       if (this.catalogs.size > 8) this.catalogs.delete(this.catalogs.keys().next().value!)
       void pending.catch(() => { if (this.catalogs.get(cacheKey) === pending) this.catalogs.delete(cacheKey) })
     }
-    return { ...await pending, milestoneIds: inspection?.status === 'active' ? inspection.activeUnits.flatMap(u => u.milestone ? [u.milestone.id] : []) : [] }
+    return { ...await pending, milestoneIds: revision === source.revision && inspection?.status === 'active' ? inspection.activeUnits.flatMap(u => u.milestone ? [u.milestone.id] : []) : [] }
   }
   private async readCatalog(reader: RevisionReader, revision: string, commitSha: string, draftSha: string | null): Promise<Omit<Catalog, 'milestoneIds'>> {
     return reader.withSnapshot(revision, async (root, entries) => {
@@ -404,8 +413,7 @@ export class StoryInspectorService {
       let validation: NativeValidation
       try { validation = JSON.parse(valResult.stdout) as NativeValidation }
       catch { throw new StudioClientError(409, 'Native CLI did not return a valid Story catalog.') }
-      if (!isPlainObject(validation) || (validation as { protocolVersion?: unknown }).protocolVersion !== 1 ||
-          (validation as { exitCode?: unknown }).exitCode !== valResult.exitCode || !Array.isArray(validation.diagnostics) ||
+      if (!isNativeEnvelope(validation, valResult.exitCode) ||
           !validation.catalog || typeof validation.catalog.contractRevision !== 'string' ||
           !validation.catalog.contractRevision || !Array.isArray(validation.catalog.records)) {
         throw new StudioClientError(409, 'Native CLI did not return a valid Story catalog.')

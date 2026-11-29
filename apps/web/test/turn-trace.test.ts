@@ -51,3 +51,19 @@ test('Trace distinguishes concurrent review lenses, bounds multibyte payloads an
   assert.ok(trace.truncated)
   assert.ok(trace.omittedSteps > 0)
 })
+
+test('settled Trace persists structured outcomes rather than arbitrary model text', () => {
+  const secret = 'opaque-dummy-value'
+  let trace = newTrace('segment', 'start')
+  trace = projectTrace(trace, { ...key, type: 'review_lens_completed', lens: 'voice', feedback: {
+    verdict: 'revise', summary: JSON.stringify({ api_key: secret }),
+    blockers: ['A blocker ' + secret], suggestions: ['A suggestion ' + secret],
+  } })
+  assert.match(trace.steps.at(-1)!.details![0]!, /credential redacted/)
+  assert.doesNotMatch(trace.steps.at(-1)!.details![0]!, /opaque-dummy-value/)
+  const settled = settleTrace(trace, { status: 'completed', checkpointId: 'checkpoint', commitSha: 'a'.repeat(40), usage: trace.usage })
+  assert.doesNotMatch(JSON.stringify(settled), /opaque-dummy-value/)
+  assert.ok(settled.steps.some(step => step.title === 'Editorial voice: Revise'))
+  assert.match(JSON.stringify(settled), /1 blocker/)
+  assert.match(JSON.stringify(settled), /1 suggestion/)
+})

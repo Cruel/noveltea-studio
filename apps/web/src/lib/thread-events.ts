@@ -1,5 +1,6 @@
 import type { ServiceEvent, ThreadView } from './turn-service'
 import { getThreadView } from './turn-client'
+import type { TraceVersion } from './turn-trace'
 
 export type ConnectionState = 'connecting' | 'live' | 'reconnecting' | 'unauthorized'
 export type ThreadEventHandlers = {
@@ -12,6 +13,7 @@ type SharedChannel = {
   listeners: Set<ThreadEventHandlers>
   state: ConnectionState
   lastSnapshot?: ThreadView
+  durableVersion?: TraceVersion
   needsRefresh?: boolean
   close: () => void
 }
@@ -19,6 +21,9 @@ type SharedChannel = {
 const channels = new Map<string, SharedChannel>()
 /** The execution owner's version is authoritative for overlapping HTTP and SSE.
  * A new worker epoch is accepted only at a new SSE snapshot boundary. */
+function isNewerInEpoch(next: TraceVersion, previous: TraceVersion) {
+  return next.epoch === previous.epoch && next.sequence > previous.sequence
+}
 export function viewIsBehind(view: ThreadView, current: ThreadView) {
   return !!current.traceVersion && (!view.traceVersion ||
     view.traceVersion.epoch !== current.traceVersion.epoch ||
@@ -26,8 +31,7 @@ export function viewIsBehind(view: ThreadView, current: ThreadView) {
 }
 export function applyTraceProgress(view: ThreadView, event: ServiceEvent): ThreadView {
   if (!event.traceVersion) return view
-  if (view.traceVersion && (view.traceVersion.epoch !== event.traceVersion.epoch ||
-    view.traceVersion.sequence >= event.traceVersion.sequence)) return view
+  if (view.traceVersion && !isNewerInEpoch(event.traceVersion, view.traceVersion)) return view
   return { ...view, traceVersion: event.traceVersion,
     // Keep a just-settled segment visible until a durable transcript containing
     // its summary arrives; a start replaces it with a distinct segment.
@@ -38,7 +42,18 @@ export function reconcileThreadFetch(threadId: string, view: ThreadView): Thread
   const channel = channels.get(threadId)
   if (!channel) return view
   const current = channel.lastSnapshot
-  if (channel.state === 'live' && current && viewIsBehind(view, current)) return current
+  if (channel.state === 'live' && current) {
+    const incoming = view.traceVersion
+    const durable = channel.durableVersion
+    // Reject an older durable inspection or another worker epoch. Transient
+    // progress alone must not invalidate freshly fetched messages/inspection.
+    if (current.traceVersion && (!incoming || incoming.epoch !== current.traceVersion.epoch)) return current
+    if (durable && (!incoming || incoming.epoch !== durable.epoch || incoming.sequence < durable.sequence)) return current
+    if (viewIsBehind(view, current)) view = {
+      ...view, activeTrace: current.activeTrace, traceVersion: current.traceVersion,
+    }
+    channel.durableVersion = incoming
+  } else channel.durableVersion = view.traceVersion
   channel.lastSnapshot = view
   channel.needsRefresh = false
   return view
@@ -50,7 +65,7 @@ const MAX_CATCH_UP_MS = 30_000
 
 /** Only durable changes need inspection; transient progress is an in-memory overlay. */
 export function threadEventRefreshesView(event: ServiceEvent) {
-  return ['thread_changed', 'steering_changed', 'draft_snapshotted', 'checkpoint_committed',
+  return ['turn_started', 'thread_changed', 'steering_changed', 'draft_snapshotted', 'checkpoint_committed',
     'author_prompt_ready', 'turn_settled'].includes(event.type)
 }
 
@@ -81,6 +96,7 @@ function createChannel(threadId: string): SharedChannel {
   }
   function snapshot(view: ThreadView) {
     channel.lastSnapshot = view
+    channel.durableVersion = view.traceVersion
     channel.needsRefresh = false
     for (const listener of channel.listeners) listener.onSnapshot?.(view)
   }
@@ -172,11 +188,16 @@ function createChannel(threadId: string): SharedChannel {
               const event = JSON.parse(data) as ServiceEvent
               if (event.threadId !== threadId) continue
               const previous = channel.lastSnapshot
-              if (event.traceVersion && streamVersion &&
-                  (event.traceVersion.epoch !== streamVersion.epoch ||
-                   event.traceVersion.sequence <= streamVersion.sequence)) continue
+              if (event.traceVersion && streamVersion && !isNewerInEpoch(event.traceVersion, streamVersion)) continue
               if (event.traceVersion) streamVersion = event.traceVersion
-              if (threadEventRefreshesView(event)) channel.needsRefresh = true
+              if (threadEventRefreshesView(event)) {
+                // The latest durable event is the minimum acceptable inspection
+                // version. A later transient event does not move this floor.
+                if (event.traceVersion && (!channel.durableVersion || isNewerInEpoch(event.traceVersion, channel.durableVersion))) {
+                  channel.durableVersion = event.traceVersion
+                  channel.needsRefresh = true
+                } else if (!event.traceVersion) channel.needsRefresh = true
+              }
               if (previous) channel.lastSnapshot = applyTraceProgress(previous, event)
               for (const listener of channel.listeners) listener.onProgress?.(event)
               resetStall(controller)

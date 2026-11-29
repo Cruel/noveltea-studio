@@ -14,7 +14,7 @@ const commit = async (cwd: string) => {
   await git(cwd, '-c', 'user.name=Test', '-c', 'user.email=test@local.invalid', 'commit', '-m', 'Change')
   return git(cwd, 'rev-parse', 'HEAD')
 }
-export async function gitHostFixture(httpGit = false, storyFiles?: Record<string, string>, localReviewURL = false) {
+export async function gitHostFixture(httpGit = false, storyFiles?: Record<string, string>, localReviewURL = false, earlierCommits = 0) {
   const dir = await mkdtemp(join(tmpdir(), 'studio-remote-'))
   const origin = join(dir, 'origin')
   const source = join(dir, 'source')
@@ -28,6 +28,7 @@ export async function gitHostFixture(httpGit = false, storyFiles?: Record<string
     await writeFile(file, content)
   }
   const firstSha = await commit(source)
+  for (let i = 0; i < earlierCommits; i++) await git(source, '-c', 'user.name=Test', '-c', 'user.email=test@local.invalid', 'commit', '--allow-empty', '-m', 'Earlier revision ' + i)
   const bare = join(origin, 'org', 'repo.git')
   await git(origin, 'clone', '--bare', source, bare)
   if (httpGit) await git(bare, 'config', 'http.receivepack', 'true')

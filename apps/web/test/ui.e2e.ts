@@ -71,6 +71,51 @@ async function overflow(page: Page) {
   assert.deepEqual(offenders, [], 'Horizontal overflow')
 }
 
+// Shared workflow assertions: each production mode must exercise the same
+// Graph controls/cross-links, history pagination, and real rendered camera.
+async function graphWorkflow(page: Page, capture: (state: string) => Promise<void>, expectedText: string) {
+  const node = page.locator('.react-flow__node[data-id="character.mara"]')
+  await page.getByRole('button', { name: 'Focus in Graph: mara', exact: true }).click()
+  await node.waitFor()
+  await node.click()
+  await page.getByRole('button', { name: 'Focus neighborhood' }).click()
+  await page.getByRole('button', { name: 'Graph controls' }).click()
+  await page.getByLabel('Graph scope').click()
+  await page.getByRole('option', { name: 'Related', exact: true }).click()
+  await node.waitFor()
+  await page.locator('.react-flow__edge').first().waitFor({ state: 'attached' })
+  await capture('graph')
+  await node.click()
+  await page.getByRole('button', { name: 'Open in Explorer' }).click()
+  await page.getByText(expectedText, { exact: true }).waitFor()
+  await page.getByText('YAML frontmatter', { exact: true }).waitFor()
+}
+async function historyWorkflow(page: Page, initial: string, capture: (state: string) => Promise<void>) {
+  await page.getByRole('tab', { name: 'Diff', exact: true }).click()
+  await page.getByRole('button', { name: 'Load older commits' }).click()
+  await page.getByLabel('Diff revision').click()
+  await page.getByRole('option', { name: new RegExp('^' + initial.slice(0, 8)) }).click()
+  await page.getByText('+title: mara', { exact: true }).waitFor()
+  await page.getByLabel('Diff layout').click()
+  await page.getByRole('option', { name: 'Split', exact: true }).click()
+  await capture('split-diff')
+}
+async function graphCamera(page: Page) {
+  await page.getByRole('tab', { name: 'Outline', exact: true }).click()
+  await page.getByRole('button', { name: 'Focus in Graph: mara', exact: true }).click()
+  const viewport = page.locator('.react-flow__viewport')
+  await viewport.waitFor({ state: 'attached' })
+  await page.locator('.react-flow__node[data-id="character.mara"]').waitFor()
+  await page.getByRole('button', { name: 'Zoom Out', exact: false }).click()
+  await delay(350)
+  const before = await viewport.evaluate(el => getComputedStyle(el).transform)
+  return async () => {
+    await page.locator('.react-flow__node[data-id="character.mara"].story-graph-node-verified').waitFor()
+    await delay(350)
+    assert.equal(await viewport.evaluate(el => getComputedStyle(el).transform), before, 'SSE revision update moved Graph camera')
+  }
+}
+
 // Measure opaque semantic text/background pairs after Chromium converts OKLCH
 // to sRGB. This checks the shared theme, not every possible interactive state.
 async function auditContrast(page: Page, label: string) {
@@ -189,7 +234,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     'characters/ivo.md': record('character', 'ivo', 'motivation: Protect the fleet.\n', 'Ivo tends the lamp.'),
     'relationships/mara-ivo.md': record('relationship', 'mara-ivo', 'characters: [character.mara, character.ivo]\ninitial: wary\n', 'They watch together.'),
     'creative-direction/harbor.md': foundation.replace('status: proposed', 'status: approved'),
-  }, true)
+  }, true, 105)
   t.after(() => host.close())
   const root = await mkdtemp(join(tmpdir(), 'studio-ui-'))
   const dataDir = join(root, 'data')
@@ -320,19 +365,10 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await capture('active-trace')
     // Record the actual rendered camera before a native revision change.
     if (mobile) await page.getByRole('tab', { name: 'Inspector', exact: true }).click()
-    await page.getByRole('tab', { name: 'Outline', exact: true }).click()
-    await page.getByRole('button', { name: 'Focus in Graph: mara', exact: true }).click()
-    const graphViewport = page.locator('.react-flow__viewport')
-    await graphViewport.waitFor({ state: 'attached' })
-    await page.locator('.react-flow__node[data-id="character.mara"]').waitFor()
-    await page.getByRole('button', { name: 'Zoom Out', exact: false }).click()
-    await delay(350)
-    const cameraBefore = await graphViewport.evaluate(el => getComputedStyle(el).transform)
+    const assertCamera = await graphCamera(page)
     const beforeRevision = requests.length
     release()
-    await page.locator('.react-flow__node[data-id="character.mara"].story-graph-node-verified').waitFor()
-    await delay(350)
-    assert.equal(await graphViewport.evaluate(el => getComputedStyle(el).transform), cameraBefore, 'SSE revision update moved Graph camera')
+    await assertCamera()
     if (mobile) await page.getByRole('tab', { name: 'Chat', exact: true }).click()
     await page.getByRole('region', { name: 'Active Trace' }).getByRole('button', { name: 'Checkpoint committed', exact: true }).waitFor()
     // A real revision-changing event must refresh the catalog, then the
@@ -377,22 +413,10 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     // Verify native Outline, Explorer and Graph using the actual repository.
     await inspectorTab('Outline')
     await page.getByText('Native validation passed', { exact: true }).waitFor()
-    await page.getByRole('button', { name: 'Focus in Graph: mara', exact: true }).click()
-    const node = page.locator('.react-flow__node[data-id="character.mara"]')
-    await node.waitFor()
-    await node.click()
-    await page.getByRole('button', { name: 'Focus neighborhood' }).click()
-    await page.getByRole('button', { name: 'Graph controls' }).click()
-    await page.getByLabel('Graph scope').click()
-    await page.getByRole('option', { name: 'Related', exact: true }).click()
-    await node.waitFor()
-    await page.locator('.react-flow__edge').first().waitFor({ state: 'attached' })
-    await capture('graph')
-    await node.click()
-    await page.getByRole('button', { name: 'Open in Explorer' }).click()
-    await page.getByText('Mara watches the harbor.', { exact: true }).waitFor()
-    await page.getByText('YAML frontmatter', { exact: true }).waitFor()
+    await graphWorkflow(page, capture, 'Mara watches the harbor.')
     await capture('explorer')
+    await historyWorkflow(page, host.firstSha, capture)
+    await inspectorTab('Outline')
     await chatTab()
     steps.push(dispatch('Change protected setting'), edit('creative-direction/harbor.md', 'Set on the harbor.', 'Set in the mountains.'), finish)
     await send('Change the protected setting')
@@ -782,17 +806,8 @@ for (const mobile of [false, true]) {
       await inspector.getByText('YAML frontmatter', { exact: true }).waitFor()
       await capture('explorer')
       await inspector.getByRole('tab', { name: 'Outline' }).click()
-      await inspector.getByRole('button', { name: 'Focus in Graph: mara', exact: true }).click()
-      await page.locator('.react-flow__edge').first().waitFor({ state: 'attached' })
-      await capture('graph')
-      await inspector.getByRole('tab', { name: 'Diff' }).click()
-      await inspector.getByRole('button', { name: 'Load older commits' }).click()
-      await inspector.getByLabel('Diff revision').click()
-      await page.getByRole('option', { name: new RegExp('^' + initial.slice(0, 8)) }).click()
-      await inspector.getByText('+title: mara', { exact: true }).waitFor()
-      await inspector.getByLabel('Diff layout').click()
-      await page.getByRole('option', { name: 'Split', exact: true }).click()
-      await capture('split-diff')
+      await graphWorkflow(page, capture, 'Mara watches the harbor.')
+      await historyWorkflow(page, initial, capture)
       await inspector.getByRole('tab', { name: 'Timeline' }).click()
       await inspector.getByText('No checkpoints yet.', { exact: false }).waitFor()
       if (mobile) await page.getByRole('tab', { name: 'Chat', exact: true }).click()
@@ -891,8 +906,12 @@ for (const mobile of [false, true]) {
         await page.getByText('Live', { exact: true }).waitFor()
       }
       await assertQuiet()
+      if (mobile) await page.getByRole('tab', { name: 'Inspector', exact: true }).click()
+      const assertCamera = await graphCamera(page)
       const beforeRevision = requests.length
       releaseLocal()
+      await assertCamera()
+      await chat()
       await page.getByRole('region', { name: 'Active Trace' }).getByRole('button', { name: 'Checkpoint committed', exact: true }).waitFor()
       await page.getByRole('region', { name: 'Active Trace' }).getByRole('button', { name: 'Checkpoint committed', exact: true }).click()
       if (mobile) await page.getByRole('tab', { name: 'Inspector', exact: true }).click()

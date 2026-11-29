@@ -10,6 +10,7 @@ const stepSchema = z.object({
   title: z.string(), status: z.enum(['running', 'completed', 'error']).optional(),
   node: z.string().optional(), milestoneId: z.string().optional(), paths: z.array(z.string()).optional(),
   draftSha: sha.optional(), commitSha: sha.optional(), details: z.array(z.string()).optional(),
+  detailCounts: z.object({ blockers: z.number().int().nonnegative().optional(), suggestions: z.number().int().nonnegative().optional(), diagnostics: z.number().int().nonnegative().optional() }).optional(),
 })
 const traceSchema = z.object({
   id: z.string(), sequence: z.number().int().nonnegative(), steps: z.array(stepSchema).max(64),
@@ -25,8 +26,9 @@ const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)
 // Reserve space for the enclosing summary, including the existing usage and status fields.
 const MAX_BYTES = 15 * 1024
 const label = (value: string) => value.replaceAll('_', ' ')
-const safeText = (value: string) => value
+const redactAndTruncateDisplayText = (value: string) => value
   .replace(/(?:[A-Za-z]:[\\/]|(?:^|[\s("'=])\/)[^\s"'<>]+/g, ' [path redacted]')
+  .replace(/(["'](?:api[_ -]?key|access[_ -]?token|secret|password|authorization)["']\s*:\s*)(["'])(?:\\.|(?!\2).)*?\2/gi, '$1"[credential redacted]"')
   .replace(/(?:Bearer\s+|(?:api[_ -]?key|access[_ -]?token|secret|password)\s*[:=]\s*)[^\s,;]+/gi, '[credential redacted]')
   .replace(/\b(?:sk-|gh[pousr]_|github_pat_|glpat-)[\w-]+/g, '[credential redacted]')
   .slice(0, 400)
@@ -75,8 +77,8 @@ export function newTrace(id: string, kind: 'start' | 'resume' | 'cancel', usage 
     { kind: 'start', title: kind === 'start' ? 'Turn started' : kind === 'resume' ? 'Turn resumed' : 'Cancellation started' })
 }
 function reviewDetails(feedback: { summary: string; blockers: readonly string[]; suggestions: readonly string[] }) {
-  return [safeText(feedback.summary), ...feedback.blockers.slice(0, 6).map(x => 'Blocker: ' + safeText(x)),
-    ...feedback.suggestions.slice(0, 6).map(x => 'Suggestion: ' + safeText(x))]
+  return [redactAndTruncateDisplayText(feedback.summary), ...feedback.blockers.slice(0, 6).map(x => 'Blocker: ' + redactAndTruncateDisplayText(x)),
+    ...feedback.suggestions.slice(0, 6).map(x => 'Suggestion: ' + redactAndTruncateDisplayText(x))]
 }
 export function projectTrace(trace: TurnTrace, event: TurnEvent): TurnTrace {
   switch (event.type) {
@@ -90,20 +92,21 @@ export function projectTrace(trace: TurnTrace, event: TurnEvent): TurnTrace {
       const steps = trace.steps.map((s, i) => i === index ? { ...s, status } as TraceStep : s)
       return append({ ...trace, steps }, { kind: 'node', node, title: label(event.node) + (event.lens ? ' · ' + event.lens : '') + ' · ' + event.outcome, status })
     }
-    case 'unit_dispatched': return append(trace, { kind: 'unit', title: 'Work unit: ' + safeText(event.unit.title ?? event.unit.objective),
+    case 'unit_dispatched': return append(trace, { kind: 'unit', title: 'Work unit: ' + redactAndTruncateDisplayText(event.unit.title ?? event.unit.objective),
       milestoneId: event.unit.milestone?.id })
     case 'draft_snapshotted': return append(trace, { kind: 'draft', title: 'Staged draft', draftSha: validSha(event.draftSha), paths: paths(event.changedPaths) })
     case 'checkpoint_committed': return append(trace, { kind: 'checkpoint', title: 'Checkpoint committed', commitSha: validSha(event.commitSha), paths: paths(event.changedPaths) })
     case 'validation_completed': return append(trace, { kind: 'validation', title: 'Native validation: ' + (event.needsRepair ? 'Needs repair' : 'Passed'),
-      status: event.needsRepair ? 'error' : 'completed', details: [
-        ...event.feedback.diagnostics.slice(0, 12).map(d => (d.path && paths([d.path]).length ? d.path + ': ' : '') + safeText(d.code) + ' — ' + safeText(d.message)),
+      status: event.needsRepair ? 'error' : 'completed', detailCounts: { diagnostics: event.feedback.diagnostics.length }, details: [
+        ...event.feedback.diagnostics.slice(0, 12).map(d => (d.path && paths([d.path]).length ? d.path + ': ' : '') + redactAndTruncateDisplayText(d.code) + ' — ' + redactAndTruncateDisplayText(d.message)),
         ...(event.feedback.protectionUnverified ? ['Protected canon verification incomplete.'] : []),
         ...(event.feedback.milestoneReadiness ? ['Milestone readiness: ' + event.feedback.milestoneReadiness.minimum] : []),
       ] })
     case 'review_lens_completed': return append(trace, { kind: 'review', title: 'Editorial ' + event.lens + ': ' + (event.feedback.verdict === 'pass' ? 'Pass' : 'Revise'),
-      status: event.feedback.verdict === 'pass' ? 'completed' : 'error', details: reviewDetails(event.feedback) })
+      status: event.feedback.verdict === 'pass' ? 'completed' : 'error', details: reviewDetails(event.feedback), detailCounts: { blockers: event.feedback.blockers.length, suggestions: event.feedback.suggestions.length } })
     case 'review_completed': return append(trace, { kind: 'review', title: 'Editorial review: ' + (event.feedback.some(r => r.verdict === 'revise') ? 'Revise' : 'Pass') + ' · Round ' + event.reviewRound,
-      details: event.feedback.slice(0, 3).flatMap(reviewDetails).slice(0, 12) })
+      details: event.feedback.slice(0, 3).flatMap(reviewDetails).slice(0, 12),
+      detailCounts: { blockers: event.feedback.reduce((n, r) => n + r.blockers.length, 0), suggestions: event.feedback.reduce((n, r) => n + r.suggestions.length, 0) } })
     case 'author_prompt_ready': return append(trace, { kind: 'prompt', title: 'Waiting for author: ' + label(event.prompt.kind) })
     case 'usage_updated': return { ...trace, sequence: trace.sequence + 1, usage: maxUsage(trace.usage, event.total) }
     case 'turn_settled': return append(trace, { kind: 'settlement', title: 'Segment settled: ' + event.status })
@@ -114,7 +117,21 @@ export function interruptedTrace(id: string, inspection: Pick<ThreadInspection, 
 }
 export function settleTrace(trace: TurnTrace, inspection: Pick<ThreadInspection, 'status' | 'checkpointId' | 'commitSha' | 'usage'>, incompleteAfterCrash = false): TurnTrace {
   const next = trace.steps.at(-1)?.kind === 'settlement' ? trace : append(trace, { kind: 'settlement', title: 'Segment settled: ' + inspection.status })
-  return bounded({ ...next, status: inspection.status, checkpointId: inspection.checkpointId ?? undefined,
+  // Arbitrary model prose and native diagnostics can contain opaque secrets,
+  // which cannot be reliably recognized by a regex. Persist only structured
+  // outcomes/counts; live display retains best-effort redacted prose.
+  const steps = next.steps.map(step => {
+    if (step.kind === 'unit') return { ...step, title: 'Work unit dispatched' }
+    if (step.kind !== 'review' && step.kind !== 'validation') return step
+    const counts = step.detailCounts
+    const details = counts ? [
+      ...(counts.blockers !== undefined ? [counts.blockers + ' blocker(s)'] : []),
+      ...(counts.suggestions !== undefined ? [counts.suggestions + ' suggestion(s)'] : []),
+      ...(counts.diagnostics !== undefined ? [counts.diagnostics + ' diagnostic(s)'] : []),
+    ] : []
+    return { ...step, details: [...details, 'Detailed feedback is available during live execution; free text is not retained in Trace history.'] }
+  })
+  return bounded({ ...next, steps, status: inspection.status, checkpointId: inspection.checkpointId ?? undefined,
     commitSha: validSha(inspection.commitSha), usage: maxUsage(trace.usage, inspection.usage),
     ...(incompleteAfterCrash ? { incompleteAfterCrash: true } : {}) })
 }

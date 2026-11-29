@@ -110,9 +110,9 @@ export const saveThreadSettings = createServerFn({ method: 'POST' }).middleware(
 })
 
 const inspectorRevision = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/).optional()
-export const getStoryCatalog = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).validator(id).handler(async ({ data }) => {
+export const getStoryCatalog = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).validator(z.union([id, z.object({ threadId: id, revision: inspectorRevision })])).handler(async ({ data }) => {
   const { user, inspector } = await studioContext()
-  return inspector.catalog({ ownerId: user.id, threadId: data })
+  return inspector.catalog({ ownerId: user.id, threadId: typeof data === 'string' ? data : data.threadId }, typeof data === 'string' ? undefined : data.revision)
 })
 export const getStoryHistory = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).validator(z.object({
   threadId: id, commitSha: z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/), offset: z.int().nonnegative(),

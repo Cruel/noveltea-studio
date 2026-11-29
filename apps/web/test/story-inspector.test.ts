@@ -352,6 +352,9 @@ test('StoryInspectorService.graph returns distinct focused vs related neighborho
     // Historical revision binding reads exact historical commit
     const historical = await inspector.graph(key, { id: 'milestone.note-decided', scope: 'related', revision: base })
     assert.equal(historical.revision, base)
+    const historicalCatalog = await inspector.catalog(key, base)
+    assert.equal(historicalCatalog.revision, base)
+    assert.equal(historicalCatalog.records.find(r => r.id === 'character.ada')?.title, 'Ada')
     assert.equal(historical.records.find(r => r.id === 'character.ada')?.title, 'Ada')
 
     // In-flight deduplication and revision-keyed caching return equal results

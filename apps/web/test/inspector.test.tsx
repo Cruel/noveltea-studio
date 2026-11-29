@@ -107,3 +107,55 @@ test('Inspector ignores cross-Thread intents, follows a renamed record and repor
     await waitFor(() => assert.equal(screen.getByRole('tab', { name: 'Graph' }).getAttribute('aria-selected'), 'true'))
   } finally { cleanup(); client.clear(); globalThis.fetch = originalFetch }
 })
+
+test('expired historical file has an explicit unavailable state and recovers to current content', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, gcTime: Infinity, retry: false } } })
+  const current = { ...catalog, revision: 'a'.repeat(40), commitSha: 'a'.repeat(40), draftSha: null }
+  const expired = 'b'.repeat(40)
+  const path = 'milestones/one.md'
+  client.setQueryData(['story-catalog', 'thread'], current)
+  client.setQueryData(['story-file', 'thread', current.revision, path], { revision: current.revision, path, markdown: '# Current file' })
+  const original = globalThis.fetch
+  globalThis.fetch = async () => new Response(null, { status: 401 })
+  // Inject the server-function failure at its public query boundary.
+  const query = client.getQueryCache().build(client, { queryKey: ['story-file', 'thread', expired, path], queryFn: async () => { throw new Response(null, { status: 404 }) }, retry: false })
+  await query.fetch().catch(() => {})
+  try {
+    render(<QueryClientProvider client={client}><Inspector threadId="thread" selection={{ threadId: 'thread', tab: 'explorer', path, revision: expired }} /></QueryClientProvider>)
+    await screen.findByText('This Story file or revision is unavailable.')
+    assert.equal(screen.queryByRole('heading', { name: path }), null)
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Return to current revision' }))
+    await screen.findByRole('heading', { name: 'Current file' })
+  } finally { cleanup(); client.clear(); globalThis.fetch = original }
+})
+
+test('explicit historical Graph intent selects the authorized historical catalog, not current records', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, gcTime: Infinity, retry: false } } })
+  const current = { ...catalog, revision: 'a'.repeat(40), commitSha: 'a'.repeat(40), draftSha: null }
+  const historical = { ...current, revision: 'b'.repeat(40), commitSha: 'b'.repeat(40),
+    records: [{ id: 'milestone.old', type: 'milestone', title: 'Historical milestone', status: 'draft', path: 'milestones/old.md' }],
+    files: [{ path: 'milestones/old.md', size: 10 }] }
+  client.setQueryData(['story-catalog', 'thread'], current)
+  client.setQueryData(['story-catalog-revision', 'thread', historical.revision], historical)
+  const graph = { revision: historical.revision, selectedId: 'milestone.old', scope: 'focused', maxFiles: 128, records: historical.records, edges: [] }
+  client.setQueryData(['story-graph', 'thread', historical.revision, graph.selectedId, graph.scope], {
+    threadId: 'thread', revision: graph.revision, id: graph.selectedId, scope: graph.scope, graph,
+  })
+  client.setQueryData(['story-file', 'thread', historical.revision, 'milestones/old.md'], {
+    revision: historical.revision, path: 'milestones/old.md', markdown: '# Historical file',
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = async () => new Response(null, { status: 401 })
+  try {
+    render(<QueryClientProvider client={client}><Inspector threadId="thread" selection={{ threadId: 'thread', tab: 'graph', recordId: 'milestone.old', revision: historical.revision, focusToken: 1 }} /></QueryClientProvider>)
+    await screen.findByText('Selected revision · ' + historical.revision.slice(0, 8))
+    await screen.findByRole('button', { name: 'Open in Explorer' })
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Open in Explorer' }))
+    await screen.findByRole('heading', { name: 'Historical file' })
+    await screen.findByText('Selected revision · ' + historical.revision.slice(0, 8))
+    await user.click(screen.getByRole('tab', { name: 'Graph' }))
+    await user.click(await screen.findByRole('button', { name: 'Return to current revision' }))
+    await screen.findByText('Committed revision · ' + current.revision.slice(0, 8))
+  } finally { cleanup(); client.clear(); globalThis.fetch = original }
+})

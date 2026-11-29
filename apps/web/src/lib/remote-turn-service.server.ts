@@ -134,7 +134,7 @@ export function remoteWorkerClients(rpc: AgentRpcClient, store: StudioStore, hos
       renameThread: (ownerId: string, id: string, title: string) => rpc.call('renameThread', ownerId, id, title),
     },
     inspector: {
-      catalog: (key: ThreadKey) => rpc.call('catalog', key.ownerId, key.threadId),
+      catalog: (key: ThreadKey, revision?: string) => revision ? rpc.call('catalog', key.ownerId, key.threadId, revision) : rpc.call('catalog', key.ownerId, key.threadId),
       history: (key: ThreadKey, sha: string, offset: number) => rpc.call('history', key.ownerId, key.threadId, sha, offset),
       file: (key: ThreadKey, path: string, revision?: string) => rpc.call('file', key.ownerId, key.threadId, path, revision ?? null),
       diff: (key: ThreadKey, revision?: string) => rpc.call('diff', key.ownerId, key.threadId, revision ?? null),

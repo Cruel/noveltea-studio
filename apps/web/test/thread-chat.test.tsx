@@ -156,7 +156,7 @@ test('Thread chat renders durable messages and reconnect activity without duplic
   assert.doesNotMatch(refreshed, /Turn running/)
   assert.match(refreshed, /Author prompt/)
   assert.match(refreshed, /aria-expanded="false"/)
-  assert.equal((refreshed.match(/Work unit: Fix typo/g) ?? []).length, 1)
+  assert.equal((refreshed.match(/Work unit dispatched/g) ?? []).length, 1)
 })
 
 
@@ -379,8 +379,21 @@ test('versioned shared streams retain progress for late subscribers and reject s
     await tick()
     assert.deepEqual(seen, [2, 3])
     assert.deepEqual(reconcileThreadFetch(key.threadId, initial).activeTrace, second)
+    // Durable Steering update is newer than the last accepted inspection,
+    // even though transient Trace progress has already advanced further.
+    stream.emit('progress', { ...key, type: 'steering_changed', activeTrace: second, traceVersion: { epoch: 'worker', sequence: 4 } })
+    const third = projectTrace(second, event)
+    stream.emit('progress', { ...frame, activeTrace: third, traceVersion: { epoch: 'worker', sequence: 5 } })
+    await tick()
+    const messages = [{ ...view.messages[0]!, id: 'new-steering', kind: 'steering', body: 'New Steering' }]
+    const merged = reconcileThreadFetch(key.threadId, { ...initial, messages, traceVersion: { epoch: 'worker', sequence: 4 } })
+    assert.deepEqual(merged.messages, messages)
+    assert.deepEqual(merged.activeTrace, third)
+    assert.equal(merged.traceVersion?.sequence, 5)
+    assert.deepEqual(reconcileThreadFetch(key.threadId, initial).messages, messages)
     let received: ThreadView | undefined
     late = subscribeThreadEvents(key.threadId, { onSnapshot: snapshot => { received = snapshot } })
-    assert.deepEqual(received?.activeTrace, second)
+    assert.deepEqual(received?.activeTrace, third)
+    assert.deepEqual(received?.messages, messages)
   } finally { late?.(); unsubscribe(); globalThis.fetch = originalFetch }
 })

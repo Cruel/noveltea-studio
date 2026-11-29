@@ -6,6 +6,7 @@ import { BookOpen, FileText, GitCompare, History, ChevronRight, Network } from '
 import { Collapsible } from '@base-ui/react/collapsible'
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card'
 import { Badge } from './ui/badge'
+import { Alert } from './ui/alert'
 import { Button } from './ui/button'
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from './ui/select'
 import { CheckpointTimeline } from './checkpoint-timeline'
@@ -172,6 +173,7 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
   const [graphFocusRequest, setGraphFocusRequest] = useState<{ recordId: string; token: number } | null>(null)
   const localFocusToken = useRef(0)
   const [fileRevision, setFileRevision] = useState<string>()
+  const [graphRevision, setGraphRevision] = useState<string>()
   const [selectionRevision, setRevision] = useState<InspectorRevision>()
   const approval = typeof selectionRevision === 'object' ? selectionRevision : undefined
   const revision = typeof selectionRevision === 'string' ? selectionRevision : approval?.draftSha
@@ -179,6 +181,14 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
   const query = useQuery({ queryKey: ['story-catalog', threadId], queryFn: () => getStoryCatalog({ data: threadId }),
     refetchOnWindowFocus: false, refetchOnReconnect: false })
   const catalog = query.data
+  const historicalGraph = Boolean(graphRevision && graphRevision !== catalog?.revision)
+  const graphCatalogQuery = useQuery({
+    queryKey: ['story-catalog-revision', threadId, graphRevision],
+    queryFn: () => getStoryCatalog({ data: { threadId, revision: graphRevision! } }),
+    enabled: tab === 'graph' && historicalGraph,
+    retry: false, staleTime: Infinity, refetchOnWindowFocus: false, refetchOnReconnect: false,
+  })
+  const graphCatalog = historicalGraph ? graphCatalogQuery.data : catalog
   // A record ID follows renames at the current revision. An explicit historical
   // path, however, must be read at the exact authorized revision supplied.
   const recordPath = catalog?.records.find(r => r.id === selectedRecord)?.path
@@ -216,6 +226,10 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
     if (selection) {
       setTab(selection.tab)
       if (selection.tab === 'diff') setRevision(selection.revision)
+      if (selection.tab === 'graph') {
+        setGraphRevision(typeof selection.revision === 'string' ? selection.revision : selection.revision?.draftSha)
+        if (!selection.recordId) setGraphFocusRequest(null)
+      }
       if (selection.tab === 'graph' && selection.recordId) {
         setGraphFocusRequest({ recordId: selection.recordId, token: selection.focusToken ?? ++localFocusToken.current })
       }
@@ -297,9 +311,9 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
     ...[...historical].filter(([sha]) => !commits.some(c => c.sha === sha)).map(([sha, label]) => ({ value: sha, label: sha.slice(0, 8) + ' · ' + label })),
   ]
   if (revision && !revisionOptions.some(option => option.value === revision)) revisionOptions.push({ value: revision, label: revision.slice(0, 8) + ' · Selected checkpoint' })
-  const error = tab === 'timeline' ? timeline.error : query.error ?? (tab === 'explorer' ? file.error : tab === 'diff' ? diff.error : null)
+  const error = tab === 'timeline' ? timeline.error : query.error ?? (tab === 'diff' ? diff.error : null)
   return <InspectorTabs tab={tab} setTab={setTab}>
-    {error && <p className="error" role="alert">{error.message}</p>}
+    {error && <p className="error" role="alert">{error instanceof Error ? error.message : 'Unable to load Story information.'}</p>}
     {tab === 'timeline' ? timeline.data ? <CheckpointTimeline view={timeline.data}
       openDiff={sha => { setRevision(sha); setTab('diff') }}
       fork={async (checkpointId, title) => {
@@ -311,20 +325,28 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
         await Promise.all([client.invalidateQueries({ queryKey: ['thread', threadId] }),
           client.invalidateQueries({ queryKey: ['checkpoint-timeline', threadId] })])
       }} /> : <PanelSkeleton label="Loading checkpoints…" /> : !catalog ? <PanelSkeleton label="Loading Story…" /> : <>
-      <div className="story-revision muted">{tab === 'explorer' && historicalFile ? 'Selected revision · ' + fileRevision?.slice(0, 8) : (catalog.draftSha ? 'Staged draft' : 'Committed revision') + ' · ' + catalog.revision.slice(0, 8)}</div>
+      <div className="story-revision muted">{tab === 'graph' && historicalGraph ? 'Selected revision · ' + graphRevision?.slice(0, 8) : tab === 'explorer' && historicalFile ? 'Selected revision · ' + fileRevision?.slice(0, 8) : (catalog.draftSha ? 'Staged draft' : 'Committed revision') + ' · ' + catalog.revision.slice(0, 8)}</div>
       {tab === 'outline' && <Outline catalog={catalog} highlights={recordHighlights(catalog, activity)} traceHighlight={traceHighlight} onFocusGraph={recordId => {
         if (onFocusGraph) { onFocusGraph(recordId); return }
+        setGraphRevision(undefined)
         setSelectedRecord(recordId)
         setGraphFocusRequest({ recordId, token: ++localFocusToken.current })
         setTab('graph')
       }} open={path => { select(path); setSelectedRecord(catalog.records.find(r => r.path === path)?.id); setFileRevision(undefined); setTab('explorer') }} />}
       {tab === 'explorer' && (selected || selectedRecord) && !explorerPath && <p className="hint">This record or file is no longer available in the current revision.</p>}
-      {tab === 'explorer' && <Explorer files={catalog.files} selected={explorerPath} select={path => { select(path); setSelectedRecord(catalog.records.find(r => r.path === path)?.id); setFileRevision(undefined) }} markdown={file.error ? '' : file.data?.markdown} />}
-      {tab === 'graph' && <StoryRelationshipGraph
+      {tab === 'explorer' && file.error && <Alert variant="destructive" className="space-y-2">
+        <p>This Story file or revision is unavailable.</p>
+        <Button variant="outline" size="sm" onClick={() => { setFileRevision(undefined); if (!historicalFile) void file.refetch() }}>Return to current revision</Button>
+      </Alert>}
+      {tab === 'explorer' && <Explorer files={catalog.files} selected={file.error ? undefined : explorerPath} select={path => { select(path); setSelectedRecord(catalog.records.find(r => r.path === path)?.id); setFileRevision(undefined) }} markdown={file.data?.markdown} />}
+      {tab === 'graph' && historicalGraph && <div className="actions"><Button variant="outline" size="sm" onClick={() => { setGraphRevision(undefined); setGraphFocusRequest(null) }}>Return to current revision</Button></div>}
+      {tab === 'graph' && graphCatalogQuery.error && historicalGraph && <Alert variant="destructive">This Story revision is unavailable.</Alert>}
+      {tab === 'graph' && !graphCatalog && !graphCatalogQuery.error && <PanelSkeleton label="Loading Story revision…" />}
+      {tab === 'graph' && graphCatalog && !(historicalGraph && graphCatalogQuery.error) && <StoryRelationshipGraph
         storyId={storyId ?? threadId}
         threadId={threadId}
-        catalog={catalog}
-        highlights={recordHighlights(catalog, activity)}
+        catalog={graphCatalog}
+        highlights={historicalGraph ? {} : recordHighlights(graphCatalog, activity)}
         traceHighlight={traceHighlight}
         selectedRecordId={selectedRecord}
         focusRequest={graphFocusRequest}
@@ -333,7 +355,7 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
         onOpenInExplorer={record => {
           select(record.path)
           setSelectedRecord(record.id)
-          setFileRevision(undefined)
+          setFileRevision(graphRevision)
           setTab('explorer')
         }}
       />}

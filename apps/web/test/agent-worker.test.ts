@@ -248,6 +248,15 @@ test('getStoryGraph maintains embedded and agent-worker RPC parity for scopes, h
     }
   })
 
+  const historicCatalog = await worker.inspector.catalog({ ownerId: alice.id, threadId: workerThread.id }, baseSha)
+  assert.equal(historicCatalog.revision, baseSha)
+  assert.equal(historicCatalog.records.find(r => r.id === 'character.ada')?.title, 'Ada')
+  assert.equal((await worker.inspector.catalog({ ownerId: alice.id, threadId: workerThread.id })).revision, workerHeadSha)
+  await assert.rejects(worker.inspector.catalog({ ownerId: bob.id, threadId: workerThread.id }, baseSha),
+    (error: unknown) => error instanceof Response && error.status === 404)
+  await assert.rejects(worker.inspector.catalog({ ownerId: alice.id, threadId: workerThread.id }, 'f'.repeat(40)),
+    (error: unknown) => error instanceof Response && error.status === 404)
+
   // Embedded real Git checks
   const embFocused = await callStoryGraph({ threadId: localThread.id, id: 'milestone.note-decided', scope: 'focused' })
   const embRelated = await callStoryGraph({ threadId: localThread.id, id: 'milestone.note-decided', scope: 'related' })
