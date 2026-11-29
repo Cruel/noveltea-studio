@@ -65,6 +65,9 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
   }
   const a = await user('author-a')
   const b = await user('author-b')
+  // A linked account with no usable token must fail locally, without contacting
+  // GitHub, and the production browser must offer a reconnect path.
+  await ctx.internalAdapter.createAccount({ userId: a.id, providerId: 'github', accountId: 'expired-test-account' })
   const repos = new StoryRepoManager(store, dataDir, 'oauth', undefined, { workspaceDir: dataDir + '-git' })
   const story = await repos.createStory(a.id, { sourceKind: 'managed', title: 'Private Story A' })
   const [thread] = await store.listThreads(a.id, story.id)
@@ -171,9 +174,16 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
       }
       assert.ok([403, 404].includes(response.status), 'Cross-tenant RPC returned ' + response.status + ': ' + req.method() + ' ' + req.url() + ' ' + (await response.text()).slice(0, 1200))
     }
+    await page.getByRole('button', { name: 'New Story', exact: true }).click()
+    const conflict = page.waitForResponse(response => response.url().includes('/_serverFn/') && response.status() === 409)
+    await page.getByRole('button', { name: 'GitHub', exact: true }).click()
+    await conflict
+    await page.getByText('Unable to load repositories. Reconnect your Git account if needed.').waitFor()
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click()
     await page.getByRole('link', { name: 'Connected Git Accounts' }).click()
     await page.getByText('Connected Git Accounts', { exact: true }).waitFor()
     assert.equal(await page.getByRole('button', { name: 'Connect GitLab' }).count(), 0)
+    await page.getByRole('button', { name: 'Reconnect GitHub' }).waitFor()
     await context.close()
     const bContext = await browser.newContext()
     await bContext.addCookies([{ name: ctx.authCookies.sessionToken.name, value: b.value, url: base }])
@@ -183,6 +193,7 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
     assert.equal(await bPage.getByRole('button', { name: 'Private Story A' }).count(), 0)
     await bPage.getByRole('button', { name: 'New Story', exact: true }).click()
     assert.equal(await bPage.getByRole('button', { name: 'Connect local Git repository' }).count(), 0)
+    assert.equal(await bPage.getByRole('button', { name: 'GitHub', exact: true }).count(), 0)
     await bPage.getByLabel('Title', { exact: true }).fill('Private Story B')
     await bPage.getByRole('button', { name: 'Create', exact: true }).click()
     await bPage.getByRole('button', { name: 'Private Story B' }).waitFor()
