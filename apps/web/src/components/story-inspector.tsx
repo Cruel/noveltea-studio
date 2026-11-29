@@ -1,3 +1,4 @@
+import { PanelSkeleton } from './ui/panel-skeleton'
 import { useEffect, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -64,7 +65,7 @@ export function Explorer({ files, selected, select, markdown }: { files: StoryFi
   return <div className="story-inspector-body">
     <FileTree tree={fileTree(files)} selected={selected} select={select} />
     {selected && <article className="story-reader"><h3>{selected}</h3>
-      {markdown === undefined ? <p className="hint">Loading file…</p> : <>
+      {markdown === undefined ? <PanelSkeleton label="Loading file…" /> : <>
         {match && <details open><summary>YAML frontmatter</summary><pre>{match[1]}</pre></details>}
         <div className="markdown-source"><Markdown skipHtml components={{ img: ({ alt }) => <span>{alt}</span>, a: ({ children }) => <span>{children}</span> }}>{match ? markdown.slice(match[0].length) : markdown}</Markdown></div>
       </>}
@@ -233,7 +234,7 @@ function ConnectedInspector({ threadId, selection, onForked }: { threadId: strin
         await postResume(threadId, { checkpointId, response, rewind: true })
         await Promise.all([client.invalidateQueries({ queryKey: ['thread', threadId] }),
           client.invalidateQueries({ queryKey: ['checkpoint-timeline', threadId] })])
-      }} /> : <p className="hint">Loading checkpoints…</p> : !catalog ? <p className="hint">Loading Story…</p> : <>
+      }} /> : <PanelSkeleton label="Loading checkpoints…" /> : !catalog ? <PanelSkeleton label="Loading Story…" /> : <>
       <div className="story-revision muted">{catalog.draftSha ? 'Staged draft' : 'Committed revision'} · {catalog.revision.slice(0, 8)}</div>
       {tab === 'outline' && <Outline catalog={catalog} highlights={recordHighlights(catalog, activity)} open={path => { select(path); setTab('explorer') }} />}
       {tab === 'explorer' && <Explorer files={catalog.files} selected={catalog.files.some(f => f.path === selected) ? selected : undefined} select={select} markdown={file.data?.markdown} />}
@@ -246,7 +247,7 @@ function ConnectedInspector({ threadId, selection, onForked }: { threadId: strin
       </select></label>
         {commitsQuery.hasNextPage && <button type="button" className="navigation" disabled={commitsQuery.isFetchingNextPage} onClick={() => void commitsQuery.fetchNextPage()}>{commitsQuery.isFetchingNextPage ? 'Loading older commits…' : 'Load older commits'}</button>}
         {commitsQuery.error && <div><p className="error" role="alert">{commitsQuery.error.message}</p>
-          <button type="button" className="navigation" onClick={() => { void query.refetch(); void commitsQuery.refetch() }}>Refresh history</button></div>}{history.error && <p className="error" role="alert">{history.error.message}</p>}{diff.data ? <Diff diff={diff.data} /> : <p className="hint">Loading diff…</p>}</div>}
+          <button type="button" className="navigation" onClick={() => { void query.refetch(); void commitsQuery.refetch() }}>Refresh history</button></div>}{history.error && <p className="error" role="alert">{history.error.message}</p>}{diff.data ? <Diff diff={diff.data} /> : <PanelSkeleton label="Loading diff…" />}</div>}
     </>}
   </InspectorTabs>
 }

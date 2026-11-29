@@ -1,6 +1,6 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Archive, BookOpen, FolderGit2, Folder, GitBranch, GitFork, MessageSquare, Pencil, Plus, Settings, Trash2 } from 'lucide-react'
+import { CircleUserRound, Archive, BookOpen, FolderGit2, Folder, GitBranch, GitFork, MessageSquare, Pencil, Plus, Settings, Trash2 } from 'lucide-react'
 import { PublishSheet } from './publish-sheet'
 import { getThreadView } from '../lib/turn-client'
 import { ThreadChat } from './thread-chat'
@@ -12,6 +12,18 @@ import { archiveThread, createStory, createThread, deleteThread, getWorkspace, g
 
 import { NewStoryForm, sourceLabels, type StorySource } from './remote-repository-browser'
 import { Input } from './ui/input'
+import { Link } from '@tanstack/react-router'
+import { createAuthClient } from 'better-auth/react'
+import { WorkspaceLayout } from './workspace-layout'
+import { IconButton } from './ui/icon-button'
+import { Dialog, DialogContent, DialogTitle } from './ui/dialog'
+import { DeleteThreadDialog } from './delete-thread-dialog'
+import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from './ui/dropdown-menu'
+import { Menu } from '@base-ui/react/menu'
+import { Skeleton } from './ui/skeleton'
+import { AppearanceSettings } from './appearance-settings'
+
+const auth = createAuthClient()
 
 type Workspace = Awaited<ReturnType<typeof getWorkspace>>
 type Action = () => Promise<void>
@@ -64,6 +76,7 @@ export function StudioWorkspace() {
     onError: e => setActionError(e instanceof Error ? e.message : 'Request failed'),
   })
   const busy = mutation.isPending
+  const deleteTrigger = useRef<HTMLButtonElement>(null)
 
   function openForm(next: typeof form, initial = '') {
     setName(initial); setActionError(''); setDeleteTarget(null); setForm(next)
@@ -82,33 +95,49 @@ export function StudioWorkspace() {
   }
 
   return <main className="workspace">
-    <header className="topbar"><BookOpen size={19} /><strong>NovelTea Studio</strong><span className="muted">{data?.authMode === 'oauth' ? 'Authenticated workspace' : 'Local workspace'}</span>{data?.authMode === 'oauth' && <a href="/accounts" className="text-primary">Connected Git Accounts</a>}<Button variant="ghost" aria-label="Settings" onClick={() => { setSettingsOpen(v => !v); setThreadSettingsId(null) }}><Settings />Settings</Button></header>
-    {settingsOpen ? <SettingsPanel authMode={data?.authMode} onClose={() => setSettingsOpen(false)} /> : <div className="panes">
-      <section className="conversation" aria-label="Story and Thread workspace">
-        <aside className="sidebar">
-          <div className="section-heading"><span>Stories</span><Button size="icon-sm" variant="ghost" aria-label="New Story" disabled={busy} onClick={() => openForm('story')}><Plus /></Button></div>
+    <header className="topbar"><BookOpen size={19} /><strong>NovelTea Studio</strong><span className="muted">{data?.authMode === 'oauth' ? 'Authenticated workspace' : 'Local workspace'}</span>
+      <Button variant="ghost" aria-label="Settings" onClick={() => { setSettingsOpen(true); setThreadSettingsId(null) }}><Settings />Settings</Button>
+      {data?.authMode === 'oauth' && <DropdownMenu>
+        <DropdownMenuTrigger render={<IconButton label="Account"><CircleUserRound /></IconButton>} />
+        <DropdownMenuContent align="end" className="min-w-48 w-max">
+          <Menu.LinkItem render={<Link to="/accounts" />} className="block rounded-md px-2 py-1.5 text-sm outline-none focus:bg-accent">Connected Git Accounts</Menu.LinkItem>
+          <DropdownMenuItem onClick={async () => {
+            try { const result = await auth.signOut(); if (result.error) throw new Error('Unable to sign out.'); window.location.assign('/login') }
+            catch { setActionError('Unable to sign out.') }
+          }}>Sign out</DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>}
+    </header>
+    <WorkspaceLayout sidebar={close => <>
+          <div className="section-heading"><span>Stories</span><IconButton label="New Story" disabled={busy} onClick={() => { close(); openForm('story') }}><Plus /></IconButton></div>
           {data?.stories.map(s => <button key={s.id} className="navigation" aria-description={s.sourceKind === 'managed' ? 'Studio-managed repository' : s.sourceKind === 'local' ? 'Connected local repository' : 'Connected ' + sourceLabels[s.sourceKind as StorySource] + ' repository'} aria-current={story?.id === s.id ? 'true' : undefined}
-            disabled={busy} onClick={() => { setStoryId(s.id); setThreadSettingsId(null); setThreadId(''); setForm(null); setDeleteTarget(null) }}>{s.sourceKind !== 'managed' ? <FolderGit2 size={16} aria-hidden="true" /> : <Folder size={16} aria-hidden="true" />}<span>{s.title}</span><small className="nav-badge" title={s.sourceKind === 'managed' ? 'Studio-managed repository' : s.sourceKind === 'local' ? 'Connected local repository' : 'Connected ' + sourceLabels[s.sourceKind as StorySource] + ' repository'} aria-hidden="true">{s.sourceKind === 'managed' ? 'Managed' : s.sourceKind === 'local' ? 'Local' : sourceLabels[s.sourceKind as StorySource]}</small></button>)}
+            disabled={busy} onClick={() => { close(); setStoryId(s.id); setThreadSettingsId(null); setThreadId(''); setForm(null); setDeleteTarget(null) }}>{s.sourceKind !== 'managed' ? <FolderGit2 size={16} aria-hidden="true" /> : <Folder size={16} aria-hidden="true" />}<span>{s.title}</span><small className="nav-badge" title={s.sourceKind === 'managed' ? 'Studio-managed repository' : s.sourceKind === 'local' ? 'Connected local repository' : 'Connected ' + sourceLabels[s.sourceKind as StorySource] + ' repository'} aria-hidden="true">{s.sourceKind === 'managed' ? 'Managed' : s.sourceKind === 'local' ? 'Local' : sourceLabels[s.sourceKind as StorySource]}</small></button>)}
           {!data?.stories.length && <p className="hint">Create or connect a Story to begin.</p>}
-          <div className="section-heading thread-heading"><span>Threads</span><Button size="icon-sm" variant="ghost" aria-label="New Thread" disabled={busy || !story} onClick={() => openForm('thread')}><Plus /></Button></div>
+          <div className="section-heading thread-heading"><span>Threads</span><IconButton label="New Thread" disabled={busy || !story} onClick={() => { close(); openForm('thread') }}><Plus /></IconButton></div>
           {threads.map(t => <button key={t.id} className="navigation" aria-description={t.parentThreadId ? 'Forked Thread' : undefined} aria-current={thread?.id === t.id ? 'true' : undefined}
-            disabled={busy} onClick={() => { setThreadId(t.id); setThreadSettingsId(null); setForm(null); setDeleteTarget(null) }}><GitBranch size={15} aria-hidden="true" /><span>{t.title}</span>{t.parentThreadId && <small className="nav-badge" title="Forked Thread" aria-hidden="true"><GitFork size={12} />Fork</small>}</button>)}
-        </aside>
-        <section className="chat" aria-label="Chat">
+            disabled={busy} onClick={() => { close(); setThreadId(t.id); setThreadSettingsId(null); setForm(null); setDeleteTarget(null) }}><GitBranch size={15} aria-hidden="true" /><span>{t.title}</span>{t.parentThreadId && <small className="nav-badge" title="Forked Thread" aria-hidden="true"><GitFork size={12} />Fork</small>}</button>)}
+        </>} chat={<>
           <div className="chat-header"><div><strong>{thread?.title ?? 'No Thread selected'}</strong><div className="muted">{story?.title ?? 'Story workspace'}</div></div>
             {thread && <div className="actions">
               {(story?.sourceKind === 'github' || story?.sourceKind === 'gitlab') &&
                 <PublishSheet key={thread.id} threadId={thread.id} provider={story.sourceKind} disabled={busy || publicationDisabled} />}
               <Button variant="ghost" size="sm" aria-label="Thread settings" onClick={() => setThreadSettingsId(v => v === thread.id ? null : thread.id)}><Settings />{thread.defaultMode === 'autonomous' ? 'Autonomous' : 'Collaborative'}</Button>
-              <Button variant="ghost" size="icon-sm" aria-label="Rename Thread" disabled={busy} onClick={() => openForm('rename', thread.title)}><Pencil /></Button>
-              <Button variant="ghost" size="icon-sm" aria-label="Archive Thread" disabled={busy} onClick={() => mutation.mutate(() => archiveThread({ data: thread.id }))}><Archive /></Button>
-              <Button variant="ghost" size="icon-sm" aria-label="Delete Thread" disabled={busy} onClick={() => { setDeleteTarget(thread); setForm(null) }}><Trash2 /></Button>
+              <IconButton label="Rename Thread" disabled={busy} onClick={() => openForm('rename', thread.title)}><Pencil /></IconButton>
+              <IconButton label="Archive Thread" disabled={busy} onClick={() => mutation.mutate(() => archiveThread({ data: thread.id }))}><Archive /></IconButton>
+              <IconButton ref={deleteTrigger} label="Delete Thread" disabled={busy} onClick={() => { setActionError(''); setDeleteTarget(thread); setForm(null) }}><Trash2 /></IconButton>
             </div>}
           </div>
-          {thread && threadSettingsId === thread.id && <SettingsPanel key={thread.id} threadId={thread.id} onClose={() => setThreadSettingsId(null)} />}
-          {isPending && <p className="hint">Loading workspace…</p>}
+          {isPending && <div role="status" aria-label="Loading workspace" className="grid gap-3 p-4"><Skeleton className="h-5 w-1/2" /><Skeleton className="h-16" /></div>}
           {error && <p role="alert">{error.message}</p>}
-          {actionError && <p className="error" role="alert">{actionError}</p>}
+          {actionError && !form && !deleteTarget && <p className="error" role="alert">{actionError}</p>}
+          {thread ? <ThreadChat key={thread.id} threadId={thread.id} openDiff={(revision: InspectorRevision) => setInspectorSelection({ threadId: thread.id, tab: 'diff', revision })} /> :
+            <div className="transcript"><div className="empty"><MessageSquare size={26} /><strong>Select or create a Story</strong>
+              <p>Each Thread evolves its own Story revision.</p></div></div>}
+        </>} inspector={<Inspector key={thread?.id} threadId={thread?.id} selection={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} onForked={async id => { await queryClient.invalidateQueries({ queryKey: ['workspace'] }); setThreadId(id) }} />} />
+    <Dialog open={!!form} onOpenChange={open => { if (!open && !busy) setForm(null) }}>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg" showCloseButton={!busy}>
+        <DialogTitle>{form === 'story' ? 'New Story' : form === 'thread' ? 'New Thread' : 'Rename Thread'}</DialogTitle>
+        {actionError && <p className="error" role="alert">{actionError}</p>}
           {form === 'story' && <NewStoryForm local={data?.authMode !== 'oauth'} hosts={data?.gitHosts ?? []}
             loadRepositories={host => getRemoteRepositories({ data: host })} busy={busy} onCancel={() => setForm(null)}
             onCreate={request => mutation.mutate(async () => {
@@ -116,22 +145,26 @@ export function StudioWorkspace() {
               setStoryId(result.id); setThreadId('')
             })} />}
           {form && form !== 'story' && <form className="editor" onSubmit={submit}>
-            <h2>{form === 'thread' ? 'New Thread' : 'Rename Thread'}</h2>
             <label>Title<Input autoFocus required maxLength={200} value={name} onChange={e => setName(e.target.value)} /></label>
             <div className="actions"><Button type="submit" disabled={busy || !name.trim()}>{busy ? 'Saving…' : form === 'rename' ? 'Save' : 'Create'}</Button>
               <Button type="button" variant="ghost" disabled={busy} onClick={() => setForm(null)}>Cancel</Button></div>
           </form>}
-          {deleteTarget && <div className="editor" role="alertdialog" aria-label="Delete Thread">
-            <h2>Delete {deleteTarget.title}?</h2><p>Remove this Thread, its linked worktree, and execution checkpoints. Committed Git history is preserved. Uncommitted changes must be resolved first.</p>
-            <div className="actions"><Button variant="destructive" disabled={busy} onClick={() => mutation.mutate(() => deleteThread({ data: deleteTarget.id }))}>Delete Thread</Button>
-            <Button variant="ghost" disabled={busy} onClick={() => setDeleteTarget(null)}>Cancel</Button></div>
-          </div>}
-          {thread && threadSettingsId === thread.id ? null : thread ? <ThreadChat key={thread.id} threadId={thread.id} openDiff={(revision: InspectorRevision) => setInspectorSelection({ threadId: thread.id, tab: 'diff', revision })} /> :
-            <div className="transcript"><div className="empty"><MessageSquare size={26} /><strong>Select or create a Story</strong>
-              <p>Each Thread evolves its own Story revision.</p></div></div>}
-        </section>
-      </section>
-      <section className="inspector" aria-label="Story inspector"><Inspector key={thread?.id} threadId={thread?.id} selection={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} onForked={async id => { await queryClient.invalidateQueries({ queryKey: ['workspace'] }); setThreadId(id) }} /></section>
-    </div>}
+      </DialogContent>
+    </Dialog>
+    <DeleteThreadDialog title={deleteTarget?.title} busy={busy} error={actionError} trigger={deleteTrigger}
+      onClose={() => setDeleteTarget(null)} onConfirm={() => { if (deleteTarget) mutation.mutate(() => deleteThread({ data: deleteTarget.id })) }} />
+    <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-3xl">
+        <DialogTitle>Settings</DialogTitle>
+        <section className="grid gap-2"><h3>Appearance</h3><AppearanceSettings /></section>
+        <SettingsPanel authMode={data?.authMode} onClose={() => setSettingsOpen(false)} />
+      </DialogContent>
+    </Dialog>
+    <Dialog open={!!thread && threadSettingsId === thread.id} onOpenChange={open => { if (!open) setThreadSettingsId(null) }}>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-3xl">
+        <DialogTitle>Thread settings</DialogTitle>
+        {thread && threadSettingsId === thread.id && <SettingsPanel key={thread.id} threadId={thread.id} onClose={() => setThreadSettingsId(null)} />}
+      </DialogContent>
+    </Dialog>
   </main>
 }

@@ -1,6 +1,9 @@
 import { HeadContent, Outlet, Scripts, createRootRouteWithContext } from '@tanstack/react-router'
 import type { QueryClient } from '@tanstack/react-query'
 import '../style.css'
+import { appearanceScript } from '../lib/appearance'
+import { AppearanceSync } from '../components/appearance-settings'
+import { TooltipProvider } from '../components/ui/tooltip'
 
 export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()({
   head: () => ({ meta: [
@@ -12,6 +15,6 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
 })
 
 function Root() {
-  return <html lang="en" className="dark"><head><HeadContent /></head>
-    <body><Outlet /><Scripts /></body></html>
+  return <html lang="en" className="dark" suppressHydrationWarning><head><script dangerouslySetInnerHTML={{ __html: appearanceScript }} /><HeadContent /></head>
+    <body><AppearanceSync /><TooltipProvider><Outlet /></TooltipProvider><Scripts /></body></html>
 }

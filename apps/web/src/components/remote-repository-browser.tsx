@@ -1,3 +1,4 @@
+import { PanelSkeleton } from './ui/panel-skeleton'
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { GitProvider } from '../lib/auth-config'
@@ -26,7 +27,7 @@ export function RemoteRepositoryBrowser({ repositories, repositoryId, onReposito
 }) {
   return <div className="grid gap-2">
     <Label>Repository</Label>
-    {loading ? <p role="status">Loading repositories…</p> : error ? <Alert variant="destructive"><AlertDescription>{error} <a href="/accounts">Connected Git Accounts</a></AlertDescription></Alert>
+    {loading ? <PanelSkeleton label="Loading repositories…" /> : error ? <Alert variant="destructive"><AlertDescription>{error} <a href="/accounts">Connected Git Accounts</a></AlertDescription></Alert>
       : repositories.length ? <div role="group" aria-label="Repositories" className="grid max-h-48 gap-1 overflow-y-auto">
         {repositories.map(repo => <Button type="button" key={repo.id} variant={repositoryId === repo.id ? 'default' : 'outline'}
           aria-pressed={repositoryId === repo.id} className="justify-start" onClick={() => onRepository(repo.id)}>{repo.fullName}</Button>)}

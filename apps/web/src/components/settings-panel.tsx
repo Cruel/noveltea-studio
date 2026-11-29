@@ -1,3 +1,4 @@
+import { PanelSkeleton } from './ui/panel-skeleton'
 import { useEffect, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { RoleScope, TurnBudget } from '@noveltea/engine'
@@ -183,7 +184,7 @@ export function SettingsPanel({ threadId, onClose, authMode }: { threadId?: stri
     },
   })
   if (owner.error || thread.error) return <div className="editor"><p role="alert">{errorText(owner.error ?? thread.error)}</p><Button onClick={onClose}>Close</Button></div>
-  if (!owner.data || (threadId && !thread.data)) return <div className="editor"><p>Loading settings…</p><Button onClick={onClose}>Cancel</Button></div>
+  if (!owner.data || (threadId && !thread.data)) return <div className="editor"><PanelSkeleton label="Loading settings…" /><Button onClick={onClose}>Cancel</Button></div>
   return threadId && thread.data
     ? <ThreadSettingsForm key={threadId} initial={thread.data} owner={owner.data.settings} catalog={owner.data.catalog} onSave={save.mutateAsync} onCancel={onClose} />
     : <div className="flex flex-col items-center">{authMode === 'oauth' && <div className="w-full max-w-[760px] px-3 pt-3"><PiCredentialsPanel onChanged={async () => { await owner.refetch() }} /></div>}<OwnerSettingsForm initial={owner.data.settings} catalog={owner.data.catalog} onSave={save.mutateAsync} onCancel={onClose} onRefresh={async () => (await owner.refetch({ throwOnError: true })).data?.settings} /></div>

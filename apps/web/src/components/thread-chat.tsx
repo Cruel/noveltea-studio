@@ -1,3 +1,4 @@
+import { PanelSkeleton } from './ui/panel-skeleton'
 import { useEffect, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { MessageSquare } from 'lucide-react'
@@ -119,7 +120,7 @@ export function ThreadChatView({ view, activity, mode, setMode, prompt, setPromp
         key={inspection.checkpointId} inspection={inspection} disabled={pending} openDiff={openDiff}
         submit={response => respond(inspection.checkpointId!, response)} />}
       {!active && !resumable && inspection && <ActivityFeedback activity={activity} />}
-      {!view && <p className="hint">Loading Thread…</p>}
+      {!view && <PanelSkeleton label="Loading Thread…" />}
     </div>
     {(active || resumable) && <div className="turn-activity" role="status">
       <strong>{active ? 'Turn running' : 'Turn ' + inspection?.status}</strong>
