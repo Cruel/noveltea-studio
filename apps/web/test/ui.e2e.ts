@@ -24,6 +24,7 @@ import { PublicationService } from '../src/lib/publication.server'
 import { GitHosting } from '../src/lib/git-hosting.server'
 import { workerFixture } from './worker-fixture'
 import { gitHostFixture } from './git-host-fixture'
+import { localModelFixture } from './local-model-fixture'
 
 const artifacts = resolve('../../.local/ui-qa')
 const record = (type: string, name: string, fields: string, body: string) =>
@@ -106,6 +107,67 @@ async function auditContrast(page: Page, label: string) {
   await writeFile(join(artifacts, 'contrast-' + label + '.json'), JSON.stringify(results, null, 2) + '\n')
   assert.deepEqual(results.filter(pair => pair.ratio < 4.5), [], 'WCAG AA normal-text semantic color pairs')
 }
+// Milestone 2 audit: measure actual painted foreground/background colors of
+// enabled controls and text in the visible screen, including portal ancestry
+// and translucent backgrounds. Disabled controls are exempt from WCAG 1.4.3.
+async function auditScreenContrast(page: Page, label: string, dialog: boolean) {
+  await delay(220) // allow color transitions to settle after appearance changes
+  const results = await page.evaluate(dialog => {
+    const root = dialog ? document.querySelector('[role="dialog"]') : document.querySelector('main')
+    if (!root) throw new Error('Missing audit screen')
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = 1
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })!
+    const results: { text: string; ratio: number; minimum: number }[] = []
+    for (const el of root.querySelectorAll('*')) {
+      const value = Array.from(el.childNodes).filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent ?? '').join('').trim()
+      if (!value || !el.getClientRects().length || el.closest(':disabled, [aria-disabled="true"], [data-disabled], [hidden], [aria-hidden="true"]')) continue
+      const style = getComputedStyle(el)
+      if (style.visibility !== 'visible' || style.display === 'none') continue
+      const chain: Element[] = []
+      let ancestor: Element | null = el
+      while (ancestor) { chain.unshift(ancestor); ancestor = ancestor.parentElement }
+      // Ignore decorative/inactive elements and non-solid imagery. All audited
+      // Milestone 2 card/control backgrounds are ordinary CSS colors.
+      if (chain.some(node => { const s = getComputedStyle(node); return Number(s.opacity) < 0.99 || s.backgroundImage !== 'none' })) continue
+      ctx.fillStyle = '#fff'
+      ctx.fillRect(0, 0, 1, 1)
+      for (const node of chain) {
+        ctx.fillStyle = getComputedStyle(node).backgroundColor
+        ctx.fillRect(0, 0, 1, 1)
+      }
+      const bg = ctx.getImageData(0, 0, 1, 1).data
+      ctx.fillStyle = style.color
+      ctx.fillRect(0, 0, 1, 1)
+      const fg = ctx.getImageData(0, 0, 1, 1).data
+      const lum = [fg, bg].map(pixel => {
+        const linear = Array.from(pixel.slice(0, 3), channel => { const x = channel / 255; return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4 })
+        return linear[0]! * 0.2126 + linear[1]! * 0.7152 + linear[2]! * 0.0722
+      })
+      const ratio = (Math.max(...lum) + 0.05) / (Math.min(...lum) + 0.05)
+      const size = parseFloat(style.fontSize)
+      const minimum = size >= 24 || (size >= 18.67 && Number(style.fontWeight) >= 700) ? 3 : 4.5
+      results.push({ text: value.slice(0, 100), ratio, minimum })
+    }
+    return results
+  }, dialog)
+  assert.ok(results.length, 'Expected visible screen text to audit')
+  await writeFile(join(artifacts, 'screen-contrast-' + label + '.json'), JSON.stringify(results, null, 2) + '\n')
+  assert.deepEqual(results.filter(pair => pair.ratio < pair.minimum), [], 'Milestone 2 visible text contrast')
+}
+
+async function auditLegacyStyles() {
+  const root = resolve('src')
+  const css = await readFile(join(root, 'style.css'), 'utf8')
+  const files = await readdir(root, { recursive: true })
+  const source = (await Promise.all(files.filter(file => /\.tsx?$/.test(file)).map(file => readFile(join(root, file), 'utf8')))).join('\n')
+  const classes = [...new Set([...css.replace(/\{[^{}]*\}/g, '').matchAll(/\.([a-zA-Z][\w-]*)/g)].map(match => match[1]!))]
+  const dynamic = new Set(['story-graph-node-staged', 'story-graph-node-verified', 'story-graph-node-working'])
+  const stale = classes.filter(name => !name.startsWith('react-flow') && !dynamic.has(name) && !source.includes(name))
+  assert.deepEqual(stale, [], 'Unused shared class selectors')
+  const retired = ['editor', 'staged-diff', 'author-card', 'turn-activity', 'settings-editor', 'activity-feedback', 'role-profiles', 'profile-fields', 'scope-options', 'specialized-scopes', 'recommended']
+  for (const name of retired) assert.ok(!new RegExp('\\.' + name + '(?![\\w-])').test(css), 'Retired style: ' + name)
+}
 function assertOffline() {
   // Fail closed even when someone bypasses the package script.
   const links = JSON.parse(execFileSync('ip', ['-j', 'link'], { encoding: 'utf8' })) as { ifname: string }[]
@@ -121,6 +183,7 @@ const device = mobile ? 'mobile' : 'desktop'
 const review = mobile ? 'Merge Request' : 'Pull Request'
 test('offline production split Web (' + device + ', ' + provider + '): real worker Trace survives reload and publishes a verified Draft review', { timeout: 120_000 }, async t => {
   assertOffline()
+  await auditLegacyStyles()
   const host = await gitHostFixture(true, {
     'characters/mara.md': record('character', 'mara', 'motivation: Bring the boats home.\n', 'Mara watches the harbr.'),
     'characters/ivo.md': record('character', 'ivo', 'motivation: Protect the fleet.\n', 'Ivo tends the lamp.'),
@@ -217,6 +280,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
         await page.locator(theme === 'dark' ? 'html.dark' : 'html:not(.dark)').waitFor()
         await overflow(page)
         if (state === 'empty') await auditContrast(page, 'split-' + device + '-' + theme)
+        if (['publish', 'credentials', 'accounts', 'login'].includes(state)) await auditScreenContrast(page, device + '-' + theme + '-' + state, ['publish', 'credentials'].includes(state))
         await page.screenshot({ animations: 'disabled', path: join(artifacts, 'split-' + device + '-' + theme + '-' + state + '.png') })
       }
       await page.emulateMedia({ colorScheme: 'dark' })
@@ -254,8 +318,22 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await page.getByText('Live', { exact: true }).waitFor()
     await overflow(page)
     await capture('active-trace')
+    // Record the actual rendered camera before a native revision change.
+    if (mobile) await page.getByRole('tab', { name: 'Inspector', exact: true }).click()
+    await page.getByRole('tab', { name: 'Outline', exact: true }).click()
+    await page.getByRole('button', { name: 'Focus in Graph: mara', exact: true }).click()
+    const graphViewport = page.locator('.react-flow__viewport')
+    await graphViewport.waitFor({ state: 'attached' })
+    await page.locator('.react-flow__node[data-id="character.mara"]').waitFor()
+    await page.getByRole('button', { name: 'Zoom Out', exact: false }).click()
+    await delay(350)
+    const cameraBefore = await graphViewport.evaluate(el => getComputedStyle(el).transform)
     const beforeRevision = requests.length
     release()
+    await page.locator('.react-flow__node[data-id="character.mara"].story-graph-node-verified').waitFor()
+    await delay(350)
+    assert.equal(await graphViewport.evaluate(el => getComputedStyle(el).transform), cameraBefore, 'SSE revision update moved Graph camera')
+    if (mobile) await page.getByRole('tab', { name: 'Chat', exact: true }).click()
     await page.getByRole('region', { name: 'Active Trace' }).getByRole('button', { name: 'Checkpoint committed', exact: true }).waitFor()
     // A real revision-changing event must refresh the catalog, then the
     // subsequent planner barrier must remain quiet (no fallback polling).
@@ -362,9 +440,30 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     assert.equal(await composer.inputValue(), 'Unsent draft')
     await page.getByRole('button', { name: 'Settings', exact: true }).click()
     const settingsDialog = page.getByRole('dialog', { name: 'Settings', exact: true })
+    const settingsStreams = requests.filter(path => path.endsWith('/events')).length
     await settingsDialog.getByRole('tab', { name: 'Role Profiles & Budgets' }).waitFor()
     await capture('settings')
-    await settingsDialog.getByRole('tab', { name: 'Pi Credentials' }).click()
+    await settingsDialog.getByRole('button', { name: 'Delete profile' }).first().click()
+    await settingsDialog.getByRole('button', { name: 'Save settings' }).click()
+    await settingsDialog.getByText(/Assign a Role profile to/).waitFor()
+    await settingsDialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await settingsDialog.waitFor({ state: 'hidden' })
+    assert.equal(await composer.inputValue(), 'Unsent draft')
+    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await settingsDialog.getByLabel('Model calls', { exact: true }).fill('100')
+    await settingsDialog.getByRole('button', { name: 'Save settings' }).click()
+    await settingsDialog.waitFor({ state: 'hidden' })
+    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await settingsDialog.getByLabel('Model calls', { exact: true }).fill('')
+    await settingsDialog.getByRole('button', { name: 'Save settings' }).click()
+    await settingsDialog.waitFor({ state: 'hidden' })
+    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    const rolesTab = settingsDialog.getByRole('tab', { name: 'Role Profiles & Budgets' })
+    await rolesTab.focus()
+    await rolesTab.press('ArrowRight')
+    await page.keyboard.press('Enter')
+    await settingsDialog.getByRole('tab', { name: 'Pi Credentials' }).waitFor()
+    assert.equal(await settingsDialog.getByRole('tab', { name: 'Pi Credentials' }).getAttribute('aria-selected'), 'true')
     await settingsDialog.getByText('No connected providers.').waitFor()
     await capture('credentials')
     await settingsDialog.getByRole('tab', { name: 'Appearance' }).click()
@@ -383,6 +482,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await page.keyboard.press('Escape')
     await page.getByRole('dialog').waitFor({ state: 'hidden' })
     assert.equal(await composer.inputValue(), 'Unsent draft')
+    assert.equal(requests.filter(path => path.endsWith('/events')).length, settingsStreams, 'Settings must preserve existing SSE stream')
     // Budget and active controls use the real worker, with barriers rather than timing guesses.
     await page.getByRole('button', { name: 'Thread settings' }).click()
     const threadSettings = page.getByRole('dialog', { name: 'Thread settings' })
@@ -494,6 +594,37 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await page.getByText('Fork ancestry', { exact: true }).waitFor()
     await capture('timeline')
     assert.equal(steps.length, 0)
+    await chatTab()
+    await navigation('Harbor')
+    await page.locator('.chat-header').getByText('Harbor', { exact: true }).waitFor()
+    await navigation('New Thread')
+    await page.getByLabel('Title', { exact: true }).fill('Scratch')
+    await page.getByRole('button', { name: 'Create', exact: true }).click()
+    await page.locator('.chat-header').getByText('Scratch', { exact: true }).waitFor()
+    await navigation('Main')
+    await page.locator('.chat-header').getByText('Main', { exact: true }).waitFor()
+    await navigation('Scratch')
+    await page.getByRole('button', { name: 'Rename Thread' }).click()
+    await page.getByLabel('Title', { exact: true }).fill('Temporary')
+    await page.getByRole('button', { name: 'Save', exact: true }).click()
+    await page.locator('.chat-header').getByText('Temporary', { exact: true }).waitFor()
+    const remove = page.getByRole('button', { name: 'Delete Thread', exact: true })
+    await remove.focus()
+    await remove.press('Enter')
+    const confirmDelete = page.getByRole('alertdialog', { name: 'Delete Temporary?' })
+    await confirmDelete.waitFor()
+    await page.keyboard.press('Escape')
+    await confirmDelete.waitFor({ state: 'hidden' })
+    await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Delete Thread')
+    await remove.click()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete Thread' }).click()
+    await page.locator('.chat-header').getByText('Main', { exact: true }).waitFor()
+    await navigation('New Thread')
+    await page.getByLabel('Title', { exact: true }).fill('Archive me')
+    await page.getByRole('button', { name: 'Create', exact: true }).click()
+    await page.locator('.chat-header').getByText('Archive me', { exact: true }).waitFor()
+    await page.getByRole('button', { name: 'Archive Thread' }).click()
+    await page.locator('.chat-header').getByText('Main', { exact: true }).waitFor()
     await page.goto(base + '/accounts?error=access_denied')
     await page.getByText('Connected Git Accounts', { exact: true }).waitFor()
     await page.getByRole('alert').waitFor()
@@ -509,7 +640,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     release()
     releaseFinish()
     await browser?.close()
-    if (server.exitCode === null) { server.kill(); await once(server, 'exit') }
+    if (server.exitCode === null && server.signalCode === null) { const exited = once(server, 'exit'); server.kill(); await exited }
     await worker.close()
     saver.db.close()
     await db.shared.close()
@@ -517,15 +648,17 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
 })
 }
 
-// Local mode boots the unmodified embedded production Web. No model keys or
-// injected browser responses are used; the scripted runtime lives only in the
-// split-worker tests above.
+// Local mode boots the unmodified embedded production Web with a scripted
+// OpenAI-compatible model endpoint configured via the standard Pi models.json.
 for (const mobile of [false, true]) {
   const device = mobile ? 'mobile' : 'desktop'
   test('offline local Web (' + device + '): lifecycle, native Inspector and Settings', { timeout: 90_000 }, async t => {
     assertOffline()
     const root = await mkdtemp(join(tmpdir(), 'studio-ui-local-'))
     const source = join(root, 'repo')
+    const model = await localModelFixture(join(root, 'pi'))
+    const releases: (() => void)[] = []
+    t.after(async () => { for (const release of releases) release(); await model.close() })
     await mkdir(join(source, 'story', 'characters'), { recursive: true })
     await mkdir(join(source, 'story', 'relationships'), { recursive: true })
     await mkdir(join(source, 'story', 'creative-direction'), { recursive: true })
@@ -545,12 +678,14 @@ for (const mobile of [false, true]) {
     const base = 'http://127.0.0.1:' + await freePort()
     const server = spawn(process.execPath, ['.output/server/index.mjs'], { env: {
       PATH: process.env.PATH, HOME: root, PI_CODING_AGENT_DIR: join(root, 'pi'), PI_OFFLINE: '1',
+      NOVELTEA_SKILLS_DIR: process.env.NOVELTEA_SKILLS_DIR ?? join(homedir(), 'dev/noveltea-skills/skills'), LANGSMITH_TRACING: 'false',
       STUDIO_AUTH_MODE: 'local', STUDIO_DATA_DIR: join(root, 'data'), HOST: '127.0.0.1', PORT: new URL(base).port,
     }, stdio: ['ignore', 'pipe', 'pipe'] })
     let logs = ''
     server.stdout.on('data', chunk => { logs += chunk })
     server.stderr.on('data', chunk => { logs += chunk })
     let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
+    let debugPage: Page | undefined
     try {
       for (let i = 0; i < 100; i++) {
         try { if ((await fetch(base)).ok) break } catch {}
@@ -559,13 +694,19 @@ for (const mobile of [false, true]) {
       }
       browser = await chromium.launch({ headless: true })
       const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 }, colorScheme: 'dark' })
+      debugPage = page
       page.setDefaultTimeout(10000)
       const errors: string[] = [], outside: string[] = []
       page.on('console', message => { if (message.type() === 'error') errors.push(message.text()) })
       page.on('pageerror', error => errors.push(error.message))
       const failures: string[] = []
+      const requests: string[] = []
       page.on('response', response => { if (response.status() >= 400) failures.push(response.status() + ' ' + response.url()) })
-      page.on('request', request => { if (new URL(request.url()).origin !== base && /^https?:/.test(request.url())) outside.push(request.url()) })
+      page.on('request', request => {
+        const url = new URL(request.url())
+        if (url.origin !== base && /^https?:/.test(request.url())) outside.push(request.url())
+        if (request.method() === 'GET') requests.push(url.pathname)
+      })
       await page.addInitScript(() => localStorage.setItem('studio.appearance', 'system'))
       async function capture(state: string) {
         for (const theme of ['dark', 'light'] as const) {
@@ -666,8 +807,17 @@ for (const mobile of [false, true]) {
         assert.notEqual(await splitter.getAttribute('aria-valuenow'), value)
       }
       assert.equal(await composer.inputValue(), 'Unsent local draft')
+      const streams = () => requests.filter(path => path.endsWith('/events')).length
+      const settingsStreams = streams()
       await page.getByRole('button', { name: 'Settings', exact: true }).click()
       const settings = page.getByRole('dialog', { name: 'Settings', exact: true })
+      // Real form validation failure and successful retry without losing chat or SSE.
+      const profile = settings.getByLabel('Profile name').first()
+      const originalName = await profile.inputValue()
+      await profile.fill(await settings.getByLabel('Profile name').nth(1).inputValue())
+      await settings.getByRole('button', { name: 'Save settings' }).click()
+      await settings.getByText('Role profile IDs and names must be unique', { exact: true }).waitFor()
+      await profile.fill(originalName)
       await settings.getByLabel('Model calls', { exact: true }).fill('7')
       await capture('settings')
       await settings.getByRole('button', { name: 'Save settings' }).click()
@@ -690,14 +840,174 @@ for (const mobile of [false, true]) {
       await threadSettings.waitFor({ state: 'hidden' })
       assert.equal(await composer.inputValue(), 'Unsent local draft')
       await page.getByText('Live', { exact: true }).waitFor()
+      assert.equal(streams(), settingsStreams, 'Settings must preserve existing SSE stream')
+      // Increase the default for the real Pi runtime: each role can make
+      // both a tool-call request and a terminal assistant request.
+      await page.getByRole('button', { name: 'Settings', exact: true }).click()
+      await settings.getByLabel('Model calls', { exact: true }).fill('100')
+      await settings.getByRole('button', { name: 'Save settings' }).click()
+      await settings.waitFor({ state: 'hidden' })
+      const author = page.getByRole('region', { name: 'Author interaction' })
+      const settled = page.getByRole('region', { name: 'Settled Trace' })
+      const unit = (objective: string, review = 'trivial', skill = 'nt-narrative-composition') => ({ name: 'dispatch_units', args: { units: [{ objective, skills: [skill], review }] } })
+      const change = (path: string, oldText: string, newText: string) => ({ name: 'edit', args: { path, oldText, newText } })
+      const done = { name: 'complete_turn' }
+      const reviewPass = { name: 'submit_review', args: { verdict: 'pass', summary: 'Works', blockers: [], suggestions: [] } }
+      async function send(prompt: string) {
+        await composer.fill(prompt)
+        await page.getByRole('button', { name: 'Send', exact: true }).click()
+      }
+      async function complete(count: number) {
+        await settled.getByRole('button', { name: /Turn completed/ }).nth(count - 1).waitFor({ timeout: 20000 })
+      }
+      async function chat() {
+        if (mobile && !(await page.locator('#workspace-chat').isVisible())) await page.getByRole('tab', { name: 'Chat', exact: true }).click()
+      }
+      async function tab(name: string) {
+        if (mobile && !(await inspector.isVisible())) await page.getByRole('tab', { name: 'Inspector', exact: true }).click()
+        await inspector.getByRole('tab', { name, exact: true }).click()
+      }
+      let releaseLocal!: () => void
+      const localGate = new Promise<void>(resolve => { releaseLocal = resolve })
+      releases.push(releaseLocal)
+      let releaseLocalFinish!: () => void
+      const localFinishGate = new Promise<void>(resolve => { releaseLocalFinish = resolve })
+      releases.push(releaseLocalFinish)
+      model.actions.push(unit('Local edit'), { ...change('characters/mara.md', 'watches', 'scans'), before: () => localGate }, { ...done, before: () => localFinishGate })
+      await send('Local edit')
+      await page.getByText('Work unit: Local edit', { exact: true }).waitFor()
+      await page.reload()
+      await page.getByText('Live', { exact: true }).waitFor()
+      await page.getByText('Work unit: Local edit', { exact: true }).waitFor()
+      await capture('active-trace')
+      const catalog = await catalogEndpoint()
+      const turn = requests.slice().reverse().find(path => /^\/api\/threads\/[^/]+\/turn$/.test(path))
+      assert.ok(turn)
+      async function assertQuiet() {
+        await delay(700)
+        const from = requests.length
+        await delay(3600)
+        assert.deepEqual(requests.slice(from).filter(path => path === catalog || path === turn), [])
+        await page.getByText('Live', { exact: true }).waitFor()
+      }
+      await assertQuiet()
+      const beforeRevision = requests.length
+      releaseLocal()
+      await page.getByRole('region', { name: 'Active Trace' }).getByRole('button', { name: 'Checkpoint committed', exact: true }).waitFor()
+      await page.getByRole('region', { name: 'Active Trace' }).getByRole('button', { name: 'Checkpoint committed', exact: true }).click()
+      if (mobile) await page.getByRole('tab', { name: 'Inspector', exact: true }).click()
+      await page.getByText('Pinned trace', { exact: true }).waitFor()
+      assert.ok(requests.slice(beforeRevision).includes(catalog))
+      await chat()
+      await assertQuiet()
+      releaseLocalFinish()
+      await complete(1)
+      model.actions.push(unit('Change local protected setting'), change('creative-direction/harbor.md', 'Set on the harbor.', 'Set on the shore.'), done)
+      await send('Change local protected setting')
+      await author.getByText('Protected canon approval', { exact: true }).waitFor()
+      await capture('protected-approval')
+      await author.getByRole('button', { name: /Inspect staged diff/ }).click()
+      await page.getByText('+    statement: Set on the shore.', { exact: true }).waitFor()
+      await chat()
+      await author.getByRole('button', { name: 'Approve Protected canon changes' }).click()
+      await complete(2)
+      await page.getByRole('button', { name: 'Thread settings' }).click()
+      await threadSettings.getByLabel('Model calls', { exact: true }).fill('4')
+      await threadSettings.getByRole('button', { name: 'Save Thread settings' }).click()
+      await threadSettings.waitFor({ state: 'hidden' })
+      model.actions.push(unit('Local budget edit'), change('characters/mara.md', 'scans', 'surveys'), done)
+      await send('Local budget edit')
+      await author.getByText('Budget pause', { exact: true }).waitFor()
+      await capture('budget-pause')
+      await author.getByLabel(/Model calls/).fill('20')
+      await author.getByRole('button', { name: 'Resume Turn' }).click()
+      await complete(3)
+      await page.getByRole('button', { name: 'Thread settings' }).click()
+      await threadSettings.getByRole('button', { name: 'Reset overrides' }).click()
+      await threadSettings.getByRole('button', { name: 'Save Thread settings' }).click()
+      await threadSettings.waitFor({ state: 'hidden' })
+      let releasePause!: () => void
+      let pauseReady!: () => void
+      const pauseGate = new Promise<void>(resolve => { releasePause = resolve })
+      const pauseEntered = new Promise<void>(resolve => { pauseReady = resolve })
+      releases.push(releasePause)
+      model.actions.push(unit('Local steering'), { ...change('characters/mara.md', 'surveys', 'observes'), after: () => { pauseReady(); return pauseGate } }, done)
+      await send('Local steering')
+      await page.getByText('Work unit: Local steering', { exact: true }).waitFor()
+      await Promise.race([pauseEntered, delay(10000, undefined, { ref: false }).then(() => { throw new Error("Local author edit did not enter pause barrier") })])
+      await page.getByLabel('Steering', { exact: true }).fill('Keep the lamp dark')
+      await page.getByRole('button', { name: 'Send Steering' }).click()
+      await page.getByRole('region', { name: 'Active Trace' }).getByRole('button', { name: 'Pause', exact: true }).click()
+      releasePause()
+      await author.getByText('Turn pause', { exact: true }).waitFor()
+      await author.getByRole('button', { name: 'Resume Turn' }).click()
+      await complete(4)
+      await page.getByText('Delivered', { exact: false }).last().waitFor()
+      let releaseCancel!: () => void
+      let cancelReady!: () => void
+      const cancelGate = new Promise<void>(resolve => { releaseCancel = resolve })
+      const cancelEntered = new Promise<void>(resolve => { cancelReady = resolve })
+      releases.push(releaseCancel)
+      model.actions.push(unit('Local cancel'), { ...change('characters/mara.md', 'observes', 'unfinished'), after: () => { cancelReady(); return cancelGate } })
+      await send('Local cancel')
+      await page.getByText('Work unit: Local cancel', { exact: true }).waitFor()
+      await Promise.race([cancelEntered, delay(10000, undefined, { ref: false }).then(() => { throw new Error("Local author edit did not enter cancellation barrier") })])
+      await page.getByRole('region', { name: 'Active Trace' }).getByRole('button', { name: 'Cancel Turn' }).click()
+      await page.getByRole('alertdialog', { name: 'Confirm cancellation' }).getByRole('button', { name: 'Confirm Cancel' }).click()
+      releaseCancel()
+      await settled.getByRole('button', { name: /Turn cancelled/ }).waitFor()
+      await nav('New Story')
+      await page.getByLabel('Title', { exact: true }).fill('Local Foundation')
+      await page.getByRole('button', { name: 'Create', exact: true }).click()
+      await header.getByText('Local Foundation', { exact: true }).waitFor()
+      await page.getByText('Live', { exact: true }).waitFor()
+      model.actions.push({ name: 'ask_author', args: { allowDelegateRemaining: true, questions: [{ id: 'setting', prompt: 'Where?', options: [], allowFreeText: true, allowDelegation: true }] } },
+        unit('Draft Creative Direction', 'standard', 'nt-story-discovery'),
+        { name: 'write', args: { path: 'creative-direction/harbor.md', content: foundation } }, reviewPass, done)
+      await send('Develop the local harbor')
+      await author.getByText('Question set', { exact: true }).waitFor()
+      const answer = author.getByLabel('Where? — your answer')
+      await answer.fill('Harbor')
+      if (mobile) { await tab('Outline'); await chat(); assert.equal(await answer.inputValue(), 'Harbor') }
+      await capture('question')
+      await author.getByRole('button', { name: 'Submit answers' }).click()
+      await author.getByText('Foundation approval', { exact: true }).waitFor()
+      await author.getByRole('checkbox', { name: 'Balanced pacing.' }).check()
+      await capture('foundation')
+      await author.getByRole('button', { name: 'Approve selected decisions' }).click()
+      await complete(1)
+      await tab('Timeline')
+      const pausedCheckpoint = inspector.getByRole('article').filter({ hasText: /Foundation approval/i }).first()
+      await pausedCheckpoint.getByRole('button', { name: 'Rewind', exact: true }).click()
+      const rewind = page.getByRole('dialog', { name: 'Rewind Thread' })
+      await rewind.getByRole('checkbox', { name: 'Quiet tension.' }).check()
+      model.actions.push(reviewPass, done)
+      await rewind.getByRole('button', { name: 'Approve selected decisions' }).click()
+      await rewind.waitFor({ state: 'hidden' })
+      await chat()
+      await complete(2)
+      await tab('Timeline')
+      await pausedCheckpoint.getByRole('button', { name: 'Fork', exact: true }).click()
+      const fork = page.getByRole('dialog', { name: 'Fork Thread' })
+      await fork.getByLabel('Thread title').fill('Local Alternate')
+      await fork.getByRole('button', { name: 'Create fork' }).click()
+      await fork.waitFor({ state: 'hidden' })
+      await chat()
+      await header.getByText('Local Alternate', { exact: true }).waitFor()
+      await tab('Timeline')
+      await page.getByText('Fork ancestry', { exact: true }).waitFor()
+      await capture('timeline')
+      assert.deepEqual(model.actions, [])
+      assert.deepEqual(model.failures, [])
       assert.deepEqual(outside, [])
       assert.deepEqual(errors, [], JSON.stringify(failures))
       assert.equal(git('status', '--porcelain'), '')
     } catch (error) {
-      throw new Error('Local UI proof failed: ' + String(error) + '\n' + logs, { cause: error })
+      throw new Error('Local UI proof failed: ' + String(error) + '\nModel fixture: ' + JSON.stringify(model.failures) + '\nPending actions: ' + JSON.stringify(model.actions.map(a => a.name)) + '\nDOM: ' + await debugPage?.locator('body').innerText().catch(() => '') + '\n' + logs, { cause: error })
     } finally {
+      for (const release of releases) release()
       await browser?.close()
-      if (server.exitCode === null) { server.kill(); await once(server, 'exit') }
+      if (server.exitCode === null && server.signalCode === null) { const exited = once(server, 'exit'); server.kill(); await exited }
       await rm(root, { recursive: true, force: true })
     }
   })
