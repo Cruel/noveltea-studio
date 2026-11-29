@@ -100,6 +100,8 @@ function rejectUninitialized(pg, service) {
     cwd: root, env: failureEnv, encoding: 'utf8', timeout: 30_000,
   })
   assert.ok(!result.error && result.status !== null && result.status !== 0, service + ' did not fail closed on unmigrated schema')
+  assert.match(result.stdout + result.stderr, service === 'agent' ? /Agent worker startup failed/ : /database|kysely_migration/i,
+    service + ' did not reach its schema startup gate')
 }
 const privilegeProbe = `
   import assert from 'node:assert/strict';
@@ -108,7 +110,7 @@ const privilegeProbe = `
   try {
     assert.equal((await pool.query('select current_user')).rows[0].current_user, 'studio_controller');
     for (const table of ['threads', 'stories']) await pool.query('select * from ' + table + ' limit 1');
-    for (const table of ['pi_credentials', 'users', 'accounts', 'sessions', 'verifications', 'owner_settings', 'publications', 'kysely_migration', 'studio_checkpoints.checkpoints'])
+    for (const table of ['pi_credentials', 'users', 'accounts', 'sessions', 'verifications', 'owner_settings', 'publications', 'rate_limits', 'thread_messages', 'thread_steering', 'kysely_migration', 'kysely_migration_lock', 'studio_checkpoints.checkpoints'])
       await assert.rejects(pool.query('select * from ' + table + ' limit 0'), error => error.code === '42501');
     await assert.rejects(pool.query('delete from threads where false'), error => error.code === '42501');
     await assert.rejects(pool.query('create table public.forbidden (id integer)'), error => error.code === '42501');
@@ -118,7 +120,7 @@ const privilegeProbe = `
 function checkRunning(pg) {
   run(pg, ['exec', '-T', 'web', 'node', '-e', `
     const a=require('node:assert/strict'),fs=require('node:fs'),cp=require('node:child_process');
-    for(const x of ['git','noveltea','docker']) a.notEqual(cp.spawnSync('which',[x]).status,0);
+    for(const x of ['git','noveltea','docker']) a.notEqual(cp.spawnSync('sh',['-c','command -v "$1"','sh',x]).status,0);
     for(const x of ['/app/.env','/cache','/run/noveltea']) a.ok(!fs.existsSync(x));
     a.ok(!process.env.NT_PI_CREDENTIAL_KEY);
   `])
@@ -135,6 +137,7 @@ try {
   run(false, ['--profile', 'build', 'build', 'sandbox-image', 'controller', 'agent', 'web'])
   run(false, ['up', '--no-build', '-d', '--wait', '--wait-timeout', '120'])
   checkRunning(false)
+  run(false, ['up', '--no-build', '-d', '--wait', '--wait-timeout', '120'])
   run(false, ['down', '--volumes'])
   pg = true
   run(true, ['up', '--no-build', '-d', '--wait', '--wait-timeout', '120'])
@@ -143,6 +146,8 @@ try {
   const url = 'postgres://studio_app:' + fixture.STUDIO_POSTGRES_PASSWORD + '@' + address + '/studio'
   const testEnv = { ...env, DATABASE_URL: url, NT_TEST_PG_URL: url, NT_DOCKER_TEST: '1', NT_SANDBOX_TEST_IMAGE: sandboxImage,
     NOVELTEA_SKILLS_DIR: fixture.NOVELTEA_SKILLS_DIR, PATH: fixture.NOVELTEA_CLI_DIR + ':' + env.PATH }
+  // sandbox-controller.test.ts checks actual mount destinations, sibling
+  // repos, traversal, egress, concurrent lenses and writer teardown.
   for (const args of [['check'], ['--filter', '@noveltea/studio', 'typegen:check'], ['--filter', '@noveltea/studio', 'schema:parity']])
     execFileSync('pnpm', args, { cwd: root, env: testEnv, stdio: 'inherit' })
   console.log('SQLite and PostgreSQL Compose + full rootless Docker certification passed.')

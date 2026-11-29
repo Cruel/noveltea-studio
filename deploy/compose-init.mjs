@@ -26,9 +26,9 @@ if (verifyOnly) {
   const installed = await resolveInstalledSkills({ skillsDir: destination })
   if (await fingerprint(installed) !== await fingerprint(source))
     throw new Error('Installed skills changed; stop the stack before running init.')
-  await initializeSchema(true)
+  await initializeSchema('verify')
 } else {
-  await initializeSchema(false)
+  await initializeSchema('migrate')
   await chmod(runtime, 0o700)
   try { await writeFile(tokenPath, randomBytes(48).toString('hex'), { flag: 'wx', mode: 0o600 }) }
   catch (error) { if (error.code !== 'EEXIST') throw error }
