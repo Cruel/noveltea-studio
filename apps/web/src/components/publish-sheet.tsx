@@ -77,9 +77,11 @@ export function PublishSheet({ threadId, provider, disabled, loadPreview = getPu
             <CardHeader><CardTitle>Protected canon changes</CardTitle></CardHeader>
             <CardContent className="space-y-3">
               {view.protectedFindings.map((finding, i) => <div key={i} className="space-y-1 break-words">
-                <p className="font-medium">{finding.decisionId}</p>
+                <p className="font-medium">{finding.decisionId} · {finding.category.replaceAll('-', ' ')}</p>
                 <p>Before: {finding.before.statement}</p>
+                <p className="text-muted-foreground">{finding.before.origin} · {finding.before.authority}</p>
                 <p>After: {finding.after?.statement ?? 'Removed'}</p>
+                {finding.after && <p className="text-muted-foreground">{finding.after.origin} · {finding.after.authority}</p>}
                 <p className="text-muted-foreground">{finding.message}</p>
               </div>)}
               <Field orientation="horizontal">

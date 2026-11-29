@@ -21,8 +21,8 @@ after(() => dom.window.close())
 const preview: PublicationPreview = {
   provider: 'github', commitSha: 'a'.repeat(40), baseSha: 'b'.repeat(40),
   remoteBranch: 'studio/thread', targetBranch: 'main', diagnostics: [], protection: 'checked', blockers: [],
-  protectedFindings: [{ decisionId: 'creative-direction.harbor#setting', message: 'Changed protected decision',
-    before: { statement: 'Harbor' }, after: { statement: 'Mars' } }], linked: null,
+  protectedFindings: [{ decisionId: 'creative-direction.harbor#setting', category: 'changed', message: 'Changed protected decision',
+    before: { statement: 'Harbor', origin: 'user', authority: 'user-protected' }, after: { statement: 'Mars', origin: 'user', authority: 'user-protected' } }], linked: null,
 }
 const link = { number: 12, url: 'https://github.com/org/repo/pull/12', headSha: preview.commitSha, open: true, draft: true }
 

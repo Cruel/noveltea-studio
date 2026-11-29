@@ -45,7 +45,7 @@ async function fixture(httpGit = false) {
   const requests: string[] = []
   const gitAuth: string[] = []
   let denyGit = false
-  const reviews = new Map<string, { number: number; branch: string; target: string; open: boolean; draft: boolean }>()
+  const reviews = new Map<string, { number: number; branch: string; target: string; open: boolean; draft: boolean; merged?: boolean }>()
   let createCount = 0
   let loseCreateResponse = false
   let pauseLookup: (() => Promise<void>) | undefined
@@ -105,9 +105,9 @@ async function fixture(httpGit = false) {
         }
         const records = await Promise.all(existing.map(async r => {
           const sha = await git(bare, 'rev-parse', 'refs/heads/' + r.branch)
-          return kind === 'github' ? { number: r.number, html_url: 'https://github.com/org/repo/pull/' + r.number, state: r.open ? 'open' : 'closed', draft: r.draft,
+          return kind === 'github' ? { number: r.number, html_url: 'https://github.com/org/repo/pull/' + r.number, state: r.open ? 'open' : 'closed', merged: r.merged ?? false, draft: r.draft,
             head: { ref: r.branch, sha, repo: { id: 10 } }, base: { ref: r.target, repo: { id: 10 } } }
-            : { iid: r.number, web_url: 'https://gitlab.com/org/repo/-/merge_requests/' + r.number, state: r.open ? 'opened' : 'closed', draft: r.draft,
+            : { iid: r.number, web_url: 'https://gitlab.com/org/repo/-/merge_requests/' + r.number, state: r.merged ? 'merged' : r.open ? 'opened' : 'closed', draft: r.draft,
               source_branch: r.branch, target_branch: r.target, source_project_id: 10, target_project_id: 10, sha }
         }))
         if (reviewAPI[2] && !records.length) { res.writeHead(404); res.end(); return }
@@ -116,8 +116,8 @@ async function fixture(httpGit = false) {
       })().catch(() => { res.writeHead(500); res.end() })
       return
     }
-    const body = path === '/user/installations' ? { total_count: 2, installations: [
-      { id: 1, permissions: { contents: 'write', pull_requests: 'write' } }, { id: 2, permissions: { contents: 'read' } },
+    const body = path === '/user/installations' ? { total_count: 3, installations: [
+      { id: 1, permissions: { contents: 'write', pull_requests: 'write' } }, { id: 2, permissions: { contents: 'read' } }, { id: 3, permissions: { contents: 'write', pull_requests: 'read' } },
     ] } : path === '/user/installations/1/repositories' ? { total_count: 2, repositories: [
       { id: 10, full_name: 'org/repo', default_branch: 'main', permissions: { push: true } },
       { id: 11, full_name: 'org/no-push', default_branch: 'main', permissions: { push: false } },
@@ -414,7 +414,10 @@ test('Draft Publication reconciles an ambiguous create and republishes the same 
       review.draft = true; review.open = false
       await assert.rejects(service.publish(key, { commitSha: next, confirmProtectedCanon: true }), status(409))
       assert.equal(await git(f.bare, 'rev-parse', thread!.branchName), next)
-      review.open = true
+      review.merged = true
+      await assert.rejects(service.publish(key, { commitSha: next, confirmProtectedCanon: true }), status(409))
+      assert.equal(await git(f.bare, 'rev-parse', thread!.branchName), next)
+      review.merged = false; review.open = true
       const external = join(f.dir, 'external-' + kind)
       await git(f.dir, 'clone', '--branch', thread!.branchName, f.bare, external)
       await writeFile(join(external, 'outside.txt'), 'External author edit')
@@ -469,11 +472,17 @@ test('Publication refuses invalid native history and structural errors, but veri
       const path = join(directory, 'harbor.md')
       await writeFile(path, direction().replace('tone: Quiet tension', 'invalid: Quiet tension'))
       const broken = await commit(thread!.worktreePath)
+      // A working-tree file hidden from Git status must not substitute for
+      // the invalid committed blob that is actually being published.
+      await git(thread!.worktreePath, 'update-index', '--assume-unchanged', 'story/creative-direction/harbor.md')
+      await writeFile(path, direction())
+      assert.equal(await git(thread!.worktreePath, 'status', '--porcelain'), '')
       const blocked = await service.preview(key)
       assert.ok(blocked.diagnostics.some(d => d.severity === 'error'))
       assert.match(blocked.blockers.join(' '), /structural validation/)
       await assert.rejects(service.publish(key, { commitSha: broken, confirmProtectedCanon: true }), status(409))
       assert.equal(await git(f.bare, 'branch', '--list', thread!.branchName), '')
+      await git(thread!.worktreePath, 'update-index', '--no-assume-unchanged', 'story/creative-direction/harbor.md')
       await writeFile(path, direction())
       const valid = await commit(thread!.worktreePath)
       const preview = await service.preview(key)

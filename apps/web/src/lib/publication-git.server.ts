@@ -1,19 +1,27 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { createWriteStream } from 'node:fs'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { once } from 'node:events'
+import { tmpdir } from 'node:os'
+import { dirname, join, relative, sep } from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { runNovelteaNarrative } from '@noveltea/engine'
 import { z } from 'zod'
 import type { GitProvider } from './auth-config'
 import type { PublicationPreview } from './publication'
 import { remoteGit } from './remote-git.server'
+import { cacheLimits } from './remote-cache.server'
 import { authError } from './session.server'
 
 const exec = promisify(execFile)
 export const commitShaSchema = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/)
 const sha = commitShaSchema
 const diagnostic = z.object({ code: z.string(), message: z.string(), severity: z.string(), path: z.string().optional() })
+const decision = z.object({ statement: z.string(), origin: z.enum(['user', 'agent']), authority: z.enum(['user-protected', 'delegated']) })
 const finding = z.object({
-  decisionId: z.string(), message: z.string(), baselineSha: sha,
-  before: z.object({ statement: z.string() }), after: z.object({ statement: z.string() }).nullable(),
+  decisionId: z.string(), category: z.string(), message: z.string(), baselineSha: sha,
+  before: decision, after: decision.nullable(),
 })
 const reportSchema = z.object({
   protocolVersion: z.literal(1), exitCode: z.union([z.literal(0), z.literal(1)]), success: z.boolean(),
@@ -26,9 +34,9 @@ const reportSchema = z.object({
 export type PublicationRevision = { worktreePath: string; storyRoot: string; baseSha: string; remoteBranch: string }
 export type PublicationCredentials = { provider: GitProvider; cloneURL: string; token: string }
 
+const gitEnv = () => ({ PATH: process.env.PATH, HOME: '/nonexistent', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' })
 async function git(cwd: string, ...args: string[]) {
-  const env = { PATH: process.env.PATH, HOME: '/nonexistent', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
-  return (await exec('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env, timeout: 30_000, maxBuffer: 16 * 1024 * 1024 })).stdout.trim()
+  return (await exec('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env: gitEnv(), timeout: 30_000, maxBuffer: 16 * 1024 * 1024 })).stdout.trim()
 }
 const conflict = (message: string) => authError(409, message)
 
@@ -42,11 +50,62 @@ export async function pinnedHead(revision: PublicationRevision, expected?: strin
 
 async function assertClean(revision: PublicationRevision, head: string) {
   await pinnedHead(revision, head)
-  if (await git(revision.worktreePath, 'status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching'))
-    throw conflict('Uncommitted or ignored files remain in the Thread worktree.')
+  if (await git(revision.worktreePath, 'status', '--porcelain=v1', '--untracked-files=all'))
+    throw conflict('Uncommitted files remain in the Thread worktree.')
   const entries = await git(revision.worktreePath, 'ls-tree', '-r', '-z', head)
   if (entries.split('\0').some(entry => /^(120000|160000) /.test(entry) || /(?:\t|\/)\.gitmodules$/.test(entry)))
     throw conflict('Publication cannot include symbolic links or submodules.')
+}
+
+async function writeBlob(cwd: string, oid: string, destination: string) {
+  const child = spawn('git', ['cat-file', 'blob', oid], { cwd, env: gitEnv(), stdio: ['ignore', 'pipe', 'ignore'],
+    signal: AbortSignal.timeout(30_000) })
+  try {
+    const [[code]] = await Promise.all([once(child, 'close'), pipeline(child.stdout, createWriteStream(destination, { flags: 'wx' }))])
+    if (code !== 0) throw new Error('Cannot read committed Story blob')
+  } finally { if (child.exitCode === null) child.kill() }
+}
+
+/** Materialize the exact committed Markdown bytes in a private Git-backed
+ * snapshot. No live worktree files, checkout filters, export attributes, or
+ * untracked files can influence validation. Native validation only reads
+ * regular Markdown files; its --base lookup uses the same Git object history. */
+async function withCommittedStory<T>(revision: PublicationRevision, head: string, validate: (root: string) => Promise<T>) {
+  const subdir = relative(revision.worktreePath, revision.storyRoot)
+  if (subdir === '..' || subdir.startsWith('..' + sep)) throw new Error('Invalid Story snapshot scope')
+  const cwd = revision.worktreePath
+  const objects = await git(cwd, 'rev-parse', '--path-format=absolute', '--git-path', 'objects')
+  if (!objects.startsWith('/') || /[\r\n]/.test(objects)) throw new Error('Invalid Git object directory')
+  const raw = await git(cwd, '--literal-pathspecs', 'ls-tree', '-r', '-l', '-z', '--full-tree', head, '--', subdir || '.')
+  const entries = raw.split('\0').filter(Boolean).flatMap(entry => {
+    const match = /^(100644|100755) blob ([a-f0-9]+)\s+(\d+)\t([\s\S]+)$/.exec(entry)
+    if (!match) throw new Error('Unsupported committed Story entry')
+    const [, , oid, size, path] = match
+    if (!sha.safeParse(oid).success || !path || path.includes('\uFFFD') || path.includes('\\') ||
+        path.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git') ||
+        (subdir && !path.startsWith(subdir + '/'))) throw new Error('Invalid committed Story path')
+    return path.endsWith('.md') ? [{ oid: oid!, size: Number(size), path }] : []
+  })
+  const limits = cacheLimits()
+  if (entries.length > limits.storyBlobs || entries.reduce((total, e) => total + e.size, 0) > limits.storyBytes)
+    throw new Error('Committed Story exceeds snapshot quota')
+  const snapshot = await mkdtemp(join(tmpdir(), 'studio-publication-'))
+  try {
+    await git(snapshot, 'init', '--quiet', '--object-format=' + (head.length === 64 ? 'sha256' : 'sha1'))
+    await writeFile(join(snapshot, '.git/objects/info/alternates'), objects + '\n', { flag: 'wx' })
+    await git(snapshot, 'update-ref', '--no-deref', 'HEAD', head)
+    const storyRoot = join(snapshot, subdir)
+    await mkdir(storyRoot, { recursive: true })
+    for (let i = 0; i < entries.length; i += 16) {
+      const batch = await Promise.allSettled(entries.slice(i, i + 16).map(async entry => {
+        const destination = join(snapshot, entry.path)
+        await mkdir(dirname(destination), { recursive: true })
+        await writeBlob(cwd, entry.oid, destination)
+      }))
+      if (batch.some(result => result.status === 'rejected')) throw new Error('Could not materialize committed Story')
+    }
+    return await validate(storyRoot)
+  } finally { await rm(snapshot, { recursive: true, force: true }) }
 }
 
 export async function preflightRevision(revision: PublicationRevision, commitSha: string): Promise<Pick<PublicationPreview, 'diagnostics' | 'protection' | 'protectedFindings' | 'blockers'>> {
@@ -57,8 +116,9 @@ export async function preflightRevision(revision: PublicationRevision, commitSha
   if (!baseVerified) blockers.push('Thread history no longer descends from its pinned baseline.')
   let report: z.infer<typeof reportSchema> | undefined
   try {
-    const result = await runNovelteaNarrative({ subcommand: 'validate', args: ['--base', revision.baseSha, '--summary'] },
-      { storyRoot: revision.storyRoot, maxOutputBytes: 16 * 1024 * 1024 })
+    const result = await withCommittedStory(revision, commitSha, storyRoot =>
+      runNovelteaNarrative({ subcommand: 'validate', args: ['--base', revision.baseSha, '--summary'] },
+        { storyRoot, maxOutputBytes: 16 * 1024 * 1024 }))
     if (!result.truncated) {
       const parsed = reportSchema.parse(JSON.parse(result.stdout))
       if (parsed.exitCode === result.exitCode && parsed.success === (result.exitCode === 0)) report = parsed
