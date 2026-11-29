@@ -1,9 +1,39 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parseEnv } from 'node:util'
 import type { DatabaseOptions } from './kysely-connection.ts'
 
 let envLoaded = false
+const COMPOSE_ONLY_ENV_KEYS = new Set([
+  'NT_AGENT_RPC_URL',
+  'NT_AGENT_RPC_TOKEN',
+  'NT_AGENT_RPC_HOST',
+  'NT_AGENT_RPC_PORT',
+  'NT_INIT_MANAGED',
+  'NT_COMPOSE_CONTROLLER_GRANT',
+  'NT_REQUIRE_SANDBOX_TOOLS',
+  'NT_DOCKER_SOCKET',
+  'NOVELTEA_CLI_DIR',
+  'STUDIO_BIND_ADDRESS',
+  'STUDIO_PORT',
+  'POSTGRES_PASSWORD',
+  'STUDIO_POSTGRES_PASSWORD',
+  'STUDIO_CONTROLLER_PASSWORD',
+])
+
+function isComposeOnlyEnvKey(key: string): boolean {
+  return COMPOSE_ONLY_ENV_KEYS.has(key) || key.startsWith('NT_SANDBOX_')
+}
+
+/** Apply a repo-root .env file for embedded local development without
+ * overwriting existing process.env values or importing split/Compose-only keys. */
+export function applyStudioEnvFile(content: string, target: NodeJS.ProcessEnv = process.env) {
+  for (const [key, value] of Object.entries(parseEnv(content))) {
+    if (!value || isComposeOnlyEnvKey(key) || target[key] !== undefined) continue
+    target[key] = value
+  }
+}
 
 function findRepoRoot(start: string): string | null {
   let cursor = resolve(start)
@@ -16,7 +46,7 @@ function findRepoRoot(start: string): string | null {
   return null
 }
 
-/** Load the single repo-root .env once without overwriting variables already set in process.env. */
+/** Load the single repo-root .env once for embedded local dev without overwriting process.env. */
 export function loadStudioEnv(role?: 'agent-worker') {
   if (envLoaded) return
   envLoaded = true
@@ -27,7 +57,7 @@ export function loadStudioEnv(role?: 'agent-worker') {
     findRepoRoot(dirname(fileURLToPath(import.meta.url)))
   if (!repoRoot) return
   const envFile = resolve(repoRoot, '.env')
-  if (existsSync(envFile)) process.loadEnvFile(envFile)
+  if (existsSync(envFile)) applyStudioEnvFile(readFileSync(envFile, 'utf8'))
 }
 
 export function studioDataDir() {

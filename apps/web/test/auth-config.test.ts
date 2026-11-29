@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readAuthConfig } from '../src/lib/auth-config'
+import { applyStudioEnvFile } from '../src/db/options'
 const env = { STUDIO_AUTH_MODE: 'oauth', BETTER_AUTH_URL: 'https://studio.example', BETTER_AUTH_SECRET: 'x'.repeat(32),
   GITHUB_CLIENT_ID: 'id', GITHUB_CLIENT_SECRET: 'secret', NT_PI_CREDENTIAL_KEY: Buffer.alloc(32, 1).toString('base64') }
 test('local mode is loopback-only', () => {
@@ -41,4 +42,43 @@ test('worker requires only its own secrets and rejects web credentials', async (
     { NT_REQUIRE_SANDBOX_TOOLS: '1' }, { NT_REQUIRE_SANDBOX_TOOLS: 'true' }, { STUDIO_AUTH_MODE: 'local' }]) {
     assert.throws(() => readAgentWorkerConfig({ ...worker, ...change }))
   }
+})
+
+test('shared repo-root .env with Compose secrets works for local and embedded OAuth dev', () => {
+  const dotenv = [
+    'NOVELTEA_SKILLS_DIR=/opt/skills',
+    'NOVELTEA_CLI_DIR=/opt/cli',
+    'NT_DOCKER_SOCKET=/run/user/1000/docker.sock',
+    'BETTER_AUTH_URL=' + env.BETTER_AUTH_URL,
+    'BETTER_AUTH_SECRET=' + env.BETTER_AUTH_SECRET,
+    'GITHUB_CLIENT_ID=gh-id',
+    'GITHUB_CLIENT_SECRET=gh-secret',
+    'GITLAB_CLIENT_ID=',
+    'GITLAB_CLIENT_SECRET=',
+    'NT_AGENT_RPC_TOKEN=' + 'r'.repeat(64),
+    'NT_PI_CREDENTIAL_KEY=' + env.NT_PI_CREDENTIAL_KEY,
+    'NT_INIT_MANAGED=1',
+    'NT_SANDBOX_IMAGE=custom:tag',
+    'POSTGRES_PASSWORD=pg-admin',
+    'STUDIO_POSTGRES_PASSWORD=pg-app',
+    'STUDIO_CONTROLLER_PASSWORD=pg-controller',
+  ].join('\n')
+
+  // Local mode: ignores Compose-only vars and blank placeholders
+  const localEnv: NodeJS.ProcessEnv = { NOVELTEA_SKILLS_DIR: '/from-shell' }
+  applyStudioEnvFile(dotenv, localEnv)
+  assert.equal(localEnv.NOVELTEA_SKILLS_DIR, '/from-shell')
+  assert.equal(localEnv.NT_AGENT_RPC_TOKEN, undefined)
+  assert.equal(localEnv.NT_INIT_MANAGED, undefined)
+  assert.equal(localEnv.NT_SANDBOX_IMAGE, undefined)
+  assert.equal(localEnv.POSTGRES_PASSWORD, undefined)
+  assert.equal(localEnv.GITLAB_CLIENT_ID, undefined)
+  assert.equal(readAuthConfig(localEnv, '127.0.0.1').mode, 'local')
+
+  // Embedded OAuth dev: uses BETTER_AUTH_* + provider + NT_PI_CREDENTIAL_KEY without tripping split checks
+  const oauthEnv: NodeJS.ProcessEnv = { STUDIO_AUTH_MODE: 'oauth' }
+  applyStudioEnvFile(dotenv, oauthEnv)
+  const oauth = readAuthConfig(oauthEnv, '127.0.0.1')
+  assert.equal(oauth.mode, 'oauth')
+  if (oauth.mode === 'oauth') assert.deepEqual(Object.keys(oauth.providers), ['github'])
 })
