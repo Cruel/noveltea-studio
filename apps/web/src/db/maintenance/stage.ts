@@ -1,0 +1,65 @@
+// Offline staging entry point. No service startup, live activation or release.
+import { existsSync, lstatSync, realpathSync } from 'node:fs'
+import { join } from 'node:path'
+import Database from 'better-sqlite3'
+import { initializeCutoverSchema } from '../cutover-schema'
+import { readApprovedCutoverManifest } from '../storage-generation'
+import { manifestDigest } from '../migrations/catalog-plan'
+import { convertSqliteCheckpoints } from './checkpoints'
+import { stageOwnedStorage, type OwnedStorageInventory } from './owned-storage'
+import { backupSqliteFile, hashMaintenanceFile, writeMaintenanceEvidence } from './evidence'
+
+interface StagePaths {
+  /** Immutable, quiesced source snapshots at their original canonical paths. */
+  data: string
+  workspace: string
+  /** Nonexistent per-Repository children are staged here. */
+  gitStage: string
+  /** Private, empty directory for converted DB copies and evidence. */
+  dataStage: string
+  manifestPath: string
+  journalPath: string
+}
+function disjointDirectories(paths: readonly string[]) {
+  for (const [i, path] of paths.entries()) {
+    if (realpathSync(path) !== path || !lstatSync(path).isDirectory() ||
+      paths.some((other, j) => i !== j && (other === path || other.startsWith(path + '/'))))
+      throw new Error('Maintenance staging requires separate canonical directories')
+  }
+}
+
+/** The operator must already have verified the coordinated backup, disabled
+ * writers and acquired the deployment lifecycle lock. This entry point works
+ * on SQLite and owned Git storage only; it never writes either source store.
+ * The source DB copies are intentionally made before applying #51. */
+export async function stageApprovedSqliteCutover(paths: StagePaths) {
+  disjointDirectories([paths.data, paths.workspace, paths.gitStage, paths.dataStage])
+  const { manifest, generation, journal } = await readApprovedCutoverManifest(paths.manifestPath, paths.journalPath)
+  if (journal.phase !== 'BACKED_UP') throw new Error('Cutover staging requires verified backup phase')
+  const inventory = manifest.inventory as OwnedStorageInventory
+  if (inventory?.version !== 1 || !Array.isArray(inventory.groups) || !Array.isArray(inventory.threadRoots))
+    throw new Error('Cutover manifest lacks approved owned storage inventory')
+  const app = join(paths.dataStage, 'studio.sqlite')
+  const checkpoints = join(paths.dataStage, 'checkpoints.sqlite')
+  const evidencePath = join(paths.dataStage, 'stage-evidence.json')
+  if ([app, checkpoints, evidencePath].some(existsSync)) throw new Error('Staging directory already contains conversion outputs')
+  const sourceAppSha256 = await backupSqliteFile(join(paths.data, 'studio.sqlite'), app)
+  const sourceCheckpointSha256 = await backupSqliteFile(join(paths.data, 'checkpoints.sqlite'), checkpoints)
+  const git = stageOwnedStorage(manifest.catalog, { data: paths.data, workspace: paths.workspace, stage: paths.gitStage }, inventory)
+  await initializeCutoverSchema({ backend: 'sqlite', path: app }, paths)
+  const saverDb = new Database(checkpoints, { fileMustExist: true })
+  try {
+    await convertSqliteCheckpoints(saverDb, inventory.threadRoots, generation, manifest.catalog.observedAt)
+    saverDb.pragma('wal_checkpoint(TRUNCATE)')
+  } finally { saverDb.close() }
+  // The evidence is private; only the non-COMPLETE journal is runtime-readable.
+  // Activation must reverify these outputs and must not trust the phase alone.
+  const evidence = {
+    version: 1, ...generation, sourceAppSha256, sourceCheckpointSha256,
+    appSha256: await hashMaintenanceFile(app), checkpointSha256: await hashMaintenanceFile(checkpoints),
+    gitSha256: manifestDigest(git), git,
+  }
+  await writeMaintenanceEvidence(evidencePath, evidence, 0o600)
+  await writeMaintenanceEvidence(paths.journalPath, { ...journal, phase: 'STAGED' }, 0o640, true)
+  return evidence
+}
