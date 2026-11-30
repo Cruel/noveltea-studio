@@ -38,7 +38,13 @@ async function registrationTest(options: DatabaseOptions) {
     assert.equal(refreshed.remoteFullName, fullName)
     assert.equal(refreshed.defaultBranch, defaultBranch)
     assert.equal(refreshed.id, first.id)
+    await store.setCatalogArchive('alice', 'repository', first.id, true)
     available = false
+    // No provider access for archived registrations, including direct discovery RPCs.
+    assert.equal((await catalog.refresh('alice', first.id)).remoteFullName, fullName)
+    assert.equal(await catalog.storyDiscovery('alice', first.id), null)
+    assert.equal((await catalog.browseStories('alice', first.id, 'a'.repeat(40), '', 1)).status, 'denied')
+    await store.setCatalogArchive('alice', 'repository', first.id, false)
     await assert.rejects(catalog.refresh('alice', first.id), e => e instanceof Response && e.status === 404)
     assert.equal((await catalog.list('alice', false))[0]?.remoteFullName, fullName)
   } finally { await db.shared.close() }

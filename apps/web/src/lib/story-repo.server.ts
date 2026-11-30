@@ -553,6 +553,8 @@ export class StoryRepoManager {
     this.assertStoryAllowed(story)
     this.assertThreadPath(ownerId, story, thread)
     if (story.sourceKind !== 'local') await this.assertOwnedRepo(story.repoPath)
+    else if (await realpath(await git(story.repoPath, 'rev-parse', '--path-format=absolute', '--git-common-dir')) !== story.localCommonDir)
+      throw new StudioClientError(409, 'Local Repository identity changed.')
     const exists = await lstat(thread.worktreePath).then(() => true, e => { if (e.code === 'ENOENT') return false; throw e })
     if (exists) {
       await this.assertAttached(story, thread)
@@ -602,7 +604,8 @@ export class StoryRepoManager {
     if (story.sourceKind === 'local' || !story.initializationSha) return
     await this.assertOwnedRepo(story.repoPath)
     const ref = 'refs/noveltea/initializations/' + segment(id)
-    const sha = await git(story.repoPath, 'rev-parse', '--verify', ref).catch(() => '')
+    const entries = await git(story.repoPath, 'for-each-ref', '--format=%(refname) %(objectname)', ref)
+    const sha = entries.split('\n').find(line => line.startsWith(ref + ' '))?.slice(ref.length + 1)
     if (!sha) return
     if (sha !== story.initializationSha) throw new StudioClientError(409, 'Story initialization ref differs from its retained baseline.')
     await git(story.repoPath, 'update-ref', 'refs/noveltea/history/' + sha, sha)

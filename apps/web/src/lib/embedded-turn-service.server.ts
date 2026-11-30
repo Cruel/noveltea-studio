@@ -371,8 +371,8 @@ export class EmbeddedTurnService implements TurnService {
       // partial failure can be retried through the same owner-scoped service.
       await this.repos.serializeAttachments(async () => {
         await this.assertPublicationSettled(key)
-        await this.repos.preflightThreadDeletion(key.ownerId, key.threadId)
         await this.repos.quiesceThread(key.ownerId, key.threadId)
+        await this.repos.preflightThreadDeletion(key.ownerId, key.threadId)
         await this.deleteThreadLocked(key)
       })
     }, true))
@@ -442,7 +442,6 @@ export class EmbeddedTurnService implements TurnService {
           const expected = await Promise.all(keys.map(async key => (await this.store.getThread(ownerId, key.threadId)).worktreePath))
           await this.repos.preflightRepositoryDeletion(ownerId, id, expected)
         }
-        for (const key of keys) await this.repos.quiesceThread(ownerId, key.threadId)
         await this.store.setCatalogArchive(ownerId, kind, id, true)
         for (const key of keys) await this.deleteThreadLocked(key)
         for (const story of stories) {

@@ -261,7 +261,7 @@ export class StudioStore {
   }
 
   deleteThread(ownerId: string, id: string) {
-    return this.db.withWriteTransaction([guard(ownerId, 'thread', id)], async tx =>
+    return this.db.withWriteTransaction([guard(ownerId, 'owner', ownerId), guard(ownerId, 'thread', id)], async tx =>
       tx.deleteFrom('threads').where('ownerId', '=', ownerId).where('id', '=', id).returning('id').executeTakeFirstOrThrow())
   }
 
@@ -271,7 +271,8 @@ export class StudioStore {
   }
 
   savePublication(ownerId: string, input: Omit<Publications, 'ownerId' | 'createdAt' | 'updatedAt'>) {
-    return this.db.withWriteTransaction([guard(ownerId, 'thread', input.threadId)], async tx => {
+    return this.db.withWriteTransaction([guard(ownerId, 'owner', ownerId), guard(ownerId, 'thread', input.threadId)], async tx => {
+      await this.assertActiveThread(ownerId, input.threadId, tx)
       const timestamp = now()
       const { id, threadId, ...changes } = input
       return tx.insertInto('publications').values({ ...input, ownerId, createdAt: timestamp, updatedAt: timestamp })

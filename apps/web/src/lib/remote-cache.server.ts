@@ -116,7 +116,7 @@ export class RemoteCache {
     if (!await overOwner() && !await overGlobal()) return
     const candidates = (await this.store.listRemoteStories(this.root)).sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
     const evict = async (story: typeof candidates[number]) => {
-      if (story.repoPath === protectedPath || !/^[a-zA-Z0-9_-]+$/.test(story.ownerId) || !/^[a-zA-Z0-9_-]+$/.test(story.id)) return
+      if (story.repositoryArchivedAt || story.repoPath === protectedPath || !/^[a-zA-Z0-9_-]+$/.test(story.ownerId) || !/^[a-zA-Z0-9_-]+$/.test(story.id)) return
       // Retained worktrees (even archived ones) are durable user history.
       for (const sibling of await this.store.repositoryStories(story.ownerId, story.repositoryId)) {
         if ((await this.store.listThreads(story.ownerId, sibling.id, true)).length || sibling.initializationSha) return
