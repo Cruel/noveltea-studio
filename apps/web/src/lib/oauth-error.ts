@@ -1,5 +1,5 @@
 const callbackErrors: Record<string, string> = {
-  account_not_linked: 'This email is already in use. Sign in with your existing provider first, then link this account in Connected Git Accounts.',
+  account_not_linked: 'This email is already in use. Sign in with your existing provider first, then link this account in Settings → Login methods.',
   social_account_already_linked: 'This Git hosting identity is already linked to another Studio user.',
   access_denied: 'Authorization was cancelled or denied by the provider.',
   oauth_provider_not_found: 'This sign-in provider is not configured on Studio.',
@@ -13,5 +13,5 @@ export function oauthErrorMessage(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
   const code = raw.toLowerCase().replace(/[^a-z0-9_]/g, '')
   if (!code) return null
-  return callbackErrors[code] ?? 'Provider authorization did not complete (' + code.slice(0, 48) + '). Try again.'
+  return callbackErrors[code] ?? 'Provider authorization did not complete. Try again.'
 }

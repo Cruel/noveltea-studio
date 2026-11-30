@@ -24,7 +24,7 @@ function setup(hosts: GitProvider[], local = false) {
   const requests: CreateStoryRequest[] = []
   const loaded: GitProvider[] = []
   const client = new QueryClient({ defaultOptions: { queries: { gcTime: 0 } } })
-  render(<QueryClientProvider client={client}><NewStoryForm local={local} hosts={hosts} busy={false}
+  render(<QueryClientProvider client={client}><NewStoryForm local={local} hosts={hosts} connections={hosts.map(provider => ({ id: provider + '-connection', provider, providerAccountId: provider, displayIdentity: provider, authorizationSource: 'independent', state: 'connected', loginAccountId: null }))} busy={false}
     loadRepositories={async host => { loaded.push(host); return [{ id: '10', fullName: host + '/story', defaultBranch: 'main' }] }}
     onCreate={request => requests.push(request)} onCancel={() => {}} /></QueryClientProvider>)
   return { user, requests, loaded }
@@ -56,7 +56,7 @@ test('remote creation switches hosts, resets repository selection and submits th
   await user.type(subdir, 'nested/story')
   await user.click(screen.getByRole('button', { name: 'Create' }))
   await waitFor(() => assert.equal(requests.length, 1))
-  assert.deepEqual(requests, [{ title: 'Connected Story', sourceKind: 'gitlab', remoteRepoId: '10', storySubdir: 'nested/story' }])
+  assert.deepEqual(requests, [{ title: 'Connected Story', sourceKind: 'gitlab', remoteRepoId: '10', connectionId: 'gitlab-connection', storySubdir: 'nested/story' }])
   assert.deepEqual(loaded, ['github', 'gitlab'])
 })
 test('local mode offers local and managed Stories without remote hosts', async () => {
@@ -67,4 +67,26 @@ test('local mode offers local and managed Stories without remote hosts', async (
   await user.type(screen.getByLabelText('Absolute repository path'), '/repo')
   await user.click(screen.getByRole('button', { name: 'Create' }))
   assert.deepEqual(requests, [{ title: 'Local Story', sourceKind: 'local', repoPath: '/repo', storySubdir: '' }])
+})
+
+test('multiple identities of the same provider require selection before repository discovery', async () => {
+  const user = userEvent.setup()
+  const client = new QueryClient({ defaultOptions: { queries: { gcTime: 0 } } })
+  const requests: CreateStoryRequest[] = []
+  const loaded: string[] = []
+  render(<QueryClientProvider client={client}><NewStoryForm local={false} hosts={['github']} busy={false}
+    connections={['work', 'personal'].map(id => ({ id, provider: 'github', providerAccountId: id, displayIdentity: id, authorizationSource: 'independent', state: 'connected', loginAccountId: null }))}
+    loadRepositories={async (_, id) => { loaded.push(id); return [{ id: '10', fullName: 'org/repo', defaultBranch: 'main' }] }}
+    onCreate={request => requests.push(request)} onCancel={() => {}} /></QueryClientProvider>)
+  await user.type(screen.getByLabelText('Title'), 'Remote')
+  await user.click(screen.getByRole('radio', { name: 'GitHub' }))
+  assert.deepEqual(loaded, [])
+  assert.equal(screen.queryByRole('combobox', { name: 'Repository' }), null)
+  await user.click(screen.getByRole('combobox', { name: 'Git identity' }))
+  await user.click(await screen.findByRole('option', { name: 'work' }))
+  await user.click(await screen.findByRole('combobox', { name: 'Repository' }))
+  await user.click(await screen.findByRole('option', { name: 'org/repo' }))
+  await user.click(screen.getByRole('button', { name: 'Create' }))
+  assert.deepEqual(loaded, ['work'])
+  assert.deepEqual(requests, [{ title: 'Remote', sourceKind: 'github', connectionId: 'work', remoteRepoId: '10', storySubdir: 'story' }])
 })

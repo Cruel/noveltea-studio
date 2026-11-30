@@ -51,12 +51,6 @@ export class StudioStore {
     return (await catalog(this.db.read).where('stories.ownerId', '=', ownerId).where('stories.archivedAt', 'is', null).where('repositories.archivedAt', 'is', null).orderBy('stories.createdAt').orderBy('stories.id').execute()).map(row => projectStory(row, workspace))
   }
 
-  async gitAccountId(ownerId: string, providerId: string) {
-    const account = await this.db.read.selectFrom('accounts').select('id').where('userId', '=', ownerId)
-      .where('providerId', '=', providerId).orderBy('createdAt').orderBy('id').executeTakeFirst()
-    return account?.id
-  }
-
   async gitConnection(ownerId: string, provider: string, id?: string) {
     let query = this.db.read.selectFrom('gitConnections').selectAll().where('ownerId', '=', ownerId)
       .where('provider', '=', provider).where('state', '=', 'connected')

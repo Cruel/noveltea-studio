@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { LoginView, ConnectedAccountsView } from '../src/components/auth-views'
+import { LoginView } from '../src/components/auth-views'
+import { LoginMethodsView, GitConnectionsView } from '../src/components/git-authorization-settings'
+import type { GitAuthorizationView } from '../src/lib/git-connections'
 import { oauthErrorMessage } from '../src/lib/oauth-error'
 
 test('Login only renders enabled providers', () => {
@@ -10,20 +12,30 @@ test('Login only renders enabled providers', () => {
   assert.doesNotMatch(html, /GitLab/)
   assert.match(html, /data-slot="card"/)
 })
-test('Connected Git Accounts renders linked and available enabled providers', () => {
-  const props = { providers: ['github', 'gitlab'] as const, accounts: [{ providerId: 'github', accountId: '123' }] }
-  const html = renderToStaticMarkup(<ConnectedAccountsView providers={[...props.providers]} accounts={props.accounts} />)
-  assert.match(html, /Connected/)
-  assert.doesNotMatch(html, /Sign out/, "Sign out belongs only in the shared account menu")
-  assert.match(html, /Connect GitLab/)
-  assert.doesNotMatch(html, /Connect GitHub/)
-  assert.doesNotMatch(renderToStaticMarkup(<ConnectedAccountsView providers={['github']} accounts={props.accounts} />), /GitLab/)
-})
-test('Login and Connected Accounts render safe alerts for OAuth callback errors', () => {
+test('Login and Settings callback errors are safe', () => {
   const loginHtml = renderToStaticMarkup(<LoginView providers={['github']} callbackError="account_not_linked" />)
   assert.match(loginHtml, /already in use/)
-  const accountsHtml = renderToStaticMarkup(<ConnectedAccountsView providers={['github', 'gitlab']} accounts={[]} callbackError="social_account_already_linked" />)
-  assert.match(accountsHtml, /already linked to another Studio user/)
+  assert.match(oauthErrorMessage('social_account_already_linked') ?? '', /already linked to another Studio user/)
   const sanitized = oauthErrorMessage('<script>alert(1)</script>')
   assert.ok(sanitized && !sanitized.includes('<script>'))
+})
+
+test('separate login and Git views render exact identities and protect the final login', () => {
+  const view: GitAuthorizationView = {
+    loginMethods: [{ id: 'login', provider: 'github', providerAccountId: '42', connectionId: 'work' }],
+    connections: [
+      { id: 'work', provider: 'github', providerAccountId: '42', displayIdentity: 'work', authorizationSource: 'login', state: 'connected', loginAccountId: 'login' },
+      { id: 'personal', provider: 'github', providerAccountId: '43', displayIdentity: 'personal', authorizationSource: 'independent', state: 'disconnected', loginAccountId: null },
+    ], repositories: [], loginProviders: ['github'], independentProviders: ['github'],
+  }
+  const props = { view, busy: false, onAction: () => {}, onLink: () => {} }
+  const login = renderToStaticMarkup(<LoginMethodsView {...props} />)
+  assert.match(login, /At least one login method must remain/)
+  assert.match(login, /Independently authorize the same identity/)
+  assert.doesNotMatch(login, /personal/)
+  const git = renderToStaticMarkup(<GitConnectionsView {...props} />)
+  assert.match(git, /work \(42\)/)
+  assert.match(git, /personal \(43\)/)
+  assert.match(git, /Reconnect same identity/)
+  assert.match(git, /Authorize independently/)
 })

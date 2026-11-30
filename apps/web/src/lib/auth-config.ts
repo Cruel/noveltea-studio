@@ -107,7 +107,7 @@ export function readAgentRpcConfig(env: NodeJS.ProcessEnv = process.env) {
 }
 export function readAgentWorkerConfig(env: NodeJS.ProcessEnv = process.env) {
   if (env.STUDIO_AUTH_MODE !== 'oauth') throw new Error('agent-worker requires OAuth mode')
-  for (const name of ['BETTER_AUTH_SECRET', 'GITHUB_CLIENT_SECRET', 'GITLAB_CLIENT_SECRET', 'GITHUB_CLIENT_ID', 'GITLAB_CLIENT_ID', 'NT_AGENT_RPC_URL'])
+  for (const name of ['BETTER_AUTH_SECRET', 'GITHUB_CLIENT_SECRET', 'GITLAB_CLIENT_SECRET', 'GITHUB_CLIENT_ID', 'GITLAB_CLIENT_ID', 'NT_AGENT_RPC_URL', 'NT_GIT_CREDENTIAL_KEY', 'GITHUB_GIT_OAUTH_CLIENT_ID', 'GITHUB_GIT_OAUTH_CLIENT_SECRET', 'GITLAB_GIT_OAUTH_CLIENT_ID', 'GITLAB_GIT_OAUTH_CLIENT_SECRET'])
     if (env[name]) throw new Error('agent-worker must not hold ' + name)
   requirePiKey(env)
   const token = rpcToken(env)

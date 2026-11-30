@@ -68,7 +68,7 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
   const b = await user('author-b')
   // A linked account with no usable token must fail locally, without contacting
   // GitHub, and the production browser must offer a reconnect path.
-  await ctx.internalAdapter.createAccount({ userId: a.id, providerId: 'github', accountId: 'expired-test-account' })
+  const loginAccount = await ctx.internalAdapter.createAccount({ userId: a.id, providerId: 'github', accountId: 'expired-test-account' })
   const repos = new StoryRepoManager(store, dataDir, 'oauth', undefined, { workspaceDir: dataDir + '-git' })
   const story = await repos.createStory(a.id, { sourceKind: 'managed', title: 'Private Story A' })
   const [thread] = await store.listThreads(a.id, story.id)
@@ -78,6 +78,8 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
     PATH: process.env.PATH, HOME: dir, PORT: String(port), HOST: '127.0.0.1', STUDIO_DATA_DIR: dataDir,
     STUDIO_AUTH_MODE: 'oauth', PI_OFFLINE: '1', BETTER_AUTH_URL: base, BETTER_AUTH_SECRET: config.secret,
     GITHUB_CLIENT_ID: 'test-id', GITHUB_CLIENT_SECRET: 'test-secret', NT_PI_CREDENTIAL_KEY: Buffer.alloc(32, 1).toString('base64'),
+    GITHUB_GIT_OAUTH_CLIENT_ID: 'fixture-independent', GITHUB_GIT_OAUTH_CLIENT_SECRET: 'fixture-private-secret',
+    NT_GIT_CREDENTIAL_KEY: Buffer.alloc(32, 2).toString('base64'),
   }, stdio: ['ignore', 'pipe', 'pipe'] })
   let logs = ''
   server.stdout.on('data', chunk => { logs += chunk })
@@ -99,6 +101,31 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
         headers: { origin: base, 'content-type': 'application/json' }, body: '{}' })).status, 404)
     }
     assert.equal((await request('/api/auth/callback/gitlab?code=test&state=test')).status, 404)
+    const git = '/api/git-authorization'
+    const gitAction = (cookie: string, action: object, origin = base) => request(git, cookie, {
+      method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify(action),
+    })
+    assert.equal((await request(git)).status, 401)
+    assert.equal((await request('/settings')).headers.get('location'), '/login')
+    assert.equal((await gitAction(a.cookie, { action: 'authorize', provider: 'github' }, 'https://evil.example')).status, 403)
+    assert.equal((await gitAction(b.cookie, { action: 'use-login', accountId: loginAccount.id })).status, 404)
+    assert.equal((await gitAction(a.cookie, { action: 'remove-login', accountId: loginAccount.id })).status, 409)
+    assert.equal((await request('/api/auth/unlink-account', a.cookie, { method: 'POST', headers: { origin: base, 'content-type': 'application/json' }, body: JSON.stringify({ accountId: loginAccount.id }) })).status, 404)
+    const start = await gitAction(a.cookie, { action: 'authorize', provider: 'github' })
+    assert.equal(start.status, 200)
+    const authorization = new URL((await start.json()).url)
+    assert.equal(authorization.origin, 'https://github.com')
+    assert.equal(authorization.searchParams.get('client_id'), 'fixture-independent')
+    assert.equal(authorization.searchParams.get('code_challenge_method'), 'S256')
+    assert.equal(authorization.searchParams.get('redirect_uri'), base + '/api/git-authorization/callback/github')
+    assert.ok(!authorization.href.includes('fixture-private-secret'))
+    const callback = git + '/callback/github?error=access_denied&state=' + authorization.searchParams.get('state')
+    assert.equal((await request(callback)).status, 401)
+    assert.equal((await request(callback, b.cookie)).headers.get('location'), '/settings?section=git&gitResult=failed')
+    assert.equal((await request(callback, a.cookie)).headers.get('location'), '/settings?section=git&gitResult=failed')
+    assert.equal((await request(callback, a.cookie)).headers.get('location'), '/settings?section=git&gitResult=failed')
+    assert.deepEqual((await (await request(git, b.cookie)).json()).connections, [])
+    assert.deepEqual((await (await request(git, a.cookie)).json()).connections, [])
     const pi = '/api/pi-credentials'
     const credentialAction = (cookie: string, action: object, origin = base) => request(pi, cookie, {
       method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify(action),
@@ -193,20 +220,21 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
       assert.ok([403, 404].includes(response.status), 'Cross-tenant RPC returned ' + response.status + ': ' + req.method() + ' ' + req.url() + ' ' + (await response.text()).slice(0, 1200))
     }
     await page.getByRole('button', { name: 'New Story', exact: true }).click()
-    const conflict = page.waitForResponse(response => response.url().includes('/_serverFn/') && response.status() === 409)
-    await page.getByRole('radio', { name: 'GitHub', exact: true }).click()
-    await conflict
-    await page.getByText('Unable to load repositories. Reconnect your Git account if needed.').waitFor()
+    assert.equal(await page.getByRole('radio', { name: 'GitHub', exact: true }).count(), 0, 'Login alone is not Git authorization')
     await page.getByRole('button', { name: 'Cancel', exact: true }).click()
     // Account navigation must keep the document alive (client-side routing).
     await page.evaluate(() => { document.documentElement.dataset.accountNavigation = 'same-document' })
     await page.getByRole('button', { name: 'Account', exact: true }).click()
-    await page.getByRole('menuitem', { name: 'Connected Git Accounts' }).click()
-    await page.waitForURL(base + '/accounts')
+    await page.getByRole('menuitem', { name: 'Settings' }).click()
+    await page.waitForURL(base + '/settings')
     assert.equal(await page.locator('html').getAttribute('data-account-navigation'), 'same-document')
-    await page.getByText('Connected Git Accounts', { exact: true }).waitFor()
-    assert.equal(await page.getByRole('button', { name: 'Connect GitLab' }).count(), 0)
-    await page.getByRole('button', { name: 'Reconnect GitHub' }).waitFor()
+    await page.getByRole('tab', { name: 'Login methods' }).click()
+    await page.getByRole('button', { name: 'Link GitHub login' }).waitFor()
+    assert.equal(await page.getByRole('button', { name: 'Link GitLab login' }).count(), 0)
+    await page.getByRole('tab', { name: 'Git connections' }).click()
+    await page.getByRole('button', { name: 'Use login for Git' }).click()
+    await page.getByText('Reauthorization required', { exact: true }).waitFor()
+    await page.getByRole('tab', { name: 'Model connections' }).waitFor()
     await page.getByRole('link', { name: 'NovelTea Studio home' }).waitFor()
     assert.equal(await page.getByRole('button', { name: 'Sign out', exact: true }).count(), 0)
     const account = page.getByRole('button', { name: 'Account', exact: true })
@@ -216,11 +244,7 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
     await page.getByText('author-a@example.test', { exact: true }).waitFor()
     await page.keyboard.press('Escape')
     await page.getByRole('menu').waitFor({ state: 'hidden' })
-    await openGeneralSettings(page)
-    await page.getByRole('dialog', { name: 'Settings', exact: true }).waitFor()
-    await page.keyboard.press('Escape')
-    await page.getByRole('dialog', { name: 'Settings', exact: true }).waitFor({ state: 'hidden' })
-    await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Account')
+    await page.getByRole('main', { name: 'Settings', exact: true }).waitFor()
     await page.getByRole('link', { name: 'NovelTea Studio home' }).click()
     await page.waitForURL(base + '/')
     await page.getByRole('button', { name: 'Private Story A' }).waitFor()

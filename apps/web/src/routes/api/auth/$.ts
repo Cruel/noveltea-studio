@@ -1,9 +1,9 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { studioServices } from '../../../lib/studio.server'
-import { authError, checkOrigin } from '../../../lib/session.server'
+import { authError, checkOrigin, StudioClientError } from '../../../lib/session.server'
 
 async function handle({ request }: { request: Request }) {
-  const { config, auth } = await studioServices()
+  const { config, auth, gitAuthorization } = await studioServices()
   if (config.mode !== 'oauth' || !auth) return authError(404, 'Authentication unavailable')
   const path = new URL(request.url).pathname
   // The browser only needs session and OAuth flows. Provider tokens remain
@@ -17,11 +17,18 @@ async function handle({ request }: { request: Request }) {
     try { checkOrigin(config, request) } catch (error) { if (error instanceof Response) return error; throw error }
     if (path.endsWith('/sign-in/social') || path.endsWith('/link-social')) {
       const input = await request.clone().json().catch(() => null)
-      if (!input || typeof input.provider !== 'string' || !Object.hasOwn(config.providers, input.provider))
+      if (!input || input.idToken || typeof input.provider !== 'string' || !Object.hasOwn(config.providers, input.provider))
         return authError(404, 'Provider disabled')
     }
   }
-  return auth.handler(request)
+  try {
+    if (gitAuthorization && (callback || path.endsWith('/link-social') || path.endsWith('/sign-in/social')))
+      return await gitAuthorization.authority.run(() => auth.handler(request))
+    return await auth.handler(request)
+  } catch (error) {
+    if (error instanceof StudioClientError) return authError(error.status, error.message)
+    throw error
+  }
 }
 
 export const Route = createFileRoute('/api/auth/$')({ server: { handlers: { GET: handle, POST: handle } } })

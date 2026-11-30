@@ -7,8 +7,7 @@ import { join } from 'node:path'
 import { openCurrentTestDatabase as openMigratedDatabase, seedGitConnections } from './current-schema-fixture'
 import { StudioStore } from '../src/db/studio-store'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
-import { GitHosting, repositoryToken } from '../src/lib/git-hosting.server'
-import type { StudioAuth } from '../src/lib/auth.server'
+import { GitHosting } from '../src/lib/git-hosting.server'
 import { EmbeddedTurnService } from '../src/lib/embedded-turn-service.server'
 import { SettingsService } from '../src/lib/settings.server'
 import { KyselySteeringStore } from '../src/db/steering-store'
@@ -79,20 +78,6 @@ test('GitHub App and GitLab discovery attach real remotes, pin the base per Thre
       assert.equal(await readFile(join(thread.worktreePath, 'story', 'record.md'), 'utf8'), kind)
     }
   } finally { await f.close() }
-})
-
-test('token refresh failure is a reconnect conflict without the token or provider exception', async () => {
-  const auth = { api: { getAccessToken: async () => { throw new Error('private-token') } } } as unknown as StudioAuth
-  try {
-    await repositoryToken(auth, { gitAccountId: async () => 'account-id' }, 'alice', 'github')
-    assert.fail('expected reconnect conflict')
-  } catch (error) {
-    assert.ok(error instanceof Response)
-    assert.equal(error.status, 409)
-    const body = await error.text()
-    assert.match(body, /Reconnect your GitHub account/)
-    assert.doesNotMatch(body, /private-token/)
-  }
 })
 
 test('remote quotas reject oversize and unsafe trees; managed Stories remain durable', async () => {

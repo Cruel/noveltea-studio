@@ -1,7 +1,7 @@
 import type { DraftReview } from './publication'
 import { readGitHostOptions, type AuthConfig, type GitProvider, type GitHostOptions } from './auth-config'
 import type { StudioStore } from '../db/studio-store'
-import type { StudioAuth } from './auth.server'
+import type { GitConnectionService } from './git-connections.server'
 import { authError } from './session.server'
 
 export type RemoteRepository = { id: string; fullName: string; defaultBranch: string }
@@ -14,18 +14,13 @@ export interface GitHostingProvider {
   createDraftReview(token: string, repo: RemoteRepository, branch: string, title: string): Promise<DraftReview>
 }
 type HostOptions = GitHostOptions & { reviewURL?: string }
-function reconnect(kind: GitProvider) {
-  return authError(409, 'Reconnect your ' + (kind === 'github' ? 'GitHub' : 'GitLab') + ' account.')
+export class GitHostAuthorizationError extends Response {
+  constructor(kind: GitProvider) {
+    super(JSON.stringify({ error: 'Reauthorize your ' + (kind === 'github' ? 'GitHub' : 'GitLab') + ' Git connection.' }),
+      { status: 409, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } })
+  }
 }
-export async function repositoryToken(auth: StudioAuth, store: Pick<StudioStore, 'gitAccountId'>, ownerId: string, kind: GitProvider) {
-  try {
-    const accountId = await store.gitAccountId(ownerId, kind)
-    if (!accountId) throw reconnect(kind)
-    const result = await auth.api.getAccessToken({ body: { userId: ownerId, accountId } })
-    if (!result.accessToken || (result.accessTokenExpiresAt && new Date(result.accessTokenExpiresAt).getTime() <= Date.now())) throw reconnect(kind)
-    return result.accessToken
-  } catch { throw reconnect(kind) }
-}
+function reconnect(kind: GitProvider) { return new GitHostAuthorizationError(kind) }
 type GitHubRepo = { id: number; full_name: string; default_branch: string; archived?: boolean; permissions?: { push?: boolean } }
 type Installation = { id: number; suspended_at?: string; permissions?: { contents?: string; pull_requests?: string } }
 type GitLabRepo = { id: number; path_with_namespace: string; default_branch: string; archived?: boolean; empty_repo?: boolean;
@@ -201,44 +196,56 @@ export class GitLabHostingProvider implements GitHostingProvider {
   }
 }
 export class GitHosting {
-  private readonly tokenRequests = new Map<string, Promise<string>>()
   constructor(private readonly providers: Partial<Record<GitProvider, GitHostingProvider>>,
-    private readonly tokenFor: (ownerId: string, kind: GitProvider, connectionId?: string) => Promise<string>) {}
+    private readonly tokenFor: (ownerId: string, kind: GitProvider, connectionId?: string) => Promise<string>,
+    private readonly connections?: GitConnectionService,
+    private readonly store?: StudioStore) {}
   get kinds() { return Object.keys(this.providers) as GitProvider[] }
-  async access(ownerId: string, kind: GitProvider, connectionId?: string) {
+  private async accessResolved(ownerId: string, kind: GitProvider, connectionId?: string) {
     const provider = this.providers[kind]
     if (!provider) throw authError(403, 'Git host is not enabled.')
-    const key = JSON.stringify([ownerId, kind, connectionId ?? null])
-    let pending = this.tokenRequests.get(key)
-    if (!pending) {
-      pending = this.tokenFor(ownerId, kind, connectionId).finally(() => this.tokenRequests.delete(key))
-      this.tokenRequests.set(key, pending)
-    }
-    return { provider, token: await pending }
+    if (!this.connections) return { provider, token: await this.tokenFor(ownerId, kind, connectionId), revision: undefined, connectionId }
+    const connection = await this.store!.gitConnection(ownerId, kind, connectionId)
+    if (!connection) throw authError(409, 'Select an authorized Git connection.')
+    const access = await this.connections.access(ownerId, connection.id)
+    return { provider, token: access.token, revision: access.revision, connectionId: connection.id }
   }
-  async list(ownerId: string, kind: GitProvider) {
-    const { provider, token } = await this.access(ownerId, kind)
-    return provider.listRepositories(token)
+  async access(ownerId: string, kind: GitProvider, connectionId?: string) {
+    const { provider, token } = await this.accessResolved(ownerId, kind, connectionId)
+    return { provider, token }
+  }
+  private async verified<T>(ownerId: string, access: Awaited<ReturnType<GitHosting['accessResolved']>>, run: () => Promise<T>) {
+    try {
+      const result = await run()
+      if (this.connections && access.connectionId && access.revision !== undefined) {
+        const current = await this.connections.intent(ownerId, access.connectionId)
+        if (current.state !== 'connected' || current.revision !== access.revision)
+          throw authError(409, 'Git connection changed. Retry the operation.')
+      }
+      return result
+    } catch (error) {
+      if (error instanceof GitHostAuthorizationError && this.connections && access.connectionId && access.revision !== undefined)
+        await this.connections.markReauthorize(ownerId, access.connectionId, access.revision)
+      throw error
+    }
+  }
+  async list(ownerId: string, kind: GitProvider, connectionId?: string) {
+    const access = await this.accessResolved(ownerId, kind, connectionId)
+    return this.verified(ownerId, access, () => access.provider.listRepositories(access.token))
   }
   async select(ownerId: string, kind: GitProvider, id: string, connectionId?: string) {
-    const { provider, token } = await this.access(ownerId, kind, connectionId)
-    const repo = await provider.getRepository(token, id)
-    if (!repo) throw authError(404, 'Repository is not accessible.')
-    return { repo, provider, token }
+    const access = await this.accessResolved(ownerId, kind, connectionId)
+    const repo = await this.verified(ownerId, access, () => access.provider.getRepository(access.token, id))
+    if (!repo || repo.id !== id) throw authError(404, 'Repository is not accessible.')
+    return { repo, provider: access.provider, token: access.token }
   }
 }
-export function createGitHosting(config: AuthConfig, store: StudioStore, auth?: StudioAuth) {
+export function createGitHosting(config: AuthConfig, store: StudioStore, connections?: GitConnectionService) {
+  if (config.mode === 'oauth' && !connections) throw new Error('Git authorization service required in OAuth mode')
   return new GitHosting(config.mode === 'oauth' ? {
-    ...(config.providers.github && { github: configuredGitProvider('github', config.gitHosts?.github ?? {}) }),
-    ...(config.providers.gitlab && { gitlab: configuredGitProvider('gitlab', config.gitHosts?.gitlab ?? {}) }),
-  } : {}, async (ownerId, kind, connectionId) => {
-    if (!auth) throw reconnect(kind)
-    const connection = await store.gitConnection(ownerId, kind, connectionId)
-    // #55 supplies the independent credential resolver. A login-backed
-    // connection always references the exact grant, never the first account.
-    if (!connection || connection.authorizationSource !== 'login' || !connection.loginAccountId) throw reconnect(kind)
-    return repositoryToken(auth, { gitAccountId: async () => connection.loginAccountId! }, ownerId, kind)
-  })
+    github: configuredGitProvider('github', config.gitHosts?.github ?? {}),
+    gitlab: configuredGitProvider('gitlab', config.gitHosts?.gitlab ?? {}),
+  } : {}, async (_ownerId, kind) => { throw reconnect(kind) }, connections, store)
 }
 
 /** Per-call credential envelope. Never stored in the application database or Git configuration. */

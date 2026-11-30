@@ -124,7 +124,14 @@ export function ThreadChat({ threadId, openDiff, onHighlight, onNavigate, graphA
   const query = useQuery({ queryKey, queryFn: async ({ signal }) => reconcileThreadFetch(threadId, await getThreadView(threadId, false, signal)),
     enabled: connection !== 'unauthorized', retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false })
   const [selectedMode, setMode] = useState<CreativeMode>()
-  const [prompt, setPrompt] = useState('')
+  // A dedicated Settings route unmounts the workspace. Retain unsent
+  // composer text in the session's in-memory query cache, never on disk.
+  const draftKey = ['thread-draft', threadId]
+  const [prompt, updatePrompt] = useState(() => client.getQueryData<string>(draftKey) ?? '')
+  function setPrompt(value: string) {
+    updatePrompt(value)
+    client.setQueryData(draftKey, value)
+  }
   useEffect(() => {
     return subscribeThreadEvents(threadId, {
       onSnapshot: (view, needsRefresh) => {

@@ -1,11 +1,11 @@
-import { betterAuth } from 'better-auth'
+import { betterAuth, APIError } from 'better-auth'
 import { tanstackStartCookies } from 'better-auth/tanstack-start'
 import { kyselyAdapter } from '@better-auth/kysely-adapter'
 import type { Kysely } from 'kysely'
 import type { StudioDb } from '../db/studio-db'
 import type { AuthConfig } from './auth-config'
 
-export function createStudioAuth(db: Kysely<StudioDb>, config: Extract<AuthConfig, { mode: 'oauth' }>) {
+export function createStudioAuth(db: Kysely<StudioDb>, config: Extract<AuthConfig, { mode: 'oauth' }>, permitsRemoval?: (account: { id: string; userId: string }) => boolean) {
   // The Studio schema deliberately stores dates as ISO TEXT and booleans as
   // INTEGER on both engines. The portable Kysely adapter encoding matches it.
   // Kysely migrations/typegen/parity, not Better Auth's schema migrator, own DDL.
@@ -29,6 +29,9 @@ export function createStudioAuth(db: Kysely<StudioDb>, config: Extract<AuthConfi
         trustedProviders: Object.keys(config.providers),
       },
     },
+    ...(permitsRemoval && { databaseHooks: { account: { delete: { before: async account => {
+      if (!permitsRemoval(account)) throw new APIError('FORBIDDEN', { message: 'Remove login methods through Studio Settings.' })
+    } } } } }),
     verification: { modelName: 'verifications' },
     advanced: {
       database: { validateSchema: false },

@@ -12,8 +12,11 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as AccountsRouteImport } from './routes/accounts'
 import { Route as LoginRouteImport } from './routes/login'
+import { Route as SettingsRouteImport } from './routes/settings'
+import { Route as ApiGitAuthorizationRouteImport } from './routes/api/git-authorization'
 import { Route as ApiPiCredentialsRouteImport } from './routes/api/pi-credentials'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
+import { Route as ApiGitAuthorizationCallbackProviderRouteImport } from './routes/api/git-authorization/callback/$provider'
 import { Route as ApiThreadsThreadIdEventsRouteImport } from './routes/api/threads/$threadId.events'
 import { Route as ApiThreadsThreadIdPublicationRouteImport } from './routes/api/threads/$threadId.publication'
 import { Route as ApiThreadsThreadIdTurnRouteImport } from './routes/api/threads/$threadId.turn'
@@ -33,6 +36,16 @@ const LoginRoute = LoginRouteImport.update({
   path: '/login',
   getParentRoute: () => rootRouteImport,
 } as any)
+const SettingsRoute = SettingsRouteImport.update({
+  id: '/settings',
+  path: '/settings',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiGitAuthorizationRoute = ApiGitAuthorizationRouteImport.update({
+  id: '/api/git-authorization',
+  path: '/api/git-authorization',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiPiCredentialsRoute = ApiPiCredentialsRouteImport.update({
   id: '/api/pi-credentials',
   path: '/api/pi-credentials',
@@ -43,6 +56,12 @@ const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   path: '/api/auth/$',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiGitAuthorizationCallbackProviderRoute =
+  ApiGitAuthorizationCallbackProviderRouteImport.update({
+    id: '/callback/$provider',
+    path: '/callback/$provider',
+    getParentRoute: () => ApiGitAuthorizationRoute,
+  } as any)
 const ApiThreadsThreadIdEventsRoute =
   ApiThreadsThreadIdEventsRouteImport.update({
     id: '/api/threads/$threadId/events',
@@ -65,8 +84,11 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/accounts': typeof AccountsRoute
   '/login': typeof LoginRoute
+  '/settings': typeof SettingsRoute
+  '/api/git-authorization': typeof ApiGitAuthorizationRouteWithChildren
   '/api/pi-credentials': typeof ApiPiCredentialsRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/git-authorization/callback/$provider': typeof ApiGitAuthorizationCallbackProviderRoute
   '/api/threads/$threadId/events': typeof ApiThreadsThreadIdEventsRoute
   '/api/threads/$threadId/publication': typeof ApiThreadsThreadIdPublicationRoute
   '/api/threads/$threadId/turn': typeof ApiThreadsThreadIdTurnRoute
@@ -75,8 +97,11 @@ export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/accounts': typeof AccountsRoute
   '/login': typeof LoginRoute
+  '/settings': typeof SettingsRoute
+  '/api/git-authorization': typeof ApiGitAuthorizationRouteWithChildren
   '/api/pi-credentials': typeof ApiPiCredentialsRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/git-authorization/callback/$provider': typeof ApiGitAuthorizationCallbackProviderRoute
   '/api/threads/$threadId/events': typeof ApiThreadsThreadIdEventsRoute
   '/api/threads/$threadId/publication': typeof ApiThreadsThreadIdPublicationRoute
   '/api/threads/$threadId/turn': typeof ApiThreadsThreadIdTurnRoute
@@ -86,8 +111,11 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/accounts': typeof AccountsRoute
   '/login': typeof LoginRoute
+  '/settings': typeof SettingsRoute
+  '/api/git-authorization': typeof ApiGitAuthorizationRouteWithChildren
   '/api/pi-credentials': typeof ApiPiCredentialsRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/git-authorization/callback/$provider': typeof ApiGitAuthorizationCallbackProviderRoute
   '/api/threads/$threadId/events': typeof ApiThreadsThreadIdEventsRoute
   '/api/threads/$threadId/publication': typeof ApiThreadsThreadIdPublicationRoute
   '/api/threads/$threadId/turn': typeof ApiThreadsThreadIdTurnRoute
@@ -98,8 +126,11 @@ export interface FileRouteTypes {
     | '/'
     | '/accounts'
     | '/login'
+    | '/settings'
+    | '/api/git-authorization'
     | '/api/pi-credentials'
     | '/api/auth/$'
+    | '/api/git-authorization/callback/$provider'
     | '/api/threads/$threadId/events'
     | '/api/threads/$threadId/publication'
     | '/api/threads/$threadId/turn'
@@ -108,8 +139,11 @@ export interface FileRouteTypes {
     | '/'
     | '/accounts'
     | '/login'
+    | '/settings'
+    | '/api/git-authorization'
     | '/api/pi-credentials'
     | '/api/auth/$'
+    | '/api/git-authorization/callback/$provider'
     | '/api/threads/$threadId/events'
     | '/api/threads/$threadId/publication'
     | '/api/threads/$threadId/turn'
@@ -118,8 +152,11 @@ export interface FileRouteTypes {
     | '/'
     | '/accounts'
     | '/login'
+    | '/settings'
+    | '/api/git-authorization'
     | '/api/pi-credentials'
     | '/api/auth/$'
+    | '/api/git-authorization/callback/$provider'
     | '/api/threads/$threadId/events'
     | '/api/threads/$threadId/publication'
     | '/api/threads/$threadId/turn'
@@ -129,6 +166,8 @@ export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AccountsRoute: typeof AccountsRoute
   LoginRoute: typeof LoginRoute
+  SettingsRoute: typeof SettingsRoute
+  ApiGitAuthorizationRoute: typeof ApiGitAuthorizationRouteWithChildren
   ApiPiCredentialsRoute: typeof ApiPiCredentialsRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiThreadsThreadIdEventsRoute: typeof ApiThreadsThreadIdEventsRoute
@@ -159,6 +198,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof LoginRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/settings': {
+      id: '/settings'
+      path: '/settings'
+      fullPath: '/settings'
+      preLoaderRoute: typeof SettingsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/git-authorization': {
+      id: '/api/git-authorization'
+      path: '/api/git-authorization'
+      fullPath: '/api/git-authorization'
+      preLoaderRoute: typeof ApiGitAuthorizationRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/pi-credentials': {
       id: '/api/pi-credentials'
       path: '/api/pi-credentials'
@@ -172,6 +225,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/api/auth/$'
       preLoaderRoute: typeof ApiAuthSplatRouteImport
       parentRoute: typeof rootRouteImport
+    }
+    '/api/git-authorization/callback/$provider': {
+      id: '/api/git-authorization/callback/$provider'
+      path: '/callback/$provider'
+      fullPath: '/api/git-authorization/callback/$provider'
+      preLoaderRoute: typeof ApiGitAuthorizationCallbackProviderRouteImport
+      parentRoute: typeof ApiGitAuthorizationRoute
     }
     '/api/threads/$threadId/events': {
       id: '/api/threads/$threadId/events'
@@ -197,10 +257,24 @@ declare module '@tanstack/react-router' {
   }
 }
 
+interface ApiGitAuthorizationRouteChildren {
+  ApiGitAuthorizationCallbackProviderRoute: typeof ApiGitAuthorizationCallbackProviderRoute
+}
+
+const ApiGitAuthorizationRouteChildren: ApiGitAuthorizationRouteChildren = {
+  ApiGitAuthorizationCallbackProviderRoute:
+    ApiGitAuthorizationCallbackProviderRoute,
+}
+
+const ApiGitAuthorizationRouteWithChildren =
+  ApiGitAuthorizationRoute._addFileChildren(ApiGitAuthorizationRouteChildren)
+
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AccountsRoute: AccountsRoute,
   LoginRoute: LoginRoute,
+  SettingsRoute: SettingsRoute,
+  ApiGitAuthorizationRoute: ApiGitAuthorizationRouteWithChildren,
   ApiPiCredentialsRoute: ApiPiCredentialsRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiThreadsThreadIdEventsRoute: ApiThreadsThreadIdEventsRoute,

@@ -1,11 +1,10 @@
-import { useRef, useState, type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Link } from '@tanstack/react-router'
 import { useQueryClient } from '@tanstack/react-query'
 import { Avatar } from '@base-ui/react/avatar'
 import { Menu } from '@base-ui/react/menu'
-import { BookOpen, LogOut, Settings, UserRound } from 'lucide-react'
+import { BookOpen, LogOut, Settings } from 'lucide-react'
 import { createAuthClient } from 'better-auth/react'
-import { SettingsOverlay } from './settings-panel'
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from './ui/dropdown-menu'
 
 const auth = createAuthClient()
@@ -15,8 +14,6 @@ export function StudioShell({ user, authMode, children }: {
   user: Identity; authMode: 'local' | 'oauth'; children: ReactNode
 }) {
   const queryClient = useQueryClient()
-  const trigger = useRef<HTMLButtonElement>(null)
-  const [settingsOpen, setSettingsOpen] = useState(false)
   const [signingOut, setSigningOut] = useState(false)
   const [error, setError] = useState('')
   const initials = user.name.trim().split(/\s+/).slice(0, 2).map(part => part.charAt(0)).join('').toUpperCase()
@@ -46,7 +43,7 @@ export function StudioShell({ user, authMode, children }: {
         <BookOpen className="size-5 shrink-0" aria-hidden="true" /><span className="truncate">NovelTea Studio</span>
       </Link>
       <DropdownMenu>
-        <DropdownMenuTrigger ref={trigger} aria-label="Account" disabled={signingOut}
+        <DropdownMenuTrigger aria-label="Account" disabled={signingOut}
           className="shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background">
           <Avatar.Root className="relative flex size-8 overflow-hidden rounded-full bg-muted text-muted-foreground">
             {authMode === 'oauth' && user.image && <Avatar.Image src={user.image} alt="" referrerPolicy="no-referrer" className="size-full object-cover" />}
@@ -59,9 +56,8 @@ export function StudioShell({ user, authMode, children }: {
             <p className="truncate text-xs text-muted-foreground" title={authMode === 'oauth' ? user.email : undefined}>{authMode === 'local' ? 'Local workspace' : user.email}</p>
           </div>
           <DropdownMenuSeparator />
-          <DropdownMenuItem onClick={() => setSettingsOpen(true)}><Settings />Settings</DropdownMenuItem>
+          <Menu.LinkItem render={<Link to="/settings" />} className="flex items-center gap-1.5 rounded-md px-1.5 py-1 text-sm outline-none focus:bg-accent"><Settings className="size-4" />Settings</Menu.LinkItem>
           {authMode === 'oauth' && <>
-            <Menu.LinkItem render={<Link to="/accounts" />} className="flex items-center gap-1.5 rounded-md px-1.5 py-1 text-sm outline-none focus:bg-accent"><UserRound className="size-4 shrink-0" />Connected Git Accounts</Menu.LinkItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" disabled={signingOut} onClick={() => void signOut()}><LogOut />Sign out</DropdownMenuItem>
           </>}
@@ -70,6 +66,5 @@ export function StudioShell({ user, authMode, children }: {
     </header>
     {error && <p role="alert" className="shrink-0 px-4 py-2 text-destructive">{error}</p>}
     {children}
-    <SettingsOverlay open={settingsOpen} authMode={authMode} trigger={trigger} onClose={() => setSettingsOpen(false)} />
   </div>
 }

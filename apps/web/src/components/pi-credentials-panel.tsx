@@ -35,7 +35,7 @@ export function PiCredentialsView({ view, busy, onAction }: {
     finally { if (action.action === 'save') setKey('') }
   }
   return <Card>
-    <CardHeader><CardTitle>Pi Credentials</CardTitle></CardHeader>
+    <CardHeader><CardTitle>Model connections</CardTitle></CardHeader>
     <CardContent className="flex flex-col gap-4">
       <p className="text-sm text-muted-foreground">Credentials are encrypted and scoped to your account. Testing a saved API key makes a small billable model request.</p>
       {view.connected.map(item => <div key={item.providerId} className="flex items-center gap-2 flex-wrap">
@@ -82,8 +82,8 @@ export function PiCredentialsPanel({ onChanged }: { onChanged: () => Promise<unk
   // Refresh once after a device login becomes connected, including a same-provider reconnect.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query.data?.oauth?.status, connected])
-  if (query.error) return <Alert variant="destructive"><AlertDescription>Unable to load Pi credentials.</AlertDescription></Alert>
-  if (!query.data) return <p>Loading Pi credentials…</p>
+  if (query.error) return <Alert variant="destructive"><AlertDescription>Unable to load model connections.</AlertDescription></Alert>
+  if (!query.data) return <p>Loading model connections…</p>
   return <PiCredentialsView view={query.data} busy={busy} onAction={async action => {
     setBusy(true)
     try {

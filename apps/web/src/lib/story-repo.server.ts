@@ -36,7 +36,7 @@ function title(value: string) {
 export type CreateStory = { title: string } & (
   { sourceKind: 'managed' } |
   { sourceKind: 'local'; repoPath: string; storySubdir?: string } |
-  { sourceKind: GitProvider; remoteRepoId: string; storySubdir: string }
+  { sourceKind: GitProvider; remoteRepoId: string; connectionId?: string; storySubdir: string }
 )
 
 export class StoryRepoManager {
@@ -248,6 +248,8 @@ export class StoryRepoManager {
     const existing = await this.store.findRepository(ownerId, { sourceKind: input.sourceKind, ...(remote ? { remoteRepoId: remote.remoteRepoId } : {}), repoPath: localPath })
     const repositoryId = existing?.id ?? randomUUID()
     if (existing?.archivedAt) throw authError(409, 'Repository is archived.')
+    if (existing && remote?.connectionId !== undefined && remote.connectionId !== existing.connectionId)
+      throw authError(409, 'Repository uses a different Git identity. Rebind it explicitly in Settings.')
     const repoPath = input.sourceKind === 'managed' ? this.managedRepo(ownerId, repositoryId)
       : input.sourceKind === 'local' ? localPath! : this.remotePath(ownerId, repositoryId)
     const storySubdir = input.sourceKind === 'managed' ? 'story' : input.sourceKind === 'local'
@@ -270,7 +272,7 @@ export class StoryRepoManager {
         await git(repoPath, '-c', 'user.name=NovelTea Studio', '-c', 'user.email=studio@local.invalid',
           '-c', 'commit.gpgsign=false', 'commit', '-m', 'Initialize Story')
       } else if (remote) {
-        const authorized = await assertRemoteAccess(access ?? await resolveRemoteAccess(this.hosting, this.store, ownerId, remote.sourceKind, remote.remoteRepoId, existing?.connectionId), this.store, ownerId, remote.sourceKind, remote.remoteRepoId, existing?.connectionId)
+        const authorized = await assertRemoteAccess(access ?? await resolveRemoteAccess(this.hosting, this.store, ownerId, remote.sourceKind, remote.remoteRepoId, existing ? existing.connectionId : remote.connectionId), this.store, ownerId, remote.sourceKind, remote.remoteRepoId, existing ? existing.connectionId : remote.connectionId)
         const { repo } = authorized
         Object.assign(story, { connectionId: authorized.connectionId, remoteRepoId: repo.id, remoteFullName: repo.fullName, defaultBranch: repo.defaultBranch })
         if (existing && await lstat(repoPath).then(() => true, () => false)) {

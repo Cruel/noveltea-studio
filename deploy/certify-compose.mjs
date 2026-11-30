@@ -34,6 +34,11 @@ const fixture = {
   NT_DOCKER_SOCKET: socket.slice(7),
   NT_AGENT_RPC_TOKEN: hex(),
   NT_PI_CREDENTIAL_KEY: randomBytes(32).toString('base64'),
+  NT_GIT_CREDENTIAL_KEY: randomBytes(32).toString('base64'),
+  GITHUB_GIT_OAUTH_CLIENT_ID: 'offline-independent-certification',
+  GITHUB_GIT_OAUTH_CLIENT_SECRET: hex(),
+  GITLAB_GIT_OAUTH_CLIENT_ID: '',
+  GITLAB_GIT_OAUTH_CLIENT_SECRET: '',
   BETTER_AUTH_URL: 'http://127.0.0.1:' + port,
   BETTER_AUTH_SECRET: hex(),
   GITHUB_CLIENT_ID: 'offline-certification',
@@ -71,6 +76,8 @@ function checkConfig(pg) {
     const permitted = name === 'web' ? names.slice(0, 3).concat('NT_AGENT_RPC_TOKEN')
       : name === 'agent' ? ['NT_AGENT_RPC_TOKEN', 'NT_PI_CREDENTIAL_KEY']
       : name === 'postgres' ? names.slice(5) : []
+    const independentNames = ['NT_GIT_CREDENTIAL_KEY', 'GITHUB_GIT_OAUTH_CLIENT_ID', 'GITHUB_GIT_OAUTH_CLIENT_SECRET', 'GITLAB_GIT_OAUTH_CLIENT_ID', 'GITLAB_GIT_OAUTH_CLIENT_SECRET']
+    for (const key of independentNames) assert.equal(key in (service.environment ?? {}), name === 'web', name + ': ' + key)
     for (const key of names) if (!permitted.includes(key)) assert.ok(!(key in (service.environment ?? {})), name + ' holds ' + key)
   }
   assert.ok(!services['sandbox-image'].profiles?.length, 'Sandbox must be included in ordinary Compose builds')

@@ -162,7 +162,7 @@ test('OAuth Settings tabs keep the Role profile draft and device login alive thr
     const roles = screen.getByRole('tab', { name: 'Role Profiles & Budgets' })
     assert.equal(roles.getAttribute('aria-selected'), 'true')
     await user.type(screen.getByLabelText('Tokens'), '42')
-    const credentials = screen.getByRole('tab', { name: 'Pi Credentials' })
+    const credentials = screen.getByRole('tab', { name: 'Model connections' })
     await user.click(credentials)
     await user.click(await screen.findByRole('button', { name: 'Connect subscription' }))
     await screen.findByText('ABCD')
@@ -184,7 +184,7 @@ test('local Settings opens on Role Profiles & Budgets and supports keyboard navi
   </WorkspaceSettingsTabs>)
   const roles = screen.getByRole('tab', { name: 'Role Profiles & Budgets' })
   assert.equal(roles.getAttribute('aria-selected'), 'true')
-  assert.equal(screen.queryByRole('tab', { name: 'Pi Credentials' }), null)
+  assert.equal(screen.queryByRole('tab', { name: 'Model connections' }), null)
   const profile = within(screen.getByRole('group', { name: 'Plan & Review' }))
   const name = profile.getByLabelText('Profile name') as HTMLInputElement
   await user.clear(name)

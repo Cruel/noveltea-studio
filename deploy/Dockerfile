@@ -49,6 +49,7 @@ ENV NODE_ENV=production
 # modules and the locked tsx loader across the trusted targets.
 
 FROM runtime AS web
+RUN apt-get update && apt-get install -y --no-install-recommends util-linux && rm -rf /var/lib/apt/lists/*
 COPY --link --from=dependencies /app/ /app/
 COPY --link --from=server-files /app/ /app/
 COPY --link --from=web-build /app/apps/web/.output/ /app/apps/web/.output/

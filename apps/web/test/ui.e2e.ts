@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { spawn, execFileSync } from 'node:child_process'
 import { createHmac } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile, symlink } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createServer } from 'node:net'
@@ -289,8 +289,13 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
   const providerFor = (kind: 'github' | 'gitlab') => host.providers[kind]
   const worker = await workerFixture({ store, repos, turns, inspector: turns.inspector,
     publication: new PublicationService(store, repos, turns, hosting, providerFor), vault }, hosting, providerFor, db.verify)
+  // The web process needs flock for SQLite login coordination, but must not
+  // have Git or the native Story tooling on PATH.
+  const webBin = join(root, 'web-bin')
+  await mkdir(webBin)
+  await symlink(execFileSync('which', ['flock'], { encoding: 'utf8' }).trim(), join(webBin, 'flock'))
   const server = spawn(process.execPath, ['.output/server/index.mjs'], { env: {
-    PATH: '/nonexistent', HOME: root, HOST: '127.0.0.1', PORT: new URL(base).port, STUDIO_DATA_DIR: dataDir,
+    PATH: webBin, HOME: root, HOST: '127.0.0.1', PORT: new URL(base).port, STUDIO_DATA_DIR: dataDir,
     STUDIO_AUTH_MODE: 'oauth', BETTER_AUTH_URL: base, BETTER_AUTH_SECRET: config.secret,
     [provider.toUpperCase() + '_CLIENT_ID']: 'fixture', [provider.toUpperCase() + '_CLIENT_SECRET']: 'fixture',
     [provider.toUpperCase() + '_API_URL']: host.apiURL + (mobile ? '/api/v4' : ''), [provider.toUpperCase() + '_GIT_URL']: host.gitURL,
@@ -330,7 +335,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
         await page.locator(theme === 'dark' ? 'html.dark' : 'html:not(.dark)').waitFor()
         await overflow(page)
         if (state === 'empty') await auditContrast(page, 'split-' + device + '-' + theme)
-        if (['publish', 'credentials', 'accounts', 'login'].includes(state)) await auditScreenContrast(page, device + '-' + theme + '-' + state, ['publish', 'credentials'].includes(state))
+        if (['publish', 'credentials', 'accounts', 'login'].includes(state)) await auditScreenContrast(page, device + '-' + theme + '-' + state, state === 'publish')
         await page.screenshot({ animations: 'disabled', path: join(artifacts, 'split-' + device + '-' + theme + '-' + state + '.png') })
       }
       await page.emulateMedia({ colorScheme: 'dark' })
@@ -425,7 +430,15 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await page.getByText('Native validation passed', { exact: true }).waitFor()
     await graphWorkflow(page, capture, 'Mara watches the harbor.')
     await capture('explorer')
-    await historyWorkflow(page, host.firstSha, capture)
+    // Remote acquisition is shallow (#54). Only retained revisions can be
+    // inspected without fetching unavailable upstream history.
+    await inspectorTab('Diff')
+    await page.getByLabel('Diff revision').click()
+    await page.getByRole('option', { name: new RegExp('^' + committedSha.slice(0, 8)) }).click()
+    await page.getByText('+Mara watches the harbor.', { exact: true }).waitFor()
+    await page.getByLabel('Diff layout').click()
+    await page.getByRole('option', { name: 'Split', exact: true }).click()
+    await capture('split-diff')
     await inspectorTab('Outline')
     await chatTab()
     steps.push(dispatch('Change protected setting'), edit('creative-direction/harbor.md', 'Set on the harbor.', 'Set in the mountains.'), finish)
@@ -473,8 +486,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     }
     assert.equal(await composer.inputValue(), 'Unsent draft')
     await openGeneralSettings(page)
-    const settingsDialog = page.getByRole('dialog', { name: 'Settings', exact: true })
-    const settingsStreams = requests.filter(path => path.endsWith('/events')).length
+    const settingsDialog = page.getByRole('main', { name: 'Settings', exact: true })
     await settingsDialog.getByRole('tab', { name: 'Role Profiles & Budgets' }).waitFor()
     await capture('settings')
     await settingsDialog.getByRole('button', { name: 'Delete profile' }).first().click()
@@ -486,18 +498,21 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await openGeneralSettings(page)
     await settingsDialog.getByLabel('Model calls', { exact: true }).fill('100')
     await settingsDialog.getByRole('button', { name: 'Save settings' }).click()
+    await page.getByText('Settings saved.', { exact: true }).waitFor()
+    await page.getByRole('link', { name: 'Back to workspace' }).click()
     await settingsDialog.waitFor({ state: 'hidden' })
     await openGeneralSettings(page)
     await settingsDialog.getByLabel('Model calls', { exact: true }).fill('')
     await settingsDialog.getByRole('button', { name: 'Save settings' }).click()
+    await page.getByText('Settings saved.', { exact: true }).waitFor()
+    await page.getByRole('link', { name: 'Back to workspace' }).click()
     await settingsDialog.waitFor({ state: 'hidden' })
     await openGeneralSettings(page)
     const rolesTab = settingsDialog.getByRole('tab', { name: 'Role Profiles & Budgets' })
     await rolesTab.focus()
-    await rolesTab.press('ArrowRight')
-    await page.keyboard.press('Enter')
-    await settingsDialog.getByRole('tab', { name: 'Pi Credentials' }).waitFor()
-    assert.equal(await settingsDialog.getByRole('tab', { name: 'Pi Credentials' }).getAttribute('aria-selected'), 'true')
+    await settingsDialog.getByRole('tab', { name: 'Model connections' }).click()
+    await settingsDialog.getByRole('tab', { name: 'Model connections' }).waitFor()
+    assert.equal(await settingsDialog.getByRole('tab', { name: 'Model connections' }).getAttribute('aria-selected'), 'true')
     await settingsDialog.getByText('No connected providers.').waitFor()
     await capture('credentials')
     await settingsDialog.getByRole('tab', { name: 'Appearance' }).click()
@@ -506,10 +521,11 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await settingsDialog.getByRole('radio', { name: 'dark', exact: true }).click()
     await page.locator('html.dark').waitFor()
     await settingsDialog.getByRole('radio', { name: 'system', exact: true }).click()
-    await page.keyboard.press('Escape')
+    await page.getByRole('link', { name: 'Back to workspace' }).click()
     await settingsDialog.waitFor({ state: 'hidden' })
     assert.equal(await composer.inputValue(), 'Unsent draft')
     await page.getByText('Live', { exact: true }).waitFor()
+    const settingsStreams = requests.filter(path => path.endsWith('/events')).length
     await page.getByRole('button', { name: 'Thread settings' }).click()
     await page.getByRole('dialog', { name: 'Thread settings' }).getByRole('combobox', { name: 'Creative mode' }).waitFor()
     await capture('thread-settings')
@@ -660,7 +676,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await page.getByRole('button', { name: 'Archive Thread' }).click()
     await page.locator('.chat-header').getByText('Main', { exact: true }).waitFor()
     await page.goto(base + '/accounts?error=access_denied')
-    await page.getByText('Connected Git Accounts', { exact: true }).waitFor()
+    await page.getByRole('tab', { name: 'Git connections' }).waitFor()
     await page.getByRole('alert').waitFor()
     await capture('accounts')
     await context.clearCookies()
@@ -833,9 +849,8 @@ for (const mobile of [false, true]) {
       }
       assert.equal(await composer.inputValue(), 'Unsent local draft')
       const streams = () => requests.filter(path => path.endsWith('/events')).length
-      const settingsStreams = streams()
       await openGeneralSettings(page)
-      const settings = page.getByRole('dialog', { name: 'Settings', exact: true })
+      const settings = page.getByRole('main', { name: 'Settings', exact: true })
       // Real form validation failure and successful retry without losing chat or SSE.
       const profile = settings.getByLabel('Profile name').first()
       const originalName = await profile.inputValue()
@@ -846,12 +861,16 @@ for (const mobile of [false, true]) {
       await settings.getByLabel('Model calls', { exact: true }).fill('7')
       await capture('settings')
       await settings.getByRole('button', { name: 'Save settings' }).click()
+      await page.getByText('Settings saved.', { exact: true }).waitFor()
+      await page.getByRole('link', { name: 'Back to workspace' }).click()
       await settings.waitFor({ state: 'hidden' })
       assert.equal(await composer.inputValue(), 'Unsent local draft')
       await openGeneralSettings(page)
       assert.equal(await settings.getByLabel('Model calls', { exact: true }).inputValue(), '7')
-      await page.keyboard.press('Escape')
+      await page.getByRole('link', { name: 'Back to workspace' }).click()
       await settings.waitFor({ state: 'hidden' })
+      await page.getByText('Live', { exact: true }).waitFor()
+      const settingsStreams = streams()
       await page.getByRole('button', { name: 'Thread settings' }).click()
       const threadSettings = page.getByRole('dialog', { name: 'Thread settings' })
       await threadSettings.getByLabel('Tokens', { exact: true }).fill('1234')
@@ -871,6 +890,8 @@ for (const mobile of [false, true]) {
       await openGeneralSettings(page)
       await settings.getByLabel('Model calls', { exact: true }).fill('100')
       await settings.getByRole('button', { name: 'Save settings' }).click()
+      await page.getByText('Settings saved.', { exact: true }).waitFor()
+      await page.getByRole('link', { name: 'Back to workspace' }).click()
       await settings.waitFor({ state: 'hidden' })
       const author = page.getByRole('region', { name: 'Author interaction' })
       const settled = page.getByRole('region', { name: 'Settled Trace' })

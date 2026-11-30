@@ -12,7 +12,6 @@ import { Field, FieldLabel, FieldDescription, FieldSet, FieldLegend } from './ui
 import { Input } from './ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
-import { Dialog, DialogContent, DialogTitle } from './ui/dialog'
 import { Sheet, SheetContent, SheetTitle } from './ui/sheet'
 import { AppearanceSettings } from './appearance-settings'
 import { getSettings, getThreadSettings, saveSettings, saveThreadSettings } from '../lib/studio.functions'
@@ -211,61 +210,54 @@ export function ThreadSettingsForm({ initial, owner, catalog, onSave, onCancel }
   </form>
 }
 
-export function SettingsOverlay({ open, threadId, onClose, authMode, trigger }: {
-  open: boolean; threadId?: string; authMode?: 'local' | 'oauth'; onClose: () => void; trigger: RefObject<HTMLButtonElement | null>
+export function SettingsOverlay({ open, threadId, onClose, trigger }: {
+  open: boolean; threadId: string; onClose: () => void; trigger: RefObject<HTMLButtonElement | null>
 }) {
   const client = useQueryClient()
   const owner = useQuery({ queryKey: ['settings'], queryFn: () => getSettings(), staleTime: 0, enabled: open })
-  const thread = useQuery({ queryKey: ['thread-settings', threadId], queryFn: () => getThreadSettings({ data: threadId! }), enabled: open && !!threadId })
+  const thread = useQuery({ queryKey: ['thread-settings', threadId], queryFn: () => getThreadSettings({ data: threadId }), enabled: open })
   const save = useMutation({
-    mutationFn: async (value: OwnerSettings | ThreadSettings) => {
-      if (threadId) await saveThreadSettings({ data: { id: threadId, settings: value as ThreadSettings } })
-      else await saveSettings({ data: value as OwnerSettings })
-    },
+    mutationFn: (value: ThreadSettings) => saveThreadSettings({ data: { id: threadId, settings: value } }),
     onSuccess: async () => {
-      await client.invalidateQueries({ queryKey: threadId ? ['thread-settings', threadId] : ['settings'] })
-      if (threadId) {
-        await client.invalidateQueries({ queryKey: ['workspace'] })
-        await client.invalidateQueries({ queryKey: ['thread', threadId] })
-      }
+      await client.invalidateQueries({ queryKey: ['thread-settings', threadId] })
+      await client.invalidateQueries({ queryKey: ['workspace'] })
+      await client.invalidateQueries({ queryKey: ['thread', threadId] })
       onClose()
     },
   })
-  function dismiss(next: boolean) { if (!next && !save.isPending) onClose() }
-  const error = (!owner.data && owner.error) || (threadId && !thread.data && thread.error)
+  const error = (!owner.data && owner.error) || (!thread.data && thread.error)
   const form = error ? <Alert variant="destructive"><AlertDescription>{errorText(error)}</AlertDescription><Button onClick={onClose}>Close</Button></Alert>
-    : !owner.data || (threadId && !thread.data) ? <div className="grid gap-3"><PanelSkeleton label="Loading settings…" /><Button onClick={onClose}>Cancel</Button></div>
-    : threadId && thread.data
-      ? <ThreadSettingsForm key={threadId} initial={thread.data} owner={owner.data.settings} catalog={owner.data.catalog} onSave={save.mutateAsync} onCancel={onClose} />
-      : <OwnerSettingsForm initial={owner.data.settings} catalog={owner.data.catalog} onSave={save.mutateAsync} onCancel={onClose} onRefresh={async () => (await owner.refetch({ throwOnError: true })).data?.settings} />
-
-  if (threadId) return <Sheet open={open} onOpenChange={dismiss}>
+    : !owner.data || !thread.data ? <div className="grid gap-3"><PanelSkeleton label="Loading settings…" /><Button onClick={onClose}>Cancel</Button></div>
+    : <ThreadSettingsForm key={threadId} initial={thread.data} owner={owner.data.settings} catalog={owner.data.catalog} onSave={save.mutateAsync} onCancel={onClose} />
+  return <Sheet open={open} onOpenChange={next => { if (!next && !save.isPending) onClose() }}>
     <SheetContent side="right" closeLabel="Close Thread settings" finalFocus={trigger} className="w-[min(30rem,95vw)] gap-3">
       <SheetTitle>Thread settings</SheetTitle>
       <div className="min-h-0 flex-1 overflow-y-auto p-1">{open && form}</div>
     </SheetContent>
   </Sheet>
-
-  return <Dialog open={open} onOpenChange={dismiss}>
-    <DialogContent finalFocus={trigger} showCloseButton={!save.isPending} className="max-h-[90dvh] overflow-y-auto sm:max-w-3xl">
-      <DialogTitle>Settings</DialogTitle>
-      {open && <WorkspaceSettingsTabs authMode={authMode} onCredentialsChanged={async () => { await owner.refetch() }}>{form}</WorkspaceSettingsTabs>}
-    </DialogContent>
-  </Dialog>
 }
 
-/** Keep the draft and credential observer alive for the lifetime of the open Dialog. */
-export function WorkspaceSettingsTabs({ authMode, onCredentialsChanged, children }: {
+export type SettingsSection = 'roles' | 'credentials' | 'appearance' | 'login' | 'git'
+export function WorkspaceSettingsTabs({ authMode, onCredentialsChanged, children, login, git, section, onSectionChange }: {
   authMode?: 'local' | 'oauth'; onCredentialsChanged: () => Promise<unknown>; children: ReactNode
+  login?: ReactNode; git?: ReactNode; section?: SettingsSection; onSectionChange?: (section: SettingsSection) => void
 }) {
-  return <Tabs defaultValue="roles" className="min-w-0 flex-col">
-    <TabsList className={`grid h-auto! w-full min-w-0 shrink-0 ${authMode === 'oauth' ? 'grid-cols-3' : 'grid-cols-2'}`}>
+  return <Tabs {...(section ? { value: section } : { defaultValue: 'roles' })} onValueChange={value => onSectionChange?.(value as SettingsSection)} className="min-w-0 flex-col">
+    <TabsList className={`grid h-auto! w-full min-w-0 shrink-0 ${authMode === 'oauth' ? 'grid-cols-2 sm:grid-cols-5' : 'grid-cols-2'}`}>
       <TabsTrigger value="roles" className="h-auto! min-w-0 whitespace-normal">Role Profiles &amp; Budgets</TabsTrigger>
-      {authMode === 'oauth' && <TabsTrigger value="credentials" className="h-auto! min-w-0 whitespace-normal">Pi Credentials</TabsTrigger>}
+      {authMode === 'oauth' && <>
+        <TabsTrigger value="login" className="h-auto! min-w-0 whitespace-normal">Login methods</TabsTrigger>
+        <TabsTrigger value="git" className="h-auto! min-w-0 whitespace-normal">Git connections</TabsTrigger>
+        <TabsTrigger value="credentials" className="h-auto! min-w-0 whitespace-normal">Model connections</TabsTrigger>
+      </>}
       <TabsTrigger value="appearance" className="h-auto! min-w-0 whitespace-normal">Appearance</TabsTrigger>
     </TabsList>
     <TabsContent value="roles" keepMounted className="min-w-0 p-1">{children}</TabsContent>
-    {authMode === 'oauth' && <TabsContent value="credentials" keepMounted className="min-w-0 p-1"><PiCredentialsPanel onChanged={onCredentialsChanged} /></TabsContent>}
+    {authMode === 'oauth' && <>
+      <TabsContent value="login" className="min-w-0 p-1">{login}</TabsContent>
+      <TabsContent value="git" className="min-w-0 p-1">{git}</TabsContent>
+      <TabsContent value="credentials" keepMounted className="min-w-0 p-1"><PiCredentialsPanel onChanged={onCredentialsChanged} /></TabsContent>
+    </>}
     <TabsContent value="appearance" className="min-w-0 p-1"><AppearanceSettings /></TabsContent>
   </Tabs>
 }

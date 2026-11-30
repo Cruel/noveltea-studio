@@ -3,6 +3,7 @@ import { PanelSkeleton } from './ui/panel-skeleton'
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { GitProvider } from '../lib/auth-config'
+import type { GitConnectionView } from '../lib/git-connections'
 import type { RemoteRepository } from '../lib/git-hosting.server'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
@@ -33,7 +34,7 @@ export function RemoteRepositoryBrowser({ repositories, repositoryId, onReposito
 }) {
   return <div className="grid gap-2">
     <FieldTitle id="repository-label">Repository</FieldTitle>
-    {loading ? <PanelSkeleton label="Loading repositories…" /> : error ? <Alert variant="destructive"><AlertDescription>{error} <a href="/accounts">Connected Git Accounts</a></AlertDescription></Alert>
+    {loading ? <PanelSkeleton label="Loading repositories…" /> : error ? <Alert variant="destructive"><AlertDescription>{error} <a href="/settings?section=git">Git connections</a></AlertDescription></Alert>
       : repositories.length ? <Select items={repositories.map(repo => ({ value: repo.id, label: repo.fullName }))}
         value={repositoryId || null} onValueChange={id => { if (id !== null) onRepository(id) }}>
         <SelectTrigger className="w-full min-w-0" aria-labelledby="repository-label"><SelectValue placeholder="Choose a repository" /></SelectTrigger>
@@ -49,40 +50,50 @@ export function RemoteRepositoryBrowser({ repositories, repositoryId, onReposito
 export type CreateStoryRequest = { title: string } & (
   { sourceKind: 'managed' } |
   { sourceKind: 'local'; repoPath: string; storySubdir: string } |
-  { sourceKind: GitProvider; remoteRepoId: string; storySubdir: string }
+  { sourceKind: GitProvider; remoteRepoId: string; connectionId: string; storySubdir: string }
 )
 
-export function NewStoryForm({ local, hosts, loadRepositories, onCreate, onCancel, busy }: {
-  local: boolean; hosts: GitProvider[]; loadRepositories: (host: GitProvider) => Promise<RemoteRepository[]>
+export function NewStoryForm({ local, hosts, connections, loadRepositories, onCreate, onCancel, busy }: {
+  local: boolean; hosts: GitProvider[]; connections: GitConnectionView[]; loadRepositories: (host: GitProvider, connectionId: string) => Promise<RemoteRepository[]>
   onCreate: (request: CreateStoryRequest) => void; onCancel: () => void; busy: boolean
 }) {
   const [title, setTitle] = useState('')
   const [sourceKind, setSourceKind] = useState<StorySource>('managed')
   const [remoteRepoId, setRemoteRepoId] = useState('')
+  const [chosenConnection, setChosenConnection] = useState('')
   const [repoPath, setRepoPath] = useState('')
   const [storySubdir, setStorySubdir] = useState('')
   const remoteHost = sourceKind === 'github' || sourceKind === 'gitlab' ? sourceKind : undefined
+  const identities = connections.filter(c => c.provider === remoteHost && c.state === 'connected')
+  const connectionId = identities.length === 1 ? identities[0]!.id : identities.find(c => c.id === chosenConnection)?.id ?? ''
   const repositories = useQuery({
-    queryKey: ['remote-repositories', remoteHost],
-    queryFn: () => loadRepositories(remoteHost!),
-    enabled: !!remoteHost && hosts.includes(remoteHost),
+    queryKey: ['remote-repositories', remoteHost, connectionId],
+    queryFn: () => loadRepositories(remoteHost!, connectionId),
+    enabled: !!remoteHost && hosts.includes(remoteHost) && !!connectionId,
     retry: false,
   })
   function changeSource(source: StorySource) {
-    setSourceKind(source); setRemoteRepoId(''); setStorySubdir(source === 'github' || source === 'gitlab' ? 'story' : '')
+    setSourceKind(source); setRemoteRepoId(''); setChosenConnection(''); setStorySubdir(source === 'github' || source === 'gitlab' ? 'story' : '')
   }
   const ready = !!title.trim() && (sourceKind === 'managed' || (sourceKind === 'local' && local && !!repoPath.trim()) ||
-    (!!remoteHost && hosts.includes(remoteHost) && !!storySubdir.trim() && !!repositories.data?.some(r => r.id === remoteRepoId)))
+    (!!remoteHost && !!connectionId && hosts.includes(remoteHost) && !!storySubdir.trim() && !!repositories.data?.some(r => r.id === remoteRepoId)))
   return <Card size="sm"><CardContent><form className="grid gap-3" onSubmit={event => {
     event.preventDefault()
     if (!ready || busy) return
     onCreate(sourceKind === 'managed' ? { title, sourceKind }
-      : sourceKind === 'local' ? { title, sourceKind, repoPath, storySubdir } : { title, sourceKind, remoteRepoId, storySubdir })
+      : sourceKind === 'local' ? { title, sourceKind, repoPath, storySubdir } : { title, sourceKind, remoteRepoId, connectionId, storySubdir })
   }}>
     <StorySourcePicker value={sourceKind} local={local} hosts={hosts} onChange={changeSource} />
     <Field><FieldLabel htmlFor="new-story-title">Title</FieldLabel>
     <Input id="new-story-title" autoFocus required maxLength={200} value={title} onChange={e => setTitle(e.target.value)} /></Field>
-    {remoteHost && <RemoteRepositoryBrowser repositories={repositories.data ?? []} repositoryId={remoteRepoId}
+    {remoteHost && <Field><FieldLabel id="git-identity-label">Git identity</FieldLabel>
+      <Select value={connectionId || null} items={identities.map(c => ({ value: c.id, label: c.displayIdentity ?? 'Account ' + c.providerAccountId }))}
+        onValueChange={value => { setChosenConnection(value ?? ''); setRemoteRepoId('') }}>
+        <SelectTrigger aria-labelledby="git-identity-label"><SelectValue placeholder="Choose a Git identity" /></SelectTrigger>
+        <SelectContent>{identities.map(c => <SelectItem key={c.id} value={c.id}>{c.displayIdentity ?? 'Account ' + c.providerAccountId}</SelectItem>)}</SelectContent>
+      </Select>
+    </Field>}
+    {remoteHost && connectionId && <RemoteRepositoryBrowser repositories={repositories.data ?? []} repositoryId={remoteRepoId}
       onRepository={setRemoteRepoId} subdir={storySubdir} onSubdir={setStorySubdir} loading={repositories.isPending}
       error={repositories.error ? 'Unable to load repositories. Reconnect your Git account if needed.' : undefined} />}
     {sourceKind === 'local' && <>

@@ -126,8 +126,8 @@ export function StudioWorkspace() {
       <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg" showCloseButton={!busy}>
         <DialogTitle>{form === 'story' ? 'New Story' : form === 'thread' ? 'New Thread' : 'Rename Thread'}</DialogTitle>
         {actionError && <p className="error" role="alert">{actionError}</p>}
-          {form === 'story' && <NewStoryForm local={data?.authMode !== 'oauth'} hosts={data?.gitHosts ?? []}
-            loadRepositories={host => getRemoteRepositories({ data: host })} busy={busy} onCancel={() => setForm(null)}
+          {form === 'story' && <NewStoryForm local={data?.authMode !== 'oauth'} hosts={data?.gitHosts ?? []} connections={data?.gitConnections ?? []}
+            loadRepositories={(provider, connectionId) => getRemoteRepositories({ data: { provider, connectionId } })} busy={busy} onCancel={() => setForm(null)}
             onCreate={request => mutation.mutate(async () => {
               const result = await createStory({ data: request })
               setStoryId(result.id); setThreadId('')

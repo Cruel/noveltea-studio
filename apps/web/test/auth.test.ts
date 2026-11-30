@@ -21,7 +21,9 @@ import { openCurrentTestDatabase as openMigratedDatabase } from './current-schem
 import { StudioStore } from '../src/db/studio-store'
 import type { DatabaseOptions } from '../src/db/kysely-connection'
 import { withDisposablePostgres } from '../src/db/disposable-postgres'
-import { repositoryToken } from '../src/lib/git-hosting.server'
+import { GitAuthorizationService } from '../src/lib/git-authorization.server'
+import { IndependentGitOAuth } from '../src/lib/git-oauth.server'
+import { LoginAuthority } from '../src/lib/login-authority.server'
 import { createStudioAuth } from '../src/lib/auth.server'
 import { requireUser } from '../src/lib/session.server'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
@@ -137,23 +139,43 @@ test('OAuth callbacks link distinct provider emails only through explicit authen
     assert.equal(new URL(explicit.headers.get('location')!, config.baseURL).href, config.baseURL + '/')
     const accounts = await auth.api.listUserAccounts({ headers: new Headers({ cookie: sessionCookie }) })
     assert.deepEqual(accounts.map(account => account.providerId).sort(), ['github', 'gitlab'])
-    const store = new StudioStore(db.shared)
     const ownerId = session.user.id
-    assert.equal(await repositoryToken(auth, store, ownerId, 'github'), 'test-access')
-    const githubId = await store.gitAccountId(ownerId, 'github')
-    assert.ok(githubId)
+    const githubId = accounts.find(account => account.providerId === 'github')!.id
+    const authorizationConfig = { ...config, providers: { ...config.providers, gitlab: { clientId: 'gitlab-id', clientSecret: 'gitlab-secret' } } }
+    const authority = new LoginAuthority({ backend: 'sqlite', path: ':memory:' })
+    const service = new GitAuthorizationService(db.shared, authorizationConfig, auth, authority, new IndependentGitOAuth(authorizationConfig, {}), undefined)
+    const connection = await service.useLogin(ownerId, githubId)
+    assert.equal(await service.connections.token(ownerId, connection.id), 'test-access')
     await db.db.updateTable('accounts').set({ accessTokenExpiresAt: new Date(0).toISOString() }).where('id', '=', githubId).execute()
     const provider = ctx.socialProviders.find(p => p.id === 'github')!
+    let enter!: () => void
+    let release!: () => void
+    const entered = new Promise<void>(resolve => { enter = resolve })
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let rotations = 0
     provider.refreshAccessToken = async token => {
+      rotations++
       assert.equal(token, 'test-refresh')
+      enter()
+      await gate
       return { accessToken: 'rotated-access', refreshToken: 'rotated-refresh', accessTokenExpiresAt: new Date(Date.now() + 600000) }
     }
-    assert.equal(await repositoryToken(auth, store, ownerId, 'github'), 'rotated-access')
+    const pending = service.connections.token(ownerId, connection.id)
+    await entered
+    await assert.rejects(service.connections.token(ownerId, connection.id))
+    assert.equal(rotations, 1)
+    release()
+    assert.equal(await pending, 'rotated-access')
+    assert.equal(await service.connections.token(ownerId, connection.id), 'rotated-access')
     const stored = await db.db.selectFrom('accounts').selectAll().where('id', '=', githubId).executeTakeFirstOrThrow()
     assert.notEqual(stored.accessToken, 'rotated-access')
     assert.notEqual(stored.refreshToken, 'rotated-refresh')
     await db.db.updateTable('accounts').set({ accessTokenExpiresAt: new Date(0).toISOString() }).where('id', '=', githubId).execute()
     provider.refreshAccessToken = async () => { throw new Error('private-provider-error') }
-    await assert.rejects(repositoryToken(auth, store, ownerId, 'github'), error => error instanceof Response && error.status === 409)
+    await assert.rejects(service.connections.token(ownerId, connection.id), error =>
+      error instanceof Error && /Reauthorize/.test(error.message) && !error.message.includes('private-provider-error'))
+    assert.equal((await service.connections.get(ownerId, connection.id)).state, 'reauthorize')
+    await assert.rejects(service.connections.token(ownerId, connection.id))
+    await assert.rejects(service.useLogin(ownerId, githubId), /Renew the login/)
   } finally { await db.shared.close() }
 })

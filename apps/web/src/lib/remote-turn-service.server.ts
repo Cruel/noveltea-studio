@@ -130,8 +130,14 @@ export function remoteWorkerClients(rpc: AgentRpcClient, store: StudioStore, hos
     turns: new RemoteTurnService(rpc),
     repos: {
       async createStory(ownerId: string, input: CreateStory) {
-        const remote = input.sourceKind === 'github' || input.sourceKind === 'gitlab'
-          ? await resolveRemoteAccess(hosting, store, ownerId, input.sourceKind, input.remoteRepoId, (await store.findRepository(ownerId, input))?.connectionId) : null
+        let remote = null
+        if (input.sourceKind === 'github' || input.sourceKind === 'gitlab') {
+          const existing = await store.findRepository(ownerId, input)
+          if (existing && input.connectionId !== undefined && input.connectionId !== existing.connectionId)
+            throw authError(409, 'Repository uses a different Git identity. Rebind it explicitly in Settings.')
+          remote = await resolveRemoteAccess(hosting, store, ownerId, input.sourceKind, input.remoteRepoId,
+            existing ? existing.connectionId : input.connectionId)
+        }
         return rpc.call('createStory', ownerId, input, remote)
       },
       async createThread(ownerId: string, storyId: string, title: string) {
