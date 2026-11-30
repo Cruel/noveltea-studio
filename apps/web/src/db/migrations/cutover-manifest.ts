@@ -7,6 +7,8 @@ export interface CutoverManifest {
   /** The offline inventory supplied by the storage converter (#52).
    * The entire manifest, not just the catalog section, binds all three receipts. */
   inventory: unknown
+  /** Exact offline Pi relocation target digest, only when flat sessions exist. */
+  piLayoutSha256?: string
 }
 export function verifyManifestDigest(manifest: CutoverManifest, approvedSha256: string) {
   if (manifest.version !== 1 || manifest.catalog?.version !== 1 ||

@@ -32,3 +32,36 @@ test('Pi verifier resolves hashed logical identities and rejects a boundary from
     assert.throws(() => retainedHistory(catalog, data).observe(root, 'plannerSessionId', 'planner-one'), /ambiguous active Pi session/)
   } finally { await rm(data, { recursive: true, force: true }) }
 })
+
+test('offline Pi normalization preserves flat transcripts by exact logical identity and refuses ambiguity', async () => {
+  const { stagePiLayout, expectedPiLayout, verifyPiLayout } = await import('../src/db/maintenance/pi-layout')
+  const { readFile, stat } = await import('node:fs/promises')
+  const data = await mkdtemp(join(tmpdir(), 'studio-pi-layout-'))
+  const stage = join(data, 'stage')
+  const ownerId = 'owner', threadId = 'thread', id = 'fa5d4a7c-3c5a-4d71-9467-7d621231cbcf'
+  const relative = join('pi-sessions', ...[ownerId, threadId].map(piSessionPathSegment))
+  const base = join(data, relative)
+  const name = '2026-11-30T00-00-00_' + id + '.jsonl'
+  const bytes = JSON.stringify({ type: 'session', version: 3, id, cwd: base }) + '\n' +
+    JSON.stringify({ type: 'message', message: { content: 'Keep private bytes' } }) + '\n'
+  try {
+    await mkdir(base, { recursive: true }); await mkdir(stage)
+    await writeFile(join(base, name), bytes, { mode: 0o600 })
+    const expected = expectedPiLayout(data)
+    assert.ok(expected)
+    assert.equal(stagePiLayout(data, stage), expected)
+    verifyPiLayout(stage, expected)
+    const destination = join(stage, relative, piSessionPathSegment(id), name)
+    assert.equal(await readFile(destination, 'utf8'), bytes)
+    assert.equal((await stat(destination)).mode & 0o777, 0o600)
+    assert.equal(await readFile(join(base, name), 'utf8'), bytes)
+    const root = { ownerId, threadId, oldRoot: '/old/story', newRoot: '/new/story' }
+    const observer = retainedHistory({ evidence: { threads: [] } } as unknown as CatalogPlan, stage).observe
+    observer(root, 'writerSessionId', id)
+    assert.throws(() => observer(root, '__retained_state__', { plannerSessionId: id, plannerContext: { boundaryId: 'missing' } }), /does not belong/)
+    await writeFile(destination, bytes + '\n')
+    assert.throws(() => verifyPiLayout(stage, expected), /differs/)
+    await mkdir(join(base, piSessionPathSegment(id)))
+    assert.throws(() => expectedPiLayout(data), /ambiguous/)
+  } finally { await rm(data, { recursive: true, force: true }) }
+})

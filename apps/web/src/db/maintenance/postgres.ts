@@ -11,6 +11,7 @@ import { readApprovedCutoverManifest, readPreparedCutoverManifest, assertMatchin
 import { assertCheckpointGeneration } from '../storage-readiness'
 import { type BackupPaths, type PostgresBackupReceipt, captureFileBackup, verifyFileBackup, validateBackupPaths, assertCapacity, externalRootsForMaintenance } from './backup'
 import { stageOwnedStorage, stageLocalStorage, type OwnedStorageInventory } from './owned-storage'
+import { stagePiLayout } from './pi-layout'
 import { retainedHistory } from './retained-history'
 import { convertPostgresCheckpoints, type RetainedObserver } from './checkpoints'
 import { type StageEvidenceBase, readStageEvidence, activateGitStorage, restoreFileStores } from './activate'
@@ -87,6 +88,8 @@ export async function stagePostgresCutover(paths: BackupPaths, options: Postgres
   const { manifest, generation, journal } = await readApprovedCutoverManifest(paths.manifestPath, paths.journalPath)
   if (journal.phase !== 'BACKED_UP') fail('staging requires BACKED_UP')
   const inventory = manifest.inventory as OwnedStorageInventory
+  const piSha256 = stagePiLayout(paths.data, paths.dataStage)
+  if (piSha256 !== (manifest.piLayoutSha256 ?? null)) throw new Error('Maintenance Pi layout: differs from approved plan')
   const converted = await withAdmin(options, async admin => {
     await verifyBackupDatabase(admin, options, backup)
     if (manifestDigest(await digestDisabled(admin, options, backup.database)) !== backup.sourceSha256)
@@ -96,7 +99,7 @@ export async function stagePostgresCutover(paths: BackupPaths, options: Postgres
     maintenanceBoundary('stage:database-copy')
     try {
       if (manifestDigest(await digestPostgres(options, database)) !== backup.sourceSha256) fail('stage database differs from backup')
-      const history = retainedHistory(manifest.catalog, paths.data)
+      const history = retainedHistory(manifest.catalog, piSha256 ? paths.dataStage : paths.data)
       const legacy = openSchemaConnection<any>(databaseOptions(options, database))
       try { await history.sql(legacy.db) } finally { await legacy.shared.close() }
       await initializeCutoverSchema(databaseOptions(options, database), { ...paths, grantController: options.grantController })
@@ -110,9 +113,9 @@ export async function stagePostgresCutover(paths: BackupPaths, options: Postgres
   const locals = stageLocalStorage(roots, inventory)
   maintenanceBoundary('stage:git')
   await readBackup(paths, options, true)
-  execFileSync('sync', ['-f', paths.gitStage])
+  for (const root of [paths.dataStage, paths.gitStage]) execFileSync('sync', ['-f', root])
   const staged: PgStage = { version: 1, ...generation, ...converted, backupDatabase: backup.backupDatabase,
-    gitSha256: manifestDigest({ git, locals }), git, locals }
+    gitSha256: manifestDigest({ git, locals }), git, locals, piSha256 }
   const stageSha256 = await writeMaintenanceEvidence(join(paths.dataStage, 'stage-evidence.json'), staged, 0o600)
   maintenanceBoundary('stage:before-journal')
   await writeMaintenanceEvidence(paths.journalPath, { ...journal, stageSha256, phase: 'STAGED' }, 0o640, true)

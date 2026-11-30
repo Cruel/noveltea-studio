@@ -7,6 +7,7 @@ import type { Stories, Threads } from '../migrations/legacy-studio-db'
 import type { Selectable } from 'kysely'
 import type { BackupPaths } from './backup'
 import { repositoryIdentity } from './git-storage'
+import { expectedPiLayout } from './pi-layout'
 import { inventoryOwnedStorage } from './owned-storage'
 import { encryptionKey, unseal } from '../../lib/pi-credential-store.server'
 
@@ -57,5 +58,6 @@ export async function buildMaintenancePlan(db: Kysely<any>, paths: BackupPaths, 
     stories: storyEvidence, threads: threadEvidence, selectedAccounts: decisions.selectedAccounts,
   } })
   const inventory = inventoryOwnedStorage(catalog, { data: paths.data, workspace: paths.workspace, stage: paths.gitStage })
-  return { version: 1 as const, catalog, inventory }
+  const piLayoutSha256 = expectedPiLayout(paths.data)
+  return { version: 1 as const, catalog, inventory, ...(piLayoutSha256 ? { piLayoutSha256 } : {}) }
 }

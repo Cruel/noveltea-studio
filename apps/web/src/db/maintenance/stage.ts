@@ -4,6 +4,7 @@ import { existsSync, lstatSync, realpathSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import Database from 'better-sqlite3'
+import { stagePiLayout } from './pi-layout'
 import { retainedHistory } from './retained-history'
 import { openSchemaConnection } from '../kysely-connection'
 import { initializeCutoverSchema } from '../cutover-schema'
@@ -52,7 +53,9 @@ export async function stageApprovedSqliteCutover(paths: StagePaths) {
   const sourceAppSha256 = await backupSqliteFile(join(paths.data, 'studio.sqlite'), app)
   maintenanceBoundary('stage:database-copy')
   const sourceCheckpointSha256 = await backupSqliteFile(join(paths.data, 'checkpoints.sqlite'), checkpoints)
-  const history = retainedHistory(manifest.catalog, paths.data)
+  const piSha256 = stagePiLayout(paths.data, paths.dataStage)
+  if (piSha256 !== (manifest.piLayoutSha256 ?? null)) throw new Error('Maintenance Pi layout: differs from approved plan')
+  const history = retainedHistory(manifest.catalog, piSha256 ? paths.dataStage : paths.data)
   const legacy = openSchemaConnection<any>({ backend: 'sqlite', path: app })
   try { await history.sql(legacy.db) } finally { await legacy.shared.close() }
   const git = stageOwnedStorage(manifest.catalog, { data: paths.data, workspace: paths.workspace, stage: paths.gitStage }, inventory)
@@ -69,7 +72,7 @@ export async function stageApprovedSqliteCutover(paths: StagePaths) {
   const evidence = {
     version: 1, ...generation, sourceAppSha256, sourceCheckpointSha256,
     appSha256: await hashMaintenanceFile(app), checkpointSha256: await hashMaintenanceFile(checkpoints),
-    gitSha256: manifestDigest({ git, locals }), git, locals,
+    gitSha256: manifestDigest({ git, locals }), git, locals, piSha256,
   }
   for (const root of [paths.dataStage, paths.gitStage]) execFileSync('sync', ['-f', root])
   const stageSha256 = await writeMaintenanceEvidence(evidencePath, evidence, 0o600)

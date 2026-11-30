@@ -10,7 +10,7 @@ import { Pool } from 'pg'
 import { ModelRuntime } from '@earendil-works/pi-coding-agent'
 import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite'
 import { PostgresSaver } from '@langchain/langgraph-checkpoint-postgres'
-import { ACTIVE_NOVELTEA_SKILLS, StoryEngine, createPiRuntimeProvider } from '@noveltea/engine'
+import { ACTIVE_NOVELTEA_SKILLS, StoryEngine, createPiRuntimeProvider, piSessionPathSegment } from '@noveltea/engine'
 import { withDisposableState } from './migration-certification/disposable-state'
 import { gitHostFixture } from './git-host-fixture'
 import { GitConnectionService } from '../src/lib/git-connections.server'
@@ -125,6 +125,11 @@ for (const backend of ['sqlite', 'postgres'] as const) test('populated ' + backe
     assert.ok(before?.checkpointId)
     assert.ok(interruptedBefore?.checkpointId)
     assert.deepEqual(model.failures, [])
+    const legacySessionId = randomUUID()
+    const legacyDir = join(data, 'pi-sessions', ...[key.ownerId, key.threadId].map(piSessionPathSegment))
+    const legacyName = '2026-11-30T00-00-00_' + legacySessionId + '.jsonl'
+    const legacyBytes = JSON.stringify({ type: 'session', version: 3, id: legacySessionId, cwd: legacyDir }) + '\n'
+    await writeFile(join(legacyDir, legacyName), legacyBytes, { mode: 0o600 })
     await writeFile(config, JSON.stringify({ designRevision: '165291b', generationId, observedAt: now, paths: {
       data, workspace, dataStage: join(data, 'migrations', 'stage'), gitStage: join(workspace, '.cutover-stage'),
       backup: join(state.root, 'backup'), manifestPath: join(state.root, 'manifest.json'), journalPath, configuration: [config],
@@ -134,6 +139,7 @@ for (const backend of ['sqlite', 'postgres'] as const) test('populated ' + backe
     const digest = maintenance('prepare').match(/[a-f0-9]{64}$/)?.[0]
     assert.ok(digest)
     for (const command of ['stage', 'activate', 'verify', 'align-sparse']) maintenance(command, digest)
+    assert.equal(await readFile(join(legacyDir, piSessionPathSegment(legacySessionId), legacyName), 'utf8'), legacyBytes)
     const journal = await readMaintenanceJournal(journalPath)
     assert.ok(journal.steps.VERIFIED && journal.steps.SPARSE_ALIGNED)
     await assert.rejects(readCompleteGeneration(journalPath), /not COMPLETE/)

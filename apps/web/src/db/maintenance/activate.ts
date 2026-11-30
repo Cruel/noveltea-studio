@@ -12,6 +12,7 @@ import { assertCheckpointGeneration } from '../storage-readiness'
 import { hashMaintenanceFile, writeMaintenanceEvidence } from './evidence'
 import { activateRepositoryLinks, activateLocalWorktree, inventoryLocalWorktree, replaceLocalGitdir, fileManifest } from './git-storage'
 import { type OwnedStorageInventory } from './owned-storage'
+import { expectedPiLayout, verifyPiLayout } from './pi-layout'
 import { stageApprovedSqliteCutover } from './stage'
 import { type BackupPaths, copyEntry, inventoryStore, storeNames, verifySqliteBackup, verifyFileBackup, validateBackupPaths, workspaceExclusions } from './backup'
 
@@ -35,7 +36,7 @@ export async function stageBackedUpSqliteCutover(paths: BackupPaths) {
   return stage
 }
 
-export type StageEvidenceBase = Pick<StageEvidence, 'version' | 'generationId' | 'manifestSha256' | 'schemaVersion' | 'gitSha256' | 'git' | 'locals'>
+export type StageEvidenceBase = Pick<StageEvidence, 'version' | 'generationId' | 'manifestSha256' | 'schemaVersion' | 'gitSha256' | 'git' | 'locals' | 'piSha256'>
 export async function readStageEvidence<T extends StageEvidenceBase>(paths: BackupPaths) {
   const { journal, manifest, generation } = await readApprovedCutoverManifest(paths.manifestPath, paths.journalPath)
   const evidencePath = join(paths.dataStage, 'stage-evidence.json')
@@ -45,6 +46,8 @@ export async function readStageEvidence<T extends StageEvidenceBase>(paths: Back
   const inventory = manifest.inventory as OwnedStorageInventory
   if (staged.version !== 1 || manifestDigest({ git: staged.git, locals: staged.locals }) !== staged.gitSha256 ||
     staged.git.length !== inventory.groups.length || staged.locals.length !== inventory.locals.length) fail('stage inventory differs')
+  if (staged.piSha256 !== (manifest.piLayoutSha256 ?? null) || staged.piSha256 !== expectedPiLayout(paths.data)) fail('Pi layout stage mapping differs')
+  if (staged.piSha256) verifyPiLayout(paths.dataStage, staged.piSha256)
   for (const [i, group] of staged.git.entries()) {
     const expected = inventory.groups[i]!
     if (group.stage !== join(paths.gitStage, expected.repositoryId) || group.target !== expected.target ||
@@ -122,6 +125,12 @@ export async function activateGitStorage(paths: BackupPaths, staged: StageEviden
       await durableMove(join(root, name), join(rollback, name))
       maintenanceBoundary('activate:namespace')
     }
+  }
+  if (staged.piSha256) {
+    await durableMove(join(paths.data, 'pi-sessions'), join(dataRollback, 'pi-sessions'))
+    maintenanceBoundary('activate:remove-pi-sessions')
+    await durableMove(join(paths.dataStage, 'pi-sessions'), join(paths.data, 'pi-sessions'))
+    verifyPiLayout(paths.data, staged.piSha256)
   }
   const actual = []
   for (const [i, group] of staged.git.entries()) {

@@ -1,7 +1,7 @@
 # Milestone 4 migrated-runtime certification (#63)
 
-Status: **release gate remains blocked**. No live cutover or runtime release
-has been authorized. This is separate from #53's offline integrity gate.
+Status: **isolated development rehearsal passed; live cutover is not authorized**.
+This certification is separate from #53's offline integrity gate.
 
 ## Isolated real development rehearsal
 
@@ -37,8 +37,7 @@ Executed in the isolated copy with the real maintenance CLI:
 
 The approved plan/backup digest from prepare was
 `ee01d24eb31812408fea5f7f24804f71f1edf21bbd2d4a82688e93b652fef9c9`.
-The failure prevents any positive preservation or activation certification
-of the real copy.
+This first attempt did not certify preservation or activation. The follow-up below resolved the blocker.
 
 Investigation of the isolated checkpoint tuples and transcript filenames
 identified 20 distinct retained writer session IDs present as flat legacy
@@ -50,13 +49,49 @@ layout and rejects the flat files. This is not evidence that all transcript
 content has been lost. It is evidence of an unhandled historic layout.
 
 Design §5 specifies preserving Pi bytes, logical IDs and boundary entries,
-and §7 requires reporting/remediating discrepancies. A reviewed offline
-conversion or other explicit resolution of the old format is required
-before this rehearsal can pass. Do not bypass session verification, delete
-historical checkpoints, infer missing planner anchors, or add a permanent
-runtime fallback. The next rehearsal must compare the preservation manifest,
-verify native runtime operations, and retain a successful restore rehearsal.
-No modifications were made to the live stores.
+and §7 requires reporting/remediating discrepancies. The follow-up implements an offline-only conversion that preserves the
+existing transcript bytes and derives each destination from its UUID header
+and matching legacy filename. Ambiguous sessions, invalid headers and
+missing planner boundaries still fail closed. The normalized tree digest is
+included in the approved plan and stage evidence, checked before activation,
+and independently recomputed from the immutable backup during verification.
+Restoration reinstates the original flat tree. No runtime fallback exists.
+
+### Successful follow-up rehearsal
+
+The real deployment copy contains 80 flat transcripts with matching session
+headers. All were relocated byte-for-byte, with existing logical IDs retained.
+The second successful isolated rehearsal (with the Pi digest bound to the
+plan) completed:
+
+| Maintenance step | Result |
+| --- | --- |
+| prepare | BACKED_UP; approved isolated plan digest `56bb08dd2dbd0e49b7c708528abe82629a6ea69c58d9647c56b93c532d3c2e11` |
+| stage | STAGED |
+| activate | ACTIVATING, all store steps recorded |
+| verify | VERIFIED `efe2f6fa176eb791cc74f9d0e31c1629377bba936ba68d11de4a2906eee42b04` |
+| align-sparse | SPARSE_ALIGNED |
+| restore | RESTORED_LEGACY; original backup preserved |
+
+A separate disposable clone of the verified/aligned stores was used for
+runtime admission and inspection. Non-COMPLETE admission was rejected before
+the clone alone was marked COMPLETE for testing. Its filesystem was isolated
+with bubblewrap, original absolute paths preserved, network disabled and a
+private writable TMPDIR. No model calls or real provider requests were made.
+
+All five Threads and 150 historical checkpoints were readable by the actual
+embedded Turn and Inspector services; four native catalogs were valid, one
+empty Story had an existing diagnostic. The existing linked Publication was
+readable on the GitHub-backed Story without remote authorization. The
+interrupted Turn and both paused Turns were readable. Live-authoring of
+private development content was not attempted; actual resume, rewind and
+fork are exercised against the synthetic populated fixture below. Original
+development data and deployment configuration were untouched.
+
+Protected local evidence pointers:
+`/tmp/nt63-dev-rehearsal3-path` (backup, manifest, activation and restoration),
+`/tmp/nt63-runtime-rehearsal-path` (disposable runtime clone).
+Do not upload the contents of either directory.
 
 ## Automated migrated runtime coverage
 
@@ -75,8 +110,7 @@ isolation, relocated worktrees, baseline/history, retained author message,
 settings and unrelated Git tree preservation. Git authorization, verified
 Publication, new Story import/empty bootstrap and archive/restore/delete
 are exercised after migration using loopback fixture providers, not live
-provider writes. The old development deployment's existing Publication
-has not been runtime-certified due to the rehearsal blocker.
+provider writes. The original development Publication was also inspected in the isolated runtime clone.
 
 During certification PostgreSQL sparse alignment failed because integrity
 verification closes database connections. The CLI now opens the source only
@@ -96,17 +130,36 @@ NT_TEST_PG_URL=<disposable-admin-url> pnpm test
 The targeted migrated-runtime run passed both tests (2 passed, 0 failed,
 0 skipped), and the Studio typecheck passed.
 
-The new local migrated-runtime test uses the actual worker RPC boundary but
-does not prove the migrated Compose controller and Docker sandbox roles.
-The prior #53 Compose maintenance certification is an offline gate, not a
-substitute for this remaining runtime certification.
+The follow-up targeted run passed all four tests (including both database
+backends and the legacy Pi layout regressions); Studio typecheck passed.
+The previous full suite passed 134 engine and 237 web tests, with 17 and 4
+environment-dependent skips respectively, before the follow-up changes.
 
-## Remaining release conditions
+The separate migrated Compose certification command is:
 
-- Reconcile flat legacy Pi session storage under a reviewed offline plan;
-  rerun the isolated real development migration to successful verification,
-  sparse alignment and runtime acceptance.
-- Certify actual populated migrated Compose worker/controller and rootless
-  sandbox runtime with the final generation on both applicable backends.
-- Obtain explicit operator review and approval before any live cutover.
-  Keep production admission closed and #63 open until all gates pass.
+```sh
+NT_DOCKER_TEST=1 node deploy/certify-migrated-compose.mjs
+```
+
+It builds the actual images, seeds a populated legacy database and Git
+worktree with a real paused LangGraph Turn through a loopback Pi provider,
+runs all maintenance steps in disposable volumes, asserts that init rejects
+non-COMPLETE storage, then releases only the test generation. The migrated
+probe verifies historical checkpoint identity, author message and baseline,
+native catalog, owner isolation, SSE, real read-only/writable sandbox
+mounts, historical fork, and normal startup. A second probe verifies
+post-upgrade Story creation/deletion. All fixture credentials are synthetic.
+A first run failed at web startup because the synthetic independent Git
+OAuth client ID was identical to the login client ID; the fixture was
+corrected to use distinct clients. The corrected run passed both SQLite
+(`nt63cert-21b2976b`) and PostgreSQL (`nt63cert-9d8a0f1e`) migrated
+Compose runtime and sandbox probes, including the subsequent ordinary
+startup checks. Both synthetic projects were disposable.
+
+## Release conditions
+
+The rehearsal and runtime certification do not authorize live cutover.
+Explicit operator review and approval of the real deployment rehearsal
+remain mandatory before touching live state. The final application/release
+certification in #64 is separate. Do not add a production journal release
+bypass or a dual-layout runtime.

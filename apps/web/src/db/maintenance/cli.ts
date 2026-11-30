@@ -132,7 +132,7 @@ async function main() {
         if (journal.phase !== 'BACKED_UP') throw new Error('Retry is only valid before activation')
         await verifyFileBackup(paths, true)
         const ownedGitNames = new Set(['local', ...((manifest.inventory as ReturnType<typeof import('./owned-storage').inventoryOwnedStorage>).groups.map(group => group.repositoryId))])
-        for (const [dir, allowed] of [[paths.gitStage, ownedGitNames], [paths.dataStage, new Set(['studio.sqlite','checkpoints.sqlite','studio.sqlite-wal','studio.sqlite-shm','checkpoints.sqlite-wal','checkpoints.sqlite-shm','studio.sqlite-journal','checkpoints.sqlite-journal','stage-evidence.json'])]] as const) {
+        for (const [dir, allowed] of [[paths.gitStage, ownedGitNames], [paths.dataStage, new Set(['studio.sqlite','checkpoints.sqlite','studio.sqlite-wal','studio.sqlite-shm','checkpoints.sqlite-wal','checkpoints.sqlite-shm','studio.sqlite-journal','checkpoints.sqlite-journal','stage-evidence.json','pi-sessions'])]] as const) {
           const entries = readdirSync(dir).filter(name => !name.startsWith('.failed-'))
           if (entries.some(name => !allowed.has(name))) throw new Error('Unclassified staging output; do not overwrite')
           if (!entries.length) continue

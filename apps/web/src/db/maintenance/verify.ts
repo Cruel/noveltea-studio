@@ -12,6 +12,7 @@ import { fileManifest } from './git-storage'
 import type { OwnedStorageInventory } from './owned-storage'
 import type { StageEvidenceBase } from './activate'
 import { verifyActivatedPostgres } from './postgres'
+import { expectedPiLayout, verifyPiLayout } from './pi-layout'
 import { preservationManifest, assertPreservedRows } from './preservation'
 import type { PostgresMaintenanceOptions } from './postgres-snapshot'
 
@@ -85,9 +86,14 @@ export async function verifyOfflineIntegrity(paths: BackupPaths, pg: PostgresMai
   }
   if (manifestDigest(actual) !== steps.STORAGE_ACTIVE) fail('activated Git bytes differ')
   assertMatchingGeneration(await readGitGeneration(paths.workspace), generation)
-  // Non-migrated data (including private Pi transcripts) must remain identical.
+  // Recompute the exact legacy filename-to-logical-ID mapping independently
+  // from the protected original backup. All transcript bytes remain unchanged.
+  const pi = expectedPiLayout(join(paths.backup, 'data'))
+  if (pi !== (manifest.piLayoutSha256 ?? null) || pi !== staged.piSha256) fail('Pi layout differs from backed-up source mapping')
+  if (pi) verifyPiLayout(paths.data, pi)
+  // All other non-migrated data must remain identical.
   const unchanged = (entries: Awaited<ReturnType<typeof inventoryStore>>) =>
-    entries.filter(e => !['studio.sqlite', 'checkpoints.sqlite', 'repos', 'worktrees'].includes(e.name))
+    entries.filter(e => !['studio.sqlite', 'checkpoints.sqlite', 'repos', 'worktrees', ...(pi ? ['pi-sessions'] : [])].includes(e.name))
   if (manifestDigest(unchanged(await inventoryStore(paths.data, true))) !== manifestDigest(unchanged(backup.copies.data)))
     fail('retained data files differ from backup')
   maintenanceBoundary('verify:before-receipt')
