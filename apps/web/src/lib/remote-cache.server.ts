@@ -77,6 +77,30 @@ export class RemoteCache {
     if (story.length > this.limits.storyBlobs) throw authError(413, 'Story exceeds blob quota.')
     return { story, inherited }
   }
+  private async indexCheckoutBytes(path: string, commit: string) {
+    // Non-cone sparse checkouts use a full index, even for entries whose
+    // blobs are not hydrated. Only read tree names at the pinned revision;
+    // never query the sizes of unrelated blobs or build a trial index.
+    const raw = await this.git(path, 'ls-tree', '-r', '-t', '-z', '--full-tree', '--name-only', commit)
+      .catch((error: { code?: string }) => {
+        if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
+          throw authError(413, 'Repository index metadata exceeds inspection limit.')
+        throw authError(409, 'Repository index size cannot be verified.')
+      })
+    if (raw && !raw.endsWith('\0')) throw authError(409, 'Repository index size cannot be verified.')
+    let bytes = 128
+    for (const name of raw.split('\0').filter(Boolean)) {
+      // Bound an uncompressed SHA-256 index entry (stat, object ID, flags,
+      // pathname, padding) plus extension overhead. Including directory
+      // names also bounds cache-tree records, even though directories are
+      // not themselves file entries in a non-cone index.
+      bytes += 128 + Buffer.byteLength(name)
+    }
+    // Git replaces the index atomically via index.lock; reserve space for
+    // both allocated copies during checkout, not only the final index.
+    return 2 * Math.ceil(bytes / 4096) * 4096
+  }
+
   async validateTree(path: string, commit: string, subdir: string, allowAbsent = false) {
     const { story, inherited } = await this.storyEntries(path, commit, subdir, allowAbsent)
     let bytes = 0, checkoutBytes = 0
@@ -116,7 +140,7 @@ export class RemoteCache {
           throw authError(400, 'Unsupported Git checkout filter or encoding in Story scope.')
       }
     }
-    return checkoutBytes + dirs.size * 4096
+    return checkoutBytes + dirs.size * 4096 + await this.indexCheckoutBytes(path, commit)
   }
   async transferBudget(ownerId: string) {
     const root = join(this.root, 'remotes')

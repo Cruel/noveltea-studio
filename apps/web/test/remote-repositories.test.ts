@@ -251,6 +251,89 @@ test('remote fork admission reserves base and retained draft checkout growth bef
   finally { saver.db.close(); await f.close() }
 })
 
+test('remote fork reserves the full pinned non-cone index before git worktree add', async () => {
+  const f = await fixture(true)
+  const saver = SqliteSaver.fromConnString(':memory:')
+  const priorTrace = process.env.GIT_TRACE
+  try {
+    const vendor = join(f.source, 'vendor')
+    await mkdir(vendor)
+    for (let i = 0; i < 5000; i += 100)
+      await Promise.all(Array.from({ length: 100 }, (_, j) =>
+        writeFile(join(vendor, 'file-' + (i + j).toString().padStart(5, '0') + '.txt'), 'unrelated')))
+    const pinned = await commit(f.source)
+    await git(f.source, 'push', f.bare, 'main')
+    const unrelatedOid = await git(f.source, 'rev-parse', 'HEAD:vendor/file-00000.txt')
+    const story = await f.manager.createStory('alice', { sourceKind: 'github', title: 'Tiny Story', remoteRepoId: '10', storySubdir: 'story' })
+    const [thread] = await f.store.listThreads('alice', story.id)
+    assert.equal(thread!.baseSha, pinned)
+    const index = await git(thread!.worktreePath, 'rev-parse', '--path-format=absolute', '--git-path', 'index')
+    const headroom = 64 * 1024
+    assert.ok((await stat(index)).size > headroom, 'the real non-cone index alone exceeds the remaining quota')
+    assert.equal(await readFile(join(thread!.worktreePath, 'story/record.md'), 'utf8'), 'initial')
+    await assert.rejects(stat(join(thread!.worktreePath, 'vendor')), { code: 'ENOENT' })
+    // The current default revision has a much smaller index: admission must
+    // measure the historical checkpoint, not the current upstream tree.
+    await rm(vendor, { recursive: true })
+    await commit(f.source)
+    await git(f.source, 'push', f.bare, 'main')
+    const current = await f.manager.createThread('alice', story.id, 'Smaller default')
+    const currentIndex = await git(current.worktreePath, 'rev-parse', '--path-format=absolute', '--git-path', 'index')
+    assert.ok((await stat(currentIndex)).size < headroom)
+    const channels = { ownerId: 'alice', threadId: thread!.id, storyRoot: join(thread!.worktreePath, 'story'),
+      branchRef: 'refs/heads/' + thread!.branchName, commitSha: pinned, draftSha: null, objective: 'Historical fork',
+      mode: 'autonomous', activeUnits: [], plan: [], reviewRound: 0 }
+    const checkpoint = { v: 4, id: 'index-quota-checkpoint', ts: new Date().toISOString(),
+      channel_versions: Object.fromEntries(Object.keys(channels).map(key => [key, 1])),
+      versions_seen: {}, channel_values: channels }
+    await saver.put({ configurable: { thread_id: JSON.stringify(['alice', thread!.id]), checkpoint_ns: '' } },
+      checkpoint, { source: 'loop', step: 1, parents: {} })
+    const ownerBytes = await diskBytes(join(f.workspace, 'remotes', 'alice'))
+    const globalBytes = await diskBytes(join(f.workspace, 'remotes'))
+    const worktrees = await git(story.repoPath, 'worktree', 'list', '--porcelain')
+    const refs = await git(story.repoPath, 'show-ref')
+    const trace = join(f.dir, 'fork-git.trace')
+    const fork = (ownerRoom: number, globalRoom: number) => {
+      const manager = new StoryRepoManager(f.store, f.dir, 'oauth', f.hosting, { workspaceDir: f.workspace, sandbox: true,
+        limits: { ownerBytes: ownerBytes + ownerRoom, globalBytes: globalBytes + globalRoom, storyBytes: 1024, storyBlobs: 10 } })
+      const turns = new EmbeddedTurnService(f.store, manager, new SettingsService(f.store), {
+        runtime: { async run() { throw new Error('Unexpected agent invocation') } },
+        checkpointer: saver, steeringStore: new KyselySteeringStore(f.db.shared),
+      })
+      return turns.forkThread({ ownerId: 'alice', threadId: thread!.id, title: 'Historical fork', checkpointId: checkpoint.id })
+    }
+    const requestsBefore = f.requests.length
+    f.denyGit()
+    process.env.GIT_TRACE = trace
+    for (const [ownerRoom, globalRoom] of [[headroom, 4e6], [4e6, headroom]] as const) {
+      await writeFile(trace, '')
+      await assert.rejects(fork(ownerRoom, globalRoom), status(413))
+      const commands = await readFile(trace, 'utf8')
+      assert.match(commands, /git rev-parse/, 'Git trace must be active')
+      assert.doesNotMatch(commands, /git worktree add/, 'quota rejection must precede worktree creation')
+      assert.equal(await git(story.repoPath, 'worktree', 'list', '--porcelain'), worktrees)
+      assert.equal(await git(story.repoPath, 'show-ref'), refs)
+      assert.equal((await f.store.listThreads('alice', story.id)).length, 2)
+    }
+    await writeFile(trace, '')
+    const result = await fork(4e6, 4e6)
+    assert.match(await readFile(trace, 'utf8'), /git worktree add/, 'positive control proves the trace detects worktree creation')
+    const target = await f.store.getThread('alice', result.threadId)
+    assert.equal(target.baseSha, pinned)
+    assert.equal(await git(target.worktreePath, 'rev-parse', 'HEAD'), pinned)
+    await assert.rejects(stat(join(target.worktreePath, 'vendor')), { code: 'ENOENT' })
+    assert.equal(f.requests.length, requestsBefore)
+    const objects = await git(story.repoPath, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)')
+    assert.ok(!objects.split('\n').includes(unrelatedOid), 'index accounting must not hydrate unrelated blobs')
+  } catch (error) { if (error instanceof Response) throw new Error(await error.text()); throw error }
+  finally {
+    if (priorTrace === undefined) delete process.env.GIT_TRACE
+    else process.env.GIT_TRACE = priorTrace
+    saver.db.close()
+    await f.close()
+  }
+})
+
 test('an unsafe or over-size remote refresh leaves the previous default branch and Thread intact', async () => {
   const f = await fixture()
   try {

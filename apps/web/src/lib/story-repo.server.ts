@@ -642,12 +642,13 @@ export class StoryRepoManager {
     await this.prepareParent(worktreePath)
     const remote = story.sourceKind === 'github' || story.sourceKind === 'gitlab'
     let commit: string
-    if (baseline) commit = baseline.commit
-    else if (remote) {
-      const validated = await this.validateRemote(story.repoPath, { id: story.remoteRepoId!, fullName: story.remoteFullName!, defaultBranch: story.defaultBranch! }, story.storySubdir)
+    if (remote) {
+      const validated = baseline
+        ? { commit: baseline.commit, checkoutBytes: await this.cache.validateTree(story.repoPath, baseline.commit, story.storySubdir, baseline.allowAbsent) }
+        : await this.validateRemote(story.repoPath, { id: story.remoteRepoId!, fullName: story.remoteFullName!, defaultBranch: story.defaultBranch! }, story.storySubdir)
       await this.cache.enforce(ownerId, story.repoPath, validated.checkoutBytes)
       commit = validated.commit
-    } else commit = await git(story.repoPath, 'rev-parse', '--verify', 'HEAD^{commit}')
+    } else commit = baseline?.commit ?? await git(story.repoPath, 'rev-parse', '--verify', 'HEAD^{commit}')
     if (!baseline?.allowAbsent && story.storySubdir && await git(story.repoPath, 'cat-file', '-t', commit + ':' + story.storySubdir) !== 'tree') {
       throw new StudioClientError(409, 'Story subdirectory does not exist at the repository HEAD')
     }
@@ -773,8 +774,8 @@ export class StoryRepoManager {
     const story = await this.store.getStory(ownerId, storyId, this.dataDir)
     if (story.sourceKind !== 'github' && story.sourceKind !== 'gitlab') return
     // The engine checks out the base before materializing any retained draft.
-    // Reserve both trees conservatively under serializeAttachments' storage
-    // lock, and enforce measured usage after the checkout.
+    // Reserve both trees (including their full non-cone indexes) under
+    // serializeAttachments' storage lock; enforce actual usage afterward.
     let stagedBytes = 0
     if (phase === 'before') {
       stagedBytes = await this.cache.validateTree(story.repoPath, revision.commitSha, story.storySubdir)
