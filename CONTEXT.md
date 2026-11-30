@@ -4,6 +4,27 @@ NovelTea Studio is a workspace for developing canonical NovelTea Stories through
 
 ## Language
 
+### Repository Access
+
+**Login method**:
+An identity authorized to sign into a Studio user account.
+_Avoid_: Git connection
+
+**Git connection**:
+An authorization to access Git repositories on behalf of a Studio user, distinct from permission to sign into Studio.
+_Avoid_: Login method
+
+**Repository**:
+A Git repository in a Studio user's catalog that can contain multiple Stories. A Repository is Studio-managed, local, or remote.
+_Avoid_: Story
+
+**Registered repository**:
+A remote Repository explicitly added to a Studio user's catalog.
+_Avoid_: Discovered repository
+
+**Repository binding**:
+The association between a Registered repository and the Git connection authorized to access it.
+
 ### Core Workspace
 
 **Story**:
