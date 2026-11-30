@@ -7,7 +7,7 @@ import { resolveRemoteAccess, type GitHosting } from './git-hosting.server'
 import type { CreateStory } from './story-repo.server'
 import type { StoryGraphRequest } from './story-inspector'
 import type { PublishRequest } from './publication'
-import { authError } from './session.server'
+import { authError, StudioClientError } from './session.server'
 
 export class AgentRpcClient {
   constructor(private readonly config: { url: string; token: string }) {}
@@ -150,7 +150,7 @@ export function remoteWorkerClients(rpc: AgentRpcClient, store: StudioStore, hos
       async createThread(ownerId: string, storyId: string, title: string) {
         const remote = await storyAccess(ownerId, storyId).catch(async error => {
           const story = await store.getStory(ownerId, storyId)
-          if (!story.initializationSha || !(error instanceof Response) || ![403, 404, 409, 429, 502, 503].includes(error.status)) throw error
+          if (!story.initializationSha || !(error instanceof Response || error instanceof StudioClientError) || ![401, 403, 404, 409, 429, 502, 503].includes(error.status)) throw error
           return null
         })
         return rpc.call('createThread', ownerId, storyId, title, remote)

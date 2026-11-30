@@ -30,6 +30,7 @@ export function NewStoryForm({ repositories, onCreate, onCancel, busy, initialRe
     if (!ready || busy) return
     onCreate(repositoryId === 'new-managed' ? { title, sourceKind: 'managed', ...(storySubdir === 'story' ? {} : { storySubdir }) } :
       { title, repositoryId, storySubdir, ...(selected?.sourceKind === 'local' && importLocal ? { importLocal: true as const } : {}), ...(remote && consent ? { bootstrap: { consent: true as const, ...(branch.trim() ? { branch: branch.trim() } : {}), ...(abandon ? { abandonUncertain: true } : {}) } } : {}) })
+    if (abandon) { setAbandon(false); setConsent(false) }
   }}>
     <Field><FieldLabel htmlFor="new-story-title">Title</FieldLabel><Input id="new-story-title" autoFocus required maxLength={200} value={title} onChange={e => setTitle(e.target.value)} /></Field>
     <Field><FieldLabel id="repository-label">Repository</FieldLabel>

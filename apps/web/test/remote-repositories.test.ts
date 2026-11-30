@@ -7,6 +7,8 @@ import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { openCurrentTestDatabase as openMigratedDatabase, seedGitConnections } from './current-schema-fixture'
 import { StudioStore } from '../src/db/studio-store'
+import { withDisposablePostgres } from '../src/db/disposable-postgres'
+import type { DatabaseOptions } from '../src/db/kysely-connection'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
 import { GitHosting } from '../src/lib/git-hosting.server'
 import { EmbeddedTurnService } from '../src/lib/embedded-turn-service.server'
@@ -30,12 +32,12 @@ const commit = async (cwd: string) => {
 }
 const status = (code: number) => (error: unknown) => error instanceof Response && error.status === code
 
-async function fixture(httpGit = false) {
+async function fixture(httpGit = false, options: DatabaseOptions = { backend: 'sqlite', path: ':memory:' }) {
   const host = await gitHostFixture(httpGit)
   const { dir, workspace, providers, token } = host
   const hosting = new GitHosting(providers, async () => token)
   const providerFor = (kind: GitProvider) => providers[kind]
-  const db = await openMigratedDatabase({ backend: 'sqlite', path: ':memory:' })
+  const db = await openMigratedDatabase(options)
   const store = new StudioStore(db.shared)
   for (const id of ['alice', 'bob']) { await store.ensureUser({ id, name: id, email: id + '@local.invalid', role: 'author' }); await seedGitConnections(db.db, id) }
   const manager = new StoryRepoManager(store, join(dir, 'data'), 'oauth', hosting, { workspaceDir: workspace, sandbox: true })
@@ -852,4 +854,36 @@ test('new remote Stories validate native Markdown and publish drafts against the
       await assert.rejects(git(f.bare, 'merge-tree', '--write-tree', ...heads))
     }
   } finally { saver.db.close(); await f.close() }
+})
+
+
+const pgUrl = process.env.NT_TEST_PG_URL ?? process.env.DATABASE_URL
+test('PostgreSQL persists owner-scoped bootstrap and initialization through ambiguous push recovery', { skip: !pgUrl }, async () => {
+  for (const kind of ['github', 'gitlab'] as const) await withDisposablePostgres(pgUrl!, async options => {
+    const f = await fixture(true, options)
+    try {
+      await git(f.bare, 'update-ref', '-d', 'refs/heads/main')
+      const repo = await f.store.registerRemote('alice', kind, (await f.store.gitConnection('alice', kind))!.id,
+        { id: '10', fullName: 'org/repo', defaultBranch: 'main' })
+      const input = { sourceKind: kind, repositoryId: repo.id, remoteRepoId: '10', initialize: true, title: 'New', storySubdir: 'nested/new' }
+      f.faultNextPush('lost')
+      await assert.rejects(f.manager.createStory('alice', { ...input, bootstrap: { consent: true } }), status(409))
+      const uncertain = (await f.store.bootstrapIntent('alice', repo.id))!
+      assert.equal(uncertain.state, 'uncertain')
+      assert.equal(await f.store.bootstrapIntent('bob', repo.id), undefined)
+      assert.equal((await f.store.repositoryStories('alice', repo.id)).length, 0)
+      f.allowGit()
+      const reopened = new StoryRepoManager(new StudioStore(f.db.shared), join(f.dir, 'data'), 'oauth', f.hosting,
+        { workspaceDir: f.workspace, sandbox: true })
+      const story = await reopened.createStory('alice', input)
+      const intent = (await f.store.bootstrapIntent('alice', repo.id))!
+      assert.equal(intent.id, uncertain.id)
+      assert.equal(intent.state, 'confirmed')
+      assert.equal(story.initializationBaseSha, intent.proposedSha)
+      const thread = await reopened.createThread('alice', story.id, 'Offline', null)
+      assert.equal(await git(thread.worktreePath, 'rev-parse', 'HEAD'), story.initializationSha)
+      assert.equal(thread.baseSha, intent.proposedSha)
+      await assert.rejects(reopened.createStory('alice', { ...input, storySubdir: 'nested' }), status(409))
+    } finally { await f.close() }
+  })
 })

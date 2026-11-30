@@ -120,3 +120,45 @@ test('new managed and local Stories retain private initialization commits and re
     assert.equal(await git(local, 'rev-parse', 'refs/noveltea/initializations/' + initialized.id), initialized.initializationSha)
   } finally { await connection.shared.close(); await rm(dir, { recursive: true, force: true }) }
 })
+
+test('abrupt process termination rolls back unpublished initialization or retains the committed Story and Main Thread', async () => {
+  for (const phase of ['before', 'after'] as const) for (const existing of [false, true]) {
+    const dir = await mkdtemp(join(tmpdir(), 'studio-init-crash-'))
+    const data = join(dir, 'data')
+    const connection = await openMigratedDatabase({ backend: 'sqlite', path: join(dir, 'studio.sqlite') })
+    try {
+      const store = new StudioStore(connection.shared)
+      const user = await requireUser(store)
+      const manager = new StoryRepoManager(store, data)
+      const first = existing ? await manager.createStory(user.id, { sourceKind: 'managed', title: 'Existing', storySubdir: 'existing' }) : undefined
+      const refs = first && await git(first.repoPath, 'for-each-ref', '--format=%(refname) %(objectname)')
+      await assert.rejects(promisify(execFile)(process.execPath, ['--import', 'tsx', 'test/story-initialization-crash.fixture.ts', dir, first?.repositoryId ?? '', phase]),
+        error => (error as { signal?: string }).signal === 'SIGKILL')
+      const journal = join(data, '.story-initialization.json')
+      const intent = JSON.parse(await readFile(journal, 'utf8')) as { repositoryId: string; storyId: string; threadId: string }
+      const repoPath = join(data, 'managed', user.id, intent.repositoryId, 'repo')
+      const worktree = join(repoPath, '..', 'worktrees', intent.threadId)
+      const sha = await git(repoPath, 'rev-parse', 'refs/noveltea/initializations/' + intent.storyId)
+      // A fresh manager takes the same storage lock and reconciles against
+      // the durable database before allowing another repository mutation.
+      const reopened = new StoryRepoManager(store, data)
+      await reopened.serializeAttachments(async () => {})
+      await assert.rejects(stat(journal), { code: 'ENOENT' })
+      if (phase === 'before') {
+        assert.equal((await store.repositoryStories(user.id, intent.repositoryId)).some(story => story.id === intent.storyId), false)
+        await assert.rejects(stat(worktree), { code: 'ENOENT' })
+        if (first) assert.equal(await git(first.repoPath, 'for-each-ref', '--format=%(refname) %(objectname)'), refs)
+        else await assert.rejects(stat(repoPath), { code: 'ENOENT' })
+        const retry = await reopened.createStory(user.id, { sourceKind: 'managed', repositoryId: first?.repositoryId, title: 'Retry', storySubdir: 'interrupted' })
+        assert.ok(retry.initializationSha)
+      } else {
+        const retained = await store.getStory(user.id, intent.storyId, data)
+        const thread = await store.getThread(user.id, intent.threadId)
+        assert.equal(retained.initializationSha, sha)
+        assert.equal(thread.worktreePath, worktree)
+        assert.equal(await git(worktree, 'rev-parse', 'HEAD'), sha)
+        assert.equal((await reopened.resolveThread(user.id, thread.id)).storyRoot, join(worktree, 'interrupted'))
+      }
+    } finally { await connection.shared.close(); await rm(dir, { recursive: true, force: true }) }
+  }
+})

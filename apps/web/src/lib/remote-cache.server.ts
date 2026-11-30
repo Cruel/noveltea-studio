@@ -101,8 +101,10 @@ export class RemoteCache {
     // working tree. Git applies ancestor rules, macros and overrides to each
     // selected path; an unrelated vendor rule is not a Story hazard.
     const hazards = ['filter', 'working-tree-encoding', 'ident']
-    for (let i = 0; i < story.length; i += 64) {
-      const paths = story.slice(i, i + 64).map(entry => entry.path)
+    const checkoutPaths = story.map(entry => entry.path)
+    if (allowAbsent && !story.length) checkoutPaths.push(subdir + '/.gitkeep')
+    for (let i = 0; i < checkoutPaths.length; i += 64) {
+      const paths = checkoutPaths.slice(i, i + 64)
       const fields = (await this.git(path, 'check-attr', '-z', '--source=' + commit, ...hazards, '--', ...paths)).split('\0')
       if (fields.pop() !== '' || fields.length !== paths.length * hazards.length * 3)
         throw authError(409, 'Git checkout attributes cannot be verified.')

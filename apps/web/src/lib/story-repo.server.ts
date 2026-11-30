@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, realpath, rm, rmdir, writeFile, readFile, readdir, copyFile, rename } from 'node:fs/promises'
+import { lstat, mkdir, realpath, rm, rmdir, writeFile, readFile, readdir, copyFile, rename, open } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
+import { z } from 'zod'
 import { sparseStoryPattern, piSessionPathSegment, SandboxClient } from '@noveltea/engine'
 import { candidateRoot, gitObjectId, importSelection } from './story-discovery'
 import { validateImportedStory, type ImportDiagnostic } from './publication-git.server'
@@ -46,6 +47,15 @@ export type CreateStory = { title: string; initialize?: boolean } & (
   { sourceKind: 'local'; repoPath: string; storySubdir?: string; repositoryId?: string; importLocal?: boolean } |
   { sourceKind: GitProvider; remoteRepoId: string; connectionId?: string; storySubdir: string; repositoryId?: string; importPin?: { commit: string; branch: string }; bootstrap?: BootstrapConsent }
 )
+
+// A single transient intent under the existing cross-process repository lock.
+// No new persistent catalog fields; never infer ownership from orphan refs alone.
+const initializationIntent = z.strictObject({
+  ownerId: z.string().regex(/^[a-zA-Z0-9_-]+$/), repositoryId: z.uuid(),
+  storyId: z.uuid(), threadId: z.uuid(), sourceKind: z.enum(['managed', 'local', 'github', 'gitlab']),
+  newStore: z.boolean(),
+})
+type InitializationIntent = z.infer<typeof initializationIntent>
 
 export class StoryRepoManager {
   private readonly dataDir: string
@@ -275,9 +285,116 @@ export class StoryRepoManager {
     }
   }
 
+  private get initializationJournal() { return join(this.dataDir, '.story-initialization.json') }
+
+  private async syncWorkspace() {
+    const dir = await open(this.dataDir, 'r')
+    try { await dir.sync() } finally { await dir.close() }
+  }
+
+  private async recordInitialization(intent: InitializationIntent) {
+    const path = this.initializationJournal
+    const temp = path + '.tmp'
+    await rm(temp, { force: true })
+    const file = await open(temp, 'wx', 0o600)
+    try { await file.writeFile(JSON.stringify(intent)); await file.sync() }
+    finally { await file.close() }
+    await rename(temp, path)
+    await this.syncWorkspace()
+  }
+
+  private async clearInitialization() {
+    await rm(this.initializationJournal, { force: true })
+    await this.syncWorkspace()
+  }
+
+  private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    return this.cache.serialize(async () => {
+      await this.recoverInitialization()
+      return operation()
+    })
+  }
+
+  private async recoverInitialization() {
+    const path = this.initializationJournal
+    const info = await lstat(path).catch(e => { if (e.code === 'ENOENT') return null; throw e })
+    if (!info) return
+    if (!info.isFile() || info.isSymbolicLink() || info.mode & 0o077 || info.size > 4096)
+      throw new StudioClientError(409, 'Unsafe Story initialization journal. Inspect workspace storage.')
+    const { ownerId, repositoryId, storyId, threadId, sourceKind, newStore } =
+      initializationIntent.parse(JSON.parse(await readFile(path, 'utf8')))
+    const repository = await this.store.getRepository(ownerId, repositoryId)
+    const stories = await this.store.repositoryStories(ownerId, repositoryId)
+    if (stories.some(story => story.id === storyId)) {
+      // Story + Main Thread were inserted atomically. Do not roll back a
+      // committed transaction even when its response was lost.
+      await this.clearInitialization()
+      return
+    }
+    if (repository && (repository.sourceKind !== (sourceKind === 'github' || sourceKind === 'gitlab' ? 'remote' : sourceKind) ||
+        (repository.sourceKind === 'remote' && repository.provider !== sourceKind)))
+      throw new StudioClientError(409, 'Interrupted initialization repository identity changed.')
+    const repoPath = sourceKind === 'managed' ? this.managedRepo(ownerId, repositoryId)
+      : sourceKind === 'local' ? repository?.localRepoPath : this.remotePath(ownerId, repositoryId)
+    if (!repoPath) throw new StudioClientError(409, 'Interrupted local initialization repository is unavailable.')
+    const worktree = this.worktreePath(ownerId, { id: storyId, repositoryId, sourceKind, repoPath, title: '', storySubdir: '' }, threadId)
+    const branch = 'refs/heads/studio/' + threadId
+    const ref = 'refs/noveltea/initializations/' + storyId
+    const exists = async (p: string) => !!await lstat(p).catch(e => { if (e.code === 'ENOENT') return null; throw e })
+    const canonical = async (p: string) => {
+      if (await realpath(p) !== p || !(await lstat(p)).isDirectory())
+        throw new StudioClientError(409, 'Interrupted initialization storage is redirected or unsafe.')
+    }
+    if (await exists(repoPath)) {
+      await canonical(repoPath)
+      const canRemove = newStore && sourceKind !== 'local' && !stories.length &&
+        !(await this.store.bootstrapIntent(ownerId, repositoryId))
+      if (canRemove) {
+        // A fresh, unregistered checkout may have died during git init or
+        // clone itself. Only remove the exact newly allocated checkout.
+        if (await exists(worktree)) {
+          await canonical(worktree)
+          await rm(worktree, { recursive: true })
+        }
+        await rm(repoPath, { recursive: true })
+        // Remove empty scaffolding without touching unrelated directory entries.
+        for (const dir of [resolve(worktree, '..'), resolve(repoPath, '..')])
+          await rmdir(dir).catch(e => { if (!['ENOENT', 'ENOTEMPTY'].includes(e.code)) throw e })
+      } else {
+        if (sourceKind === 'local') {
+          if (await this.localRepo(repoPath) !== repoPath ||
+              await realpath(await git(repoPath, 'rev-parse', '--path-format=absolute', '--git-common-dir')) !== repository?.localCommonDir)
+            throw new StudioClientError(409, 'Interrupted local initialization repository identity changed.')
+        } else await this.assertOwnedRepo(repoPath)
+        const registrations = (await git(repoPath, 'worktree', 'list', '--porcelain', '-z')).split('\0\0')
+        const attached = registrations.find(entry => entry.split('\0').includes('worktree ' + worktree))
+        if (attached) {
+          if (!attached.split('\0').includes('branch ' + branch))
+            throw new StudioClientError(409, 'Interrupted initialization worktree identity changed.')
+          if (await exists(worktree)) await canonical(worktree)
+          await git(repoPath, 'worktree', 'remove', '--force', '--force', worktree)
+        } else if (await exists(worktree)) {
+          await canonical(worktree)
+          // git worktree add may have been interrupted before registration.
+          if (await exists(join(worktree, '.git')))
+            throw new StudioClientError(409, 'Interrupted initialization has an unregistered Git worktree.')
+          await rm(worktree, { recursive: true })
+        }
+        for (const name of [branch, ref]) {
+          const value = (await git(repoPath, 'for-each-ref', '--format=%(refname) %(objectname)', name))
+            .split('\n').find(line => line.startsWith(name + ' '))?.slice(name.length + 1)
+          if (value) await git(repoPath, 'update-ref', '-d', name, value)
+        }
+      }
+    } else if (await exists(worktree)) {
+      throw new StudioClientError(409, 'Interrupted initialization worktree exists without its repository.')
+    }
+    await this.clearInitialization()
+  }
+
   async createStory(ownerId: string, input: CreateStory, access?: RemoteAccess, providerFor = defaultGitProvider) {
     if (this.authMode === 'oauth' && input.sourceKind === 'local') throw new Response('Local repositories are disabled in OAuth mode', { status: 403 })
-    return this.cache.serialize(() => this.createStoryLocked(ownerId, input, access, providerFor))
+    return this.serialize(() => this.createStoryLocked(ownerId, input, access, providerFor))
   }
 
   private async createStoryLocked(ownerId: string, input: CreateStory, access: RemoteAccess | undefined, providerFor: typeof defaultGitProvider): Promise<Stories & { importDiagnostics?: ImportDiagnostic[] }> {
@@ -297,7 +414,7 @@ export class StoryRepoManager {
       if (existing.localRepoPath !== localPath || existing.localCommonDir !== await realpath(await git(localPath, 'rev-parse', '--path-format=absolute', '--git-common-dir')))
         throw authError(409, 'Local repository identity changed.')
     }
-    if (remote && initializing && !existing) throw authError(404, 'Register the Repository before creating a Story.')
+    if ((remote || input.sourceKind === 'local') && initializing && !existing) throw authError(404, 'Register the Repository before creating a Story.')
     if (remote?.importPin && initializing) throw authError(400, 'Import and initialization are separate operations.')
     const repositoryId = existing?.id ?? randomUUID()
     if (existing?.archivedAt) throw authError(409, 'Repository is archived.')
@@ -323,11 +440,19 @@ export class StoryRepoManager {
     }
     const story: StoryInput = { id, repositoryId, title: storyTitle, sourceKind: input.sourceKind, repoPath, storySubdir,
       ...(localPath ? { localCommonDir: await realpath(await git(localPath, 'rev-parse', '--path-format=absolute', '--git-common-dir')) } : {}) }
+    let intent: InitializationIntent | undefined
+    const beginInitialization = async (newStore: boolean) => {
+      if (intent) return
+      const pending: InitializationIntent = { ownerId, repositoryId, storyId: id, threadId: randomUUID(), sourceKind: input.sourceKind, newStore }
+      await this.recordInitialization(pending)
+      intent = pending
+    }
     let createdRepo = false
     let initial: ThreadInput | undefined
     try {
       if (input.sourceKind === 'managed' && !existing) {
         await this.prepareParent(repoPath)
+        await beginInitialization(true)
         await mkdir(repoPath, { mode: 0o700 })
         createdRepo = true
         await git(repoPath, 'init', '-b', 'main')
@@ -347,6 +472,7 @@ export class StoryRepoManager {
               if (info && (!info.isDirectory() || info.isSymbolicLink() || await realpath(bootstrapPath) !== bootstrapPath))
                 throw authError(409, 'Unsafe bootstrap storage.')
               if (!info) {
+                await beginInitialization(true)
                 await mkdir(bootstrapPath, { mode: 0o700 })
                 await git(bootstrapPath, 'init', '-b', 'main')
                 await git(bootstrapPath, 'remote', 'add', 'origin', authorized.cloneURL)
@@ -375,6 +501,7 @@ export class StoryRepoManager {
           }
         } else {
           if (existing && await this.hasRetainedHistory(ownerId, repositoryId)) throw authError(409, 'Repository storage missing with retained history.')
+          if (initializing) await beginInitialization(true)
           await this.clone(ownerId, repoPath, remote.sourceKind, remote.remoteRepoId, storySubdir, authorized, repoPath, remote.importPin?.commit, initializing)
           createdRepo = true
         }
@@ -384,14 +511,19 @@ export class StoryRepoManager {
         const base = remote ? (await this.validateRemote(repoPath, { id: story.remoteRepoId!, fullName: story.remoteFullName!, defaultBranch: story.defaultBranch! }, storySubdir, true)).commit
           : await git(repoPath, 'rev-parse', '--verify', 'HEAD^{commit}')
         await this.assertEmptyDirectory(story, base)
-        initial = await this.attach(ownerId, story, 'Main', { commit: base, base, allowAbsent: true, target: remote ? story.defaultBranch! : undefined })
+        await beginInitialization(false)
+        initial = await this.attach(ownerId, story, 'Main', { commit: base, base, allowAbsent: true, target: remote ? story.defaultBranch! : undefined }, intent!.threadId)
         const root = join(initial.worktreePath, storySubdir)
         await mkdir(root, { recursive: true })
+        if (await realpath(root) !== root) throw authError(409, 'Story directory aliases another filesystem path.')
         await writeFile(join(root, '.gitkeep'), '', { flag: 'wx' })
         await git(initial.worktreePath, 'add', '-f', '--', storySubdir + '/.gitkeep')
         await git(initial.worktreePath, '-c', 'user.name=NovelTea Studio', '-c', 'user.email=studio@local.invalid',
           '-c', 'commit.gpgsign=false', 'commit', '-m', 'Initialize Story')
         const sha = await git(initial.worktreePath, 'rev-parse', 'HEAD')
+        if (await git(initial.worktreePath, 'diff-tree', '--no-commit-id', '--name-only', '-r', '-z', base, sha) !== storySubdir + '/.gitkeep\0' ||
+            await git(initial.worktreePath, 'cat-file', '-s', sha + ':' + storySubdir + '/.gitkeep') !== '0')
+          throw authError(409, 'Initialization did not produce exactly the expected empty Story marker.')
         await git(repoPath, 'update-ref', 'refs/noveltea/initializations/' + id, sha)
         Object.assign(story, { initializationSha: sha, initializationBaseSha: remote ? base : null,
           initializationTargetBranch: remote ? story.defaultBranch : null })
@@ -414,8 +546,13 @@ export class StoryRepoManager {
         }, remote.importPin.commit)
       }
       const saved = await this.store.createStory(ownerId, story, initial, this.dataDir)
+      if (intent) await this.clearInitialization()
       return { ...saved, ...(importDiagnostics ? { importDiagnostics } : {}) }
     } catch (error) {
+      if (intent) {
+        await this.recoverInitialization()
+        throw error
+      }
       if (initial) await this.rollbackAttachment(story, initial)
       if (story.initializationSha) await git(repoPath, 'update-ref', '-d', 'refs/noveltea/initializations/' + id, story.initializationSha)
       if (createdRepo) {
@@ -499,8 +636,7 @@ export class StoryRepoManager {
   }
 
   private async attach(ownerId: string, story: StoryInput | Stories, name: string,
-    baseline?: { commit: string; base: string; target?: string; allowAbsent?: boolean }): Promise<ThreadInput> {
-    const id = randomUUID()
+    baseline?: { commit: string; base: string; target?: string; allowAbsent?: boolean }, id: string = randomUUID()): Promise<ThreadInput> {
     const branchName = 'studio/' + id
     const worktreePath = this.worktreePath(ownerId, story, id)
     await this.prepareParent(worktreePath)
@@ -535,7 +671,7 @@ export class StoryRepoManager {
   }
 
   async createThread(ownerId: string, storyId: string, name: string, access?: RemoteAccess | null) {
-    return this.cache.serialize(() => this.createThreadLocked(ownerId, storyId, name, access))
+    return this.serialize(() => this.createThreadLocked(ownerId, storyId, name, access))
   }
 
   private async hasRetainedHistory(ownerId: string, repositoryId: string) {
@@ -568,7 +704,7 @@ export class StoryRepoManager {
           await this.assertOwnedRepo(story.repoPath)
           let authorized = access === null ? null : access ?? await resolveRemoteAccess(this.hosting, this.store, ownerId, kind, story.remoteRepoId!, story.connectionId)
             .catch(error => {
-              if (!story.initializationSha || !(error instanceof Response) || ![403, 404, 409, 429, 502, 503].includes(error.status)) throw error
+              if (!story.initializationSha || !(error instanceof Response || error instanceof StudioClientError) || ![401, 403, 404, 409, 429, 502, 503].includes(error.status)) throw error
               return null
             })
           if (authorized) {
@@ -622,7 +758,7 @@ export class StoryRepoManager {
   }
 
   async refreshPublicationRemote(ownerId: string, story: Stories, access: RemoteAccess) {
-    return this.cache.serialize(async () => {
+    return this.serialize(async () => {
       await assertRemoteAccess(access, this.store, ownerId, story.sourceKind as GitProvider, story.remoteRepoId!, story.connectionId)
       await this.assertOwnedRepo(story.repoPath)
       await git(story.repoPath, 'remote', 'set-url', 'origin', access.cloneURL)
@@ -630,7 +766,7 @@ export class StoryRepoManager {
   }
 
   serializeAttachments<T>(operation: () => Promise<T>) {
-    return this.cache.serialize(operation)
+    return this.serialize(operation)
   }
 
   async admitFork(ownerId: string, storyId: string, revision: { commitSha: string; draftSha: string | null }, phase: 'before' | 'after') {
@@ -834,7 +970,7 @@ export class StoryRepoManager {
   }
 
   async removeThreadWorktree(ownerId: string, id: string) {
-    return this.cache.serialize(() => this.removeThreadWorktreeLocked(ownerId, id))
+    return this.serialize(() => this.removeThreadWorktreeLocked(ownerId, id))
   }
 
   async removeThreadWorktreeLocked(ownerId: string, id: string) {

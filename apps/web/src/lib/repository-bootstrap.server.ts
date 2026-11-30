@@ -71,6 +71,7 @@ export async function bootstrapRepository(options: {
       throw conflict('Repository has refs but no verified default branch. Initialize or configure its default branch on the Git host.')
     return observed.repo
   }
+  if (consent?.abandonUncertain) throw conflict('No uncertain attempt to abandon. Explicitly confirm a fresh bootstrap without abandonment.')
   if (!consent?.consent) throw conflict('Repository is empty. Explicitly authorize a neutral initial commit (no Story files) before creating a Story.')
   if (intent?.state === 'confirmed') throw conflict('Previously confirmed bootstrap is now missing. Restore the Repository on the Git host.')
   const branch = observed.repo.defaultBranch || observed.headBranch || consent.branch?.trim()
