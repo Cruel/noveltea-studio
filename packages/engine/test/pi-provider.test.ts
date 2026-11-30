@@ -709,10 +709,19 @@ test("the Pi reviewer follows the narrative rubric submission contract", async (
   assert.match(JSON.stringify(request?.content), /Use submit_narrative_rubric to record one successful assessment/);
   assert.match(call.systemPrompt, /If the tool rejects the submission, correct the arguments and retry/);
   const rejected = fake.calls[1]?.context.messages.at(-1);
-  const accepted = fake.calls[2]?.context.messages.at(-1);
   assert.equal(rejected?.role, "toolResult");
   assert.equal(rejected.isError, true);
+  assert.equal(fake.calls.length, 2, "Accepted rubric submission terminates without a follow-up model call");
+  const paths = (await readdir(f.sessionsDir, { recursive: true })).filter(path => path.endsWith(".jsonl"));
+  const sessions = await Promise.all(paths.map(async path =>
+    (await readFile(join(f.sessionsDir, path), "utf8")).trim().split("\n")
+      .map(line => JSON.parse(line)).filter(entry => entry.type === "message").map(entry => entry.message),
+  ));
+  const accepted = sessions.find(messages =>
+    messages.some(message => message.role === "toolResult" && message.toolName === "submit_narrative_rubric"),
+  )?.at(-1);
   assert.equal(accepted?.role, "toolResult");
+  assert.equal(accepted.toolName, "submit_narrative_rubric");
   assert.equal(accepted.isError, false);
   assert.deepEqual(result.report, { criteria, endings: [] });
 });
