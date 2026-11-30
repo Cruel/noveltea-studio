@@ -1,3 +1,4 @@
+import { maintenanceBoundary } from './boundary'
 import { mkdirSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -66,6 +67,7 @@ export async function capturePostgresBackup(paths: BackupPaths, options: Postgre
     const source = await digestDisabled(admin, options, database)
     const backupDatabase = maintenanceDatabaseName(journal.generationId, 'backup')
     await cloneDatabase(admin, database, backupDatabase, metadata)
+    maintenanceBoundary('backup:database-copy')
     const result: PostgresBackupReceipt = { database, backupDatabase, sourceSha256: manifestDigest(source), ...metadata }
     await verifyBackupDatabase(admin, options, result)
     return result
@@ -91,6 +93,7 @@ export async function stagePostgresCutover(paths: BackupPaths, options: Postgres
       fail('source database changed after backup')
     const database = maintenanceDatabaseName(journal.generationId, 'stage')
     await cloneDatabase(admin, backup.backupDatabase, database, backup)
+    maintenanceBoundary('stage:database-copy')
     try {
       if (manifestDigest(await digestPostgres(options, database)) !== backup.sourceSha256) fail('stage database differs from backup')
       const history = retainedHistory(manifest.catalog, paths.data)
@@ -105,11 +108,13 @@ export async function stagePostgresCutover(paths: BackupPaths, options: Postgres
   const roots = { data: paths.data, workspace: paths.workspace, stage: paths.gitStage }
   const git = stageOwnedStorage(manifest.catalog, roots, inventory)
   const locals = stageLocalStorage(roots, inventory)
+  maintenanceBoundary('stage:git')
   await readBackup(paths, options, true)
   execFileSync('sync', ['-f', paths.gitStage])
   const staged: PgStage = { version: 1, ...generation, ...converted, backupDatabase: backup.backupDatabase,
     gitSha256: manifestDigest({ git, locals }), git, locals }
   const stageSha256 = await writeMaintenanceEvidence(join(paths.dataStage, 'stage-evidence.json'), staged, 0o600)
+  maintenanceBoundary('stage:before-journal')
   await writeMaintenanceEvidence(paths.journalPath, { ...journal, stageSha256, phase: 'STAGED' }, 0o640, true)
   return staged
 }
@@ -136,6 +141,7 @@ export async function activatePostgresCutover(paths: BackupPaths, options: Postg
     const dataRollback = join(paths.dataStage, 'rollback'), gitRollback = join(paths.gitStage, 'rollback')
     for (const path of [dataRollback, gitRollback]) mkdirSync(path, { mode: 0o700 })
     await persist()
+    maintenanceBoundary('activate:before-sql')
     await allowConnections(admin, backup.database, true)
     try {
       await initializeCutoverSchema(databaseOptions(options, backup.database), { ...paths, grantController: options.grantController })
@@ -187,10 +193,12 @@ export async function restorePostgresCutover(paths: BackupPaths, options: Postgr
       await assertNoSessions(client, backup.database)
       await assertNoSessions(client, restored)
       await client.query('alter database ' + ident(backup.database) + ' rename to ' + ident(previous))
+      maintenanceBoundary('restore:database-rename')
       await client.query('alter database ' + ident(restored) + ' rename to ' + ident(backup.database))
       await client.query('commit')
     } catch (error) { await client.query('rollback'); throw error }
     finally { client.release() }
+    maintenanceBoundary('restore:before-journal')
     await writeMaintenanceEvidence(paths.journalPath, { ...journal, phase: 'RESTORED_LEGACY', steps: {} }, 0o640, true)
     return { previousDatabase: previous, restoredDatabase: backup.database }
   })

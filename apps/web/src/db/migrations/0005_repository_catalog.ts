@@ -1,3 +1,4 @@
+import { maintenanceBoundary } from '../maintenance/boundary'
 import { sql, type Kysely } from 'kysely'
 import type { Migration } from 'kysely/migration'
 import { canonicalManifestJson, verifyCatalogPlan, type CatalogPlan } from './catalog-plan'
@@ -269,6 +270,7 @@ export function repositoryCatalogMigration(backend: Backend, plan: CatalogPlan, 
       await createBootstrapAndReceipt(db, backend)
       const names = shadowNames(backend)
       await createShadowGraph(db, backend, names)
+      maintenanceBoundary('sql:shadow-graph')
       for (const row of rows.repositories) await db.insertInto('repositories').values(row).execute()
       for (const row of rows.stories) await db.insertInto('storiesNext').values(row).execute()
       for (const row of rows.threads) await db.insertInto('threadsNext').values(row).execute()
@@ -287,6 +289,7 @@ export function repositoryCatalogMigration(backend: Backend, plan: CatalogPlan, 
       await checkIntegrity(db, backend)
       await finalizeGraph(db, names)
       await checkIntegrity(db, backend)
+      maintenanceBoundary('sql:before-receipt')
       await db.insertInto('studioStorageGeneration').values({ singleton: 1, generationId: plan.generationId,
         manifestSha256, schemaVersion: '0005_repository_catalog', createdAt: plan.observedAt }).execute()
     },

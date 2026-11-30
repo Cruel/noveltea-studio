@@ -1,3 +1,4 @@
+import { maintenanceBoundary } from './boundary'
 // Independent offline integrity gate; never starts runtime or releases a generation.
 import { existsSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
@@ -89,6 +90,7 @@ export async function verifyOfflineIntegrity(paths: BackupPaths, pg: PostgresMai
     entries.filter(e => !['studio.sqlite', 'checkpoints.sqlite', 'repos', 'worktrees'].includes(e.name))
   if (manifestDigest(unchanged(await inventoryStore(paths.data, true))) !== manifestDigest(unchanged(backup.copies.data)))
     fail('retained data files differ from backup')
+  maintenanceBoundary('verify:before-receipt')
   const digest = manifestDigest({ generation, stage: journal.stageSha256, backup: journal.backupSha256, steps })
   await writeMaintenanceEvidence(paths.journalPath, { ...pending, steps: { ...steps, VERIFIED: digest } }, 0o640, true)
   return digest

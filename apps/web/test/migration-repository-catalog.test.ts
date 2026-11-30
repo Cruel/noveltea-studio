@@ -6,7 +6,8 @@ import { migrations } from '../src/db/migrations/registry'
 import { gitConnectionsMigration } from '../src/db/migrations/0004_git_connections'
 import { openSchemaConnection, type DatabaseOptions } from '../src/db/kysely-connection'
 import { migrateDatabase } from '../src/db/migrations'
-import { migrateCutoverDatabase, assertAppGeneration } from '../src/db/migrations/cutover'
+import { schemaManifestFor } from './migration-certification/manifest'
+import { migrateCutoverDatabase, assertAppGeneration, openCutoverSchemaForVerification } from '../src/db/migrations/cutover'
 import { withDisposablePostgres } from '../src/db/disposable-postgres'
 import { createCatalogPlan, manifestDigest } from '../src/db/migrations/catalog-plan'
 
@@ -81,6 +82,44 @@ async function upgrade(options: DatabaseOptions) {
     await db.updateTable('gitConnections').set({ state: 'connected' }).execute()
     await migrate()
     await migrate() // idempotent verified SQL stage
+    // Fresh 0005 creation through the supported disposable schema entrypoint
+    // must yield exactly the same relational contract as populated conversion.
+    const compareClean = async (cleanOptions: DatabaseOptions) => {
+      const clean = await openCutoverSchemaForVerification(cleanOptions)
+      try {
+        assert.deepEqual(await schemaManifestFor(db, options.backend), await schemaManifestFor(clean.db, options.backend))
+        const queries = [
+          ['repositories_owner_catalog', "select * from repositories where owner_id='owner' and archived_at is null order by created_at,id"],
+          ['stories_repository_catalog', "select * from stories where owner_id='owner' and repository_id='repo' and archived_at is null order by id"],
+          ['threads_recent', "select * from threads where owner_id='owner' and story_id='s1' and archived_at is null order by last_accessed_at desc,id desc"],
+        ] as const
+        for (const target of [clean.db, db]) {
+          await target.transaction().execute(async tx => {
+            // Tiny fixtures otherwise make a sequential scan cheaper in PG.
+            // Verify index eligibility, not a production cost prediction.
+            if (options.backend === 'postgres') {
+              await sql`set local enable_seqscan=off`.execute(tx)
+            }
+            for (const [index, query] of queries) {
+              const explain = options.backend === 'sqlite' ? 'explain query plan ' : 'explain '
+              const plan = await sql.raw(explain + query).execute(tx)
+              const rendered = JSON.stringify(plan.rows)
+              if (options.backend === 'sqlite') assert.match(rendered, new RegExp(index))
+              else {
+                // PG can choose another valid owner-leading index on small
+                // relations. Exact definitions are compared above; require an
+                // owner-bounded index access rather than a particular cost choice.
+                assert.match(rendered, /Index (?:Only )?Scan|Bitmap Index Scan/)
+                assert.match(rendered, /Index Cond:.*owner_id/)
+              }
+            }
+          })
+        }
+      } finally { await clean.shared.close() }
+    }
+    if (options.backend === 'sqlite') await compareClean({ backend: 'sqlite', path: ':memory:' })
+    else await withDisposablePostgres(process.env.NT_TEST_PG_URL!, compareClean)
+
 
     const repos = await db.selectFrom('repositories').selectAll().execute()
     assert.equal(repos.length, 1)

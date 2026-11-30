@@ -1,3 +1,4 @@
+import { maintenanceBoundary } from './boundary'
 // Offline staging entry point. No service startup, live activation or release.
 import { existsSync, lstatSync, realpathSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -49,12 +50,14 @@ export async function stageApprovedSqliteCutover(paths: StagePaths) {
   const evidencePath = join(paths.dataStage, 'stage-evidence.json')
   if ([app, checkpoints, evidencePath].some(existsSync)) throw new Error('Staging directory already contains conversion outputs')
   const sourceAppSha256 = await backupSqliteFile(join(paths.data, 'studio.sqlite'), app)
+  maintenanceBoundary('stage:database-copy')
   const sourceCheckpointSha256 = await backupSqliteFile(join(paths.data, 'checkpoints.sqlite'), checkpoints)
   const history = retainedHistory(manifest.catalog, paths.data)
   const legacy = openSchemaConnection<any>({ backend: 'sqlite', path: app })
   try { await history.sql(legacy.db) } finally { await legacy.shared.close() }
   const git = stageOwnedStorage(manifest.catalog, { data: paths.data, workspace: paths.workspace, stage: paths.gitStage }, inventory)
   const locals = stageLocalStorage({ data: paths.data, workspace: paths.workspace, stage: paths.gitStage }, inventory)
+  maintenanceBoundary('stage:git')
   await initializeCutoverSchema({ backend: 'sqlite', path: app }, paths)
   const saverDb = new Database(checkpoints, { fileMustExist: true })
   try {
@@ -70,6 +73,7 @@ export async function stageApprovedSqliteCutover(paths: StagePaths) {
   }
   for (const root of [paths.dataStage, paths.gitStage]) execFileSync('sync', ['-f', root])
   const stageSha256 = await writeMaintenanceEvidence(evidencePath, evidence, 0o600)
+  maintenanceBoundary('stage:before-journal')
   await writeMaintenanceEvidence(paths.journalPath, { ...journal, stageSha256, phase: 'STAGED' }, 0o640, true)
   return evidence
 }

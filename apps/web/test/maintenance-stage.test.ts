@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile, readFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import Database from 'better-sqlite3'
 import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite'
 import { openSchemaConnection } from '../src/db/kysely-connection'
@@ -22,11 +22,11 @@ const now = '2026-11-30T00:00:00.000Z'
 function git(path: string, ...args: string[]) {
   return execFileSync('git', ['-C', path, ...args], { encoding: 'utf8' }).trim()
 }
-for (const local of [false, true]) for (const interruption of [null, 'SQL_ACTIVE', 'CHECKPOINT_ACTIVE', 'STORAGE_ACTIVE', 'CLI'] as const) test('approved SQLite/Git cutover ' + (local ? 'external local ' : 'managed ') + (interruption ? 'restores after ' + interruption : 'stages and activates without releasing'), async () => {
+for (const local of [false, true]) for (const interruption of [null, 'SQL_ACTIVE', 'CHECKPOINT_ACTIVE', 'STORAGE_ACTIVE', 'CLI', 'CLI_CRASH'] as const) test('approved SQLite/Git cutover ' + (local ? 'external local ' : 'managed ') + (interruption ? 'restores after ' + interruption : 'stages and activates without releasing'), async () => {
   const root = await mkdtemp(join(tmpdir(), 'studio-stage-'))
   try {
     const data = join(root, 'data'), workspace = join(root, 'workspace')
-    const cli = interruption === 'CLI'
+    const cli = interruption === 'CLI' || interruption === 'CLI_CRASH'
     const gitStage = cli ? join(workspace, '.cutover-fixture') : join(root, 'git-stage'), dataStage = cli ? join(data, 'migrations', 'fixture', 'stage') : join(root, 'data-stage')
     const backup = join(root, 'backup')
     for (const path of [data, workspace, gitStage, dataStage, backup]) await mkdir(path, { mode: 0o700, recursive: true })
@@ -94,6 +94,29 @@ for (const local of [false, true]) for (const interruption of [null, 'SQL_ACTIVE
         await writeFile(join(dataStage, 'studio.sqlite'), 'partial stage')
         run('stage', prepared.manifestSha256!, '--retry')
       } else run('stage', prepared.manifestSha256!)
+      if (interruption === 'CLI_CRASH') {
+        const preload = join(root, 'crash.mjs')
+        await writeFile(preload, "import {subscribe} from 'node:diagnostics_channel';subscribe('noveltea.maintenance.boundary',event=>{if(event===process.env.CERT_FAULT)process.kill(process.pid,'SIGKILL')})")
+        const crash = (point: string, command: string, ...args: string[]) => {
+          const result = spawnSync(process.execPath, ['--import', 'tsx', '--import', preload,
+            'src/db/maintenance/cli.ts', command, configPath, '--offline-confirmed', ...args],
+            { env: { ...process.env, CERT_FAULT: point }, encoding: 'utf8' })
+          assert.equal(result.signal, 'SIGKILL', result.stderr)
+        }
+        crash(local ? 'activate:external-link' : 'activate:repository-move', 'activate', prepared.manifestSha256!)
+        await assert.rejects(readCompleteGeneration(journalPath), /maintenance/)
+        crash('restore:install-entry', 'restore')
+        await assert.rejects(readCompleteGeneration(journalPath), /maintenance/)
+        run('restore')
+        assert.equal((await readMaintenanceJournal(journalPath)).phase, 'RESTORED_LEGACY')
+        assert.equal(git(worktree, 'rev-parse', 'HEAD'), sha)
+        assert.equal(await readFile(join(worktree, 'story.md'), 'utf8'), 'private edit')
+        assert.equal(await readFile(transcript, 'utf8'), transcriptBytes)
+        const restored = new SqliteSaver(new Database(join(data, 'checkpoints.sqlite')))
+        try { assert.equal((await restored.getTuple(config))?.checkpoint.channel_values.storyRoot, worktree) }
+        finally { restored.db.close() }
+        return
+      }
       run('activate', prepared.manifestSha256!)
       assert.equal(git(final, 'rev-parse', 'HEAD'), sha)
       run('verify', prepared.manifestSha256!)

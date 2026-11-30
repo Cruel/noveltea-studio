@@ -1,3 +1,4 @@
+import { maintenanceBoundary } from './boundary'
 // Offline, disposable Git staging. Never import from runtime.
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
@@ -207,12 +208,27 @@ type SourceInventory = ReturnType<typeof inventory>
 function isOrigin(ref: Ref) { return ref.name.startsWith('refs/remotes/origin/') }
 function isCloneScaffold(source: SourceInventory, ref: Ref) {
   if (!source.scaffold || !ref.name.startsWith('refs/heads/') || ref.symbolic ||
-    source.headFile !== 'ref: ' + ref.name || source.head !== ref.sha) return false
+    source.headFile !== 'ref: ' + ref.name || source.head !== ref.sha ||
+    source.worktrees.some(w => Buffer.from(w.state.headFile, 'base64').toString('utf8').trimEnd() === 'ref: ' + ref.name)) return false
   const log = join(source.common, 'logs', ref.name)
   if (!existsSync(log)) return false
   const records = readFileSync(log, 'utf8').trimEnd().split('\n')
   return records.length === 1 && records[0]!.startsWith('0'.repeat(40) + ' ' + ref.sha + ' ') &&
     records[0]!.includes('\tclone: from ')
+}
+// A clone-created default's tracking configuration is source-specific
+// evidence, not a common repository setting. Compare everything else exactly;
+// only the proven clone scaffold's original origin/merge pair may differ.
+function commonConfiguration(source: SourceInventory, kind: RepositoryGroup['kind']) {
+  if (kind !== 'remote') return source.configuration
+  const scaffold = source.refs.find(ref => isCloneScaffold(source, ref))
+  if (!scaffold) return source.configuration
+  const branch = scaffold.name.slice('refs/heads/'.length)
+  const remote = 'branch.' + branch + '.remote\norigin'
+  const merge = 'branch.' + branch + '.merge\n' + scaffold.name
+  if (source.configuration.filter(entry => entry === remote).length !== 1 ||
+    source.configuration.filter(entry => entry === merge).length !== 1) return source.configuration
+  return source.configuration.filter(entry => entry !== remote && entry !== merge)
 }
 function mergedRefs(sources: SourceInventory[], kind: RepositoryGroup['kind']) {
   const result = new Map<string, Ref>()
@@ -317,7 +333,8 @@ export function inventoryRepositoryGroup(group: RepositoryGroup) {
     .sort((a, b) => Number(b.scaffold) - Number(a.scaffold) || a.storyId.localeCompare(b.storyId))
   const primary = sources[0]!
   const desired = mergedRefs(sources, group.kind)
-  if (sources.some(s => !isDeepStrictEqual(s.configuration, primary.configuration))) fail('common config conflict')
+  const common = commonConfiguration(primary, group.kind)
+  if (sources.some(s => !isDeepStrictEqual(commonConfiguration(s, group.kind), common))) fail('common config conflict')
   return { sources, refs: [...desired.values()].sort((a, b) => a.name.localeCompare(b.name)) }
 }
 
@@ -342,7 +359,10 @@ export function stageRepositoryGroup(group: RepositoryGroup, approvedInventorySh
   mkdirSync(adminRoot, { mode: 0o700 })
   mkdirSync(join(group.stage, 'worktrees'), { mode: 0o700 })
   for (const source of sources) {
-    if (source !== primary) mergeObjects(join(source.common, 'objects'), join(common, 'objects'))
+    if (source !== primary) {
+      mergeObjects(join(source.common, 'objects'), join(common, 'objects'))
+      maintenanceBoundary('stage:object-union')
+    }
     const logRoot = join(source.common, 'logs')
     if (existsSync(logRoot)) copy(logRoot, join(retained, source.storyId + '-logs'))
     for (const worktree of source.worktrees) {

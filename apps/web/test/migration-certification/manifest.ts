@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { sql } from 'kysely'
+import { sql, type Kysely } from 'kysely'
 import { openSchemaConnection } from '../../src/db/kysely-connection'
 import { openCheckpointer } from '../../src/lib/checkpointer.server'
 import Database from 'better-sqlite3'
@@ -27,19 +27,28 @@ export async function databaseManifest(state: DisposableState) {
 // Same-engine fresh/upgrade equivalence, including constraints and indexes.
 export async function schemaManifest(state: DisposableState) {
   const { db, shared } = openSchemaConnection(state.options)
-  try {
-    const tables = (await db.introspection.getTables({ withInternalKyselyTables: true }))
-      .filter(table => !table.schema || table.schema === 'public')
-    const definitions = state.options.backend === 'sqlite'
-      ? (await sql`select type, name, tbl_name, sql from sqlite_schema where name not like 'sqlite_%' order by type, name`.execute(db)).rows
-      : {
-        constraints: (await sql`select c.relname as table_name, con.conname as name, pg_get_constraintdef(con.oid) as definition
-          from pg_constraint con join pg_class c on c.oid = con.conrelid
-          join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' order by c.relname, con.conname`.execute(db)).rows,
-        indexes: (await sql`select tablename, indexname, indexdef from pg_indexes where schemaname = 'public' order by tablename, indexname`.execute(db)).rows,
-      }
-    return { tables, definitions }
-  } finally { await shared.close() }
+  try { return await schemaManifestFor(db, state.options.backend) }
+  finally { await shared.close() }
+}
+
+export async function schemaManifestFor(db: Kysely<any>, backend: 'sqlite' | 'postgres') {
+  const schema = backend === 'postgres'
+    ? (await sql<{ name: string }>`select current_schema() as name`.execute(db)).rows[0]!.name
+    : undefined
+  const tables = (await db.introspection.getTables({ withInternalKyselyTables: true }))
+    .filter(table => backend === 'sqlite' ? !table.schema : table.schema === schema)
+    .map(({ schema: _schema, ...table }) => table).sort((a,b) => a.name.localeCompare(b.name))
+  if (!tables.length) throw new Error('Schema manifest is empty')
+  const definitions = backend === 'sqlite'
+    ? (await sql`select type, name, tbl_name, sql from sqlite_schema where name not like 'sqlite_%' order by type, name`.execute(db)).rows
+    : {
+      constraints: (await sql`select c.relname as table_name, con.conname as name, pg_get_constraintdef(con.oid) as definition
+        from pg_constraint con join pg_class c on c.oid = con.conrelid
+        join pg_namespace n on n.oid = c.relnamespace where n.nspname = current_schema() order by c.relname, con.conname`.execute(db)).rows,
+      indexes: (await sql<{ indexdef: string }>`select tablename, indexname, indexdef from pg_indexes where schemaname = current_schema() order by tablename, indexname`.execute(db)).rows
+        .map(row => ({ ...row, indexdef: row.indexdef.replace(' ON ' + schema + '.', ' ON <schema>.') })),
+    }
+  return { tables, definitions }
 }
 
 export function git(path: string, ...args: string[]) {

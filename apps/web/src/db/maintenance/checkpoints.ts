@@ -1,3 +1,4 @@
+import { maintenanceBoundary } from './boundary'
 // One-time 0005 converter. Do not import from runtime startup.
 import { isDeepStrictEqual } from 'node:util'
 import { isAbsolute, normalize } from 'node:path'
@@ -179,11 +180,13 @@ export async function convertSqliteCheckpoints(db: Database.Database, roots: rea
       const bytes = await rewritten(saver.serde, row.type, row.value, v => forThread(row.thread_id).channel(row.channel, v))
       if (bytes) updateWrite.run(bytes, row.thread_id, row.checkpoint_ns, row.checkpoint_id, row.task_id, row.idx)
     }
+    maintenanceBoundary('checkpoint:rewritten')
     for (const [i, row] of checkpoints.entries()) {
       if (!isDeepStrictEqual(await tuple(saver, row), expected[i])) fail('public saver tuple changed beyond approved roots')
     }
     db.exec('create table studio_storage_generation ' + receiptColumns)
     db.prepare('insert into studio_storage_generation values (1, ?, ?, ?, ?)').run(...receipt)
+    maintenanceBoundary('checkpoint:before-commit')
     db.exec('COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')
@@ -235,11 +238,13 @@ export async function convertPostgresCheckpoints(pool: Pool, roots: readonly Thr
       if (bytes) await client.query('update ' + schema + 'checkpoint_writes set blob = $1 where thread_id = $2 and checkpoint_ns = $3 and checkpoint_id = $4 and task_id = $5 and idx = $6',
         [bytes, row.thread_id, row.checkpoint_ns, row.checkpoint_id, row.task_id, row.idx])
     }
+    maintenanceBoundary('checkpoint:rewritten')
     for (const [i, row] of checkpoints.entries()) {
       if (!isDeepStrictEqual(await tuple(saver, row), expected[i])) fail('public saver tuple changed beyond approved roots')
     }
     await client.query('create table ' + schema + 'studio_storage_generation ' + receiptColumns)
     await client.query('insert into ' + schema + 'studio_storage_generation values (1, $1, $2, $3, $4)', receipt)
+    maintenanceBoundary('checkpoint:before-commit')
     await client.query('COMMIT')
   } catch (error) {
     await client.query('ROLLBACK')

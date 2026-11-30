@@ -1,3 +1,4 @@
+import { maintenanceBoundary } from './boundary'
 import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statfsSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, normalize } from 'node:path'
@@ -140,6 +141,7 @@ export async function captureFileBackup(paths: BackupPaths, postgres: PostgresBa
       if (kind === 'data' && sqliteNames.some(name => name === item.name))
         await backupSqliteFile(join(root, item.name), join(dest, item.name))
       else copyEntry(join(root, item.name), join(dest, item.name))
+      maintenanceBoundary('backup:entry')
     }
   }
   const external = []
@@ -172,6 +174,7 @@ export async function captureFileBackup(paths: BackupPaths, postgres: PostgresBa
   // Sync all regular files and directories before publishing the backup hash.
   execFileSync('sync', ['-f', paths.backup])
   const backupSha256 = await writeMaintenanceEvidence(join(paths.backup, 'backup-evidence.json'), evidence, 0o600)
+  maintenanceBoundary('backup:before-journal')
   await writeMaintenanceEvidence(paths.journalPath, { ...journal, backupRef: journal.generationId, backupSha256, phase: 'BACKED_UP' }, 0o640, true)
   return evidence
 }
