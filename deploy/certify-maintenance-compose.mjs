@@ -16,7 +16,7 @@ const seed = `
 import { piSessionPathSegment } from '@noveltea/engine'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync,writeFileSync } from 'node:fs'
-import { initializeSchema } from './src/db/compose-init.ts'
+import { initializeSchema } from './src/db/maintenance/legacy-fixture-init.ts'
 import { databaseOptions } from './src/db/options.ts'
 import { openSchemaConnection } from './src/db/kysely-connection.ts'
 import { encryptionKey,seal } from './src/lib/pi-credential-store.server.ts'
@@ -127,7 +127,7 @@ for (const pg of [false,true]) for (const scenario of ['empty','populated','cras
  try{
  console.log('Testing',pg?'PostgreSQL':'SQLite',scenario,project)
  if(pg)run('up','-d','--wait','postgres')
- run('run','--rm','--no-deps','-e','STUDIO_DATA_DIR=/data','-e','NT_COMPOSE_CONTROLLER_GRANT=1','--entrypoint','node','maintenance','--import','tsx','--input-type=module','-e',populated?seed:"import {initializeSchema} from './src/db/compose-init.ts';await initializeSchema('migrate')")
+ run('run','--rm','--no-deps','-e','STUDIO_DATA_DIR=/data','-e','NT_COMPOSE_CONTROLLER_GRANT=1','--entrypoint','node','maintenance','--import','tsx','--input-type=module','-e',populated?seed:"import {initializeSchema} from './src/db/maintenance/legacy-fixture-init.ts';await initializeSchema('migrate')")
  if(scenario==='populated'){
   crash('backup:entry','prepare');console.log(phase('QUIESCING'))
  }

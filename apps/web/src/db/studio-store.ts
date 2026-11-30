@@ -1,13 +1,36 @@
-import type { SharedDatabase, WriteGuard } from './kysely-connection'
-import type { StudioDb, Stories, Threads, Users, ThreadMessages, ThreadSteering, Publications } from './migrations/legacy-studio-db'
+import { join } from 'node:path'
+import { studioWorkspaceDir } from './options'
+import type { QueryExecutor, SharedDatabase, WriteGuard } from './kysely-connection'
+import type { StudioDb, Stories, Repositories, Threads, Users, ThreadMessages, ThreadSteering, Publications } from './studio-db'
 import type { OwnerSettings as OwnerPreferences, ThreadSettings } from '../lib/settings'
 import { storedStudioJson, studioTimestamp } from './kysely-values'
 
 const now = () => studioTimestamp(new Date())
 const guard = (ownerId: string, kind: WriteGuard['kind'], id: string): WriteGuard => ({ ownerId, kind, id })
 
-export type StoryInput = Pick<Stories, 'id' | 'title' | 'repoPath' | 'storySubdir'> & { sourceKind: 'managed' | 'local' | 'github' | 'gitlab' } & Partial<Pick<Stories, 'remoteRepoId' | 'remoteFullName' | 'defaultBranch'>>
-export type ThreadInput = Pick<Threads, 'id' | 'storyId' | 'title' | 'branchName' | 'worktreePath'> & Partial<Pick<Threads, 'parentThreadId' | 'forkedFromCheckpointId' | 'forkedFromCommitSha' | 'defaultMode' | 'roleOverridesJson' | 'budgetOverridesJson' | 'baseSha'>>
+export type StorySource = 'managed' | 'local' | 'github' | 'gitlab'
+export type StoryInput = Pick<Stories, 'id' | 'title' | 'storySubdir'> & { repositoryId?: string; sourceKind: StorySource; repoPath: string; localCommonDir?: string; connectionId?: string | null } & Partial<Pick<Repositories, 'remoteRepoId' | 'remoteFullName' | 'defaultBranch'>>
+export type ThreadInput = Pick<Threads, 'id' | 'storyId' | 'title' | 'branchName' | 'worktreePath'> & Partial<Pick<Threads, 'parentThreadId' | 'forkedFromCheckpointId' | 'forkedFromCommitSha' | 'defaultMode' | 'roleOverridesJson' | 'budgetOverridesJson' | 'baseSha' | 'publicationTargetBranch' | 'publicationTargetState'>>
+
+function catalog(db: QueryExecutor<StudioDb>) {
+  return db.selectFrom('stories').innerJoin('repositories', join => join.onRef('stories.repositoryId', '=', 'repositories.id').onRef('stories.ownerId', '=', 'repositories.ownerId'))
+    .selectAll('stories').select(['repositories.sourceKind as repositorySourceKind', 'repositories.provider', 'repositories.remoteRepoId', 'repositories.remoteFullName', 'repositories.defaultBranch', 'repositories.localRepoPath', 'repositories.localCommonDir', 'repositories.connectionId', 'repositories.bindingState', 'repositories.archivedAt as repositoryArchivedAt'])
+}
+type CatalogRow = Awaited<ReturnType<ReturnType<typeof catalog>['execute']>>[number]
+function safeSegment(value: string) {
+  if (!/^[a-zA-Z0-9_-]+$/.test(value)) throw new Error('Invalid repository storage identity')
+  return value
+}
+export function projectStory(row: CatalogRow, workspace: string) {
+  const sourceKind = (row.repositorySourceKind === 'remote' ? row.provider : row.repositorySourceKind) as StorySource
+  const repoPath = sourceKind === 'local' ? row.localRepoPath! : join(workspace, sourceKind === 'managed' ? 'managed' : 'remotes', safeSegment(row.ownerId), safeSegment(row.repositoryId), 'repo')
+  return { ...row, sourceKind, repoPath }
+}
+export type RuntimeStory = ReturnType<typeof projectStory>
+export function assertNonoverlap(path: string, others: readonly string[]) {
+  if (others.some(other => !path || !other || path === other || path.startsWith(other + '/') || other.startsWith(path + '/')))
+    throw new Error('Story directories overlap in this Repository.')
+}
 
 export class StudioStore {
   constructor(private readonly db: SharedDatabase<StudioDb>) {}
@@ -24,8 +47,8 @@ export class StudioStore {
     })
   }
 
-  listStories(ownerId: string) {
-    return this.db.read.selectFrom('stories').selectAll().where('ownerId', '=', ownerId).orderBy('createdAt').orderBy('id').execute()
+  async listStories(ownerId: string, workspace = studioWorkspaceDir()) {
+    return (await catalog(this.db.read).where('stories.ownerId', '=', ownerId).where('stories.archivedAt', 'is', null).where('repositories.archivedAt', 'is', null).orderBy('stories.createdAt').orderBy('stories.id').execute()).map(row => projectStory(row, workspace))
   }
 
   async gitAccountId(ownerId: string, providerId: string) {
@@ -34,24 +57,62 @@ export class StudioStore {
     return account?.id
   }
 
-  listRemoteStories() {
-    return this.db.read.selectFrom('stories').selectAll().where('sourceKind', 'in', ['github', 'gitlab']).execute()
+  async gitConnection(ownerId: string, provider: string, id?: string) {
+    let query = this.db.read.selectFrom('gitConnections').selectAll().where('ownerId', '=', ownerId)
+      .where('provider', '=', provider).where('state', '=', 'connected')
+    if (id !== undefined) query = query.where('id', '=', id)
+    const rows = await query.limit(2).execute()
+    return rows.length === 1 ? rows[0] : undefined
   }
 
-  getStory(ownerId: string, id: string) {
-    return this.db.read.selectFrom('stories').selectAll().where('ownerId', '=', ownerId).where('id', '=', id).executeTakeFirstOrThrow()
+  async listRemoteStories(workspace = studioWorkspaceDir()) {
+    return (await catalog(this.db.read).where('repositories.sourceKind', '=', 'remote').execute()).map(row => projectStory(row, workspace))
   }
 
-  createStory(ownerId: string, input: StoryInput, initialThread?: ThreadInput) {
-    return this.db.withWriteTransaction([guard(ownerId, 'story', input.id)], async tx => {
+  async getStory(ownerId: string, id: string, workspace = studioWorkspaceDir()) {
+    return projectStory(await catalog(this.db.read).where('stories.ownerId', '=', ownerId).where('stories.id', '=', id).executeTakeFirstOrThrow(), workspace)
+  }
+
+  findRepository(ownerId: string, input: { sourceKind: StorySource; remoteRepoId?: string; repoPath?: string }) {
+    let q = this.db.read.selectFrom('repositories').selectAll().where('ownerId', '=', ownerId)
+    if (input.sourceKind === 'local') q = q.where('sourceKind', '=', 'local').where('localRepoPath', '=', input.repoPath!)
+    else if (input.sourceKind === 'managed') return Promise.resolve(undefined)
+    else q = q.where('sourceKind', '=', 'remote').where('provider', '=', input.sourceKind).where('remoteRepoId', '=', input.remoteRepoId!)
+    return q.executeTakeFirst()
+  }
+
+  async repositoryStories(ownerId: string, repositoryId: string) {
+    return this.db.read.selectFrom('stories').selectAll().where('ownerId', '=', ownerId).where('repositoryId', '=', repositoryId).execute()
+  }
+
+  createStory(ownerId: string, input: StoryInput, initialThread?: ThreadInput, workspace = studioWorkspaceDir()) {
+    const repositoryId = input.repositoryId ?? input.id
+    return this.db.withWriteTransaction([guard(ownerId, 'owner', ownerId), guard(ownerId, 'repository', repositoryId), guard(ownerId, 'story', input.id)], async tx => {
       const timestamp = now()
-      const story = await tx.insertInto('stories').values({ ...input, ownerId, createdAt: timestamp, updatedAt: timestamp })
-        .returningAll().executeTakeFirstOrThrow()
+      const remote = input.sourceKind === 'github' || input.sourceKind === 'gitlab'
+      const repository = await tx.selectFrom('repositories').selectAll().where('ownerId', '=', ownerId).where('id', '=', repositoryId).executeTakeFirst()
+      if (!repository) {
+        await tx.insertInto('repositories').values({
+          id: repositoryId, ownerId, sourceKind: remote ? 'remote' : input.sourceKind, provider: remote ? input.sourceKind : null,
+          remoteRepoId: input.remoteRepoId ?? null, remoteFullName: input.remoteFullName ?? null, defaultBranch: input.defaultBranch ?? null,
+          connectionId: input.connectionId ?? null, bindingState: remote ? input.connectionId ? 'bound' : 'unresolved' : null,
+          localRepoPath: input.sourceKind === 'local' ? input.repoPath : null, localCommonDir: input.sourceKind === 'local' ? input.localCommonDir ?? input.repoPath : null,
+          createdAt: timestamp, updatedAt: timestamp, archivedAt: null,
+        }).execute()
+      } else if (repository.archivedAt || repository.sourceKind !== (remote ? 'remote' : input.sourceKind) ||
+          (remote && (repository.provider !== input.sourceKind || repository.remoteRepoId !== input.remoteRepoId)) ||
+          (input.sourceKind === 'local' && (repository.localRepoPath !== input.repoPath || repository.localCommonDir !== input.localCommonDir))) {
+        throw new Error('Repository identity mismatch')
+      }
+      const existing = await tx.selectFrom('stories').select('storySubdir').where('ownerId', '=', ownerId).where('repositoryId', '=', repositoryId).execute()
+      assertNonoverlap(input.storySubdir, existing.map(row => row.storySubdir))
+      await tx.insertInto('stories').values({ id: input.id, ownerId, repositoryId, title: input.title, storySubdir: input.storySubdir,
+        createdAt: timestamp, updatedAt: timestamp, archivedAt: null, initializationSha: null, initializationBaseSha: null, initializationTargetBranch: null }).execute()
       if (initialThread) {
-        if (initialThread.storyId !== story.id) throw new Error('Initial Thread belongs to a different Story')
+        if (initialThread.storyId !== input.id) throw new Error('Initial Thread belongs to a different Story')
         await tx.insertInto('threads').values(threadValues(ownerId, initialThread)).execute()
       }
-      return story
+      return projectStory(await catalog(tx).where('stories.ownerId', '=', ownerId).where('stories.id', '=', input.id).executeTakeFirstOrThrow(), workspace)
     })
   }
 
@@ -176,7 +237,7 @@ export class StudioStore {
 function threadValues(ownerId: string, input: ThreadInput): Threads {
   const timestamp = now()
   return {
-    ownerId, createdAt: timestamp, updatedAt: timestamp, archivedAt: null, baseSha: null,
+    ownerId, createdAt: timestamp, updatedAt: timestamp, archivedAt: null, baseSha: null, lastAccessedAt: null, publicationTargetBranch: null, publicationTargetState: null,
     parentThreadId: null, forkedFromCheckpointId: null, forkedFromCommitSha: null,
     defaultMode: 'collaborative', roleOverridesJson: storedStudioJson({}), budgetOverridesJson: storedStudioJson({}), ...input,
   }

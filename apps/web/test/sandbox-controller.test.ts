@@ -8,7 +8,7 @@ import { request } from 'node:http'
 import { execFileSync, spawn } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ACTIVE_NOVELTEA_SKILLS, SandboxClient, StoryEngine, createStoryGraph, createDockerWorkspaceBackend, createLocalWorkspaceBackend, requiredSandboxFactory, resolveInstalledSkills, type PiRunRequest, type SandboxIdentity } from '@noveltea/engine'
-import { openMigratedDatabase } from '../src/db/migrations'
+import { openCurrentTestDatabase as openMigratedDatabase, openCurrentDeployment } from './current-schema-fixture'
 import { withDisposablePostgres } from '../src/db/disposable-postgres'
 import type { DatabaseOptions } from '../src/db/kysely-connection'
 import { StudioStore } from '../src/db/studio-store'
@@ -24,7 +24,6 @@ async function fixture(t: TestContext, real: boolean, options?: DatabaseOptions)
   const dir = await mkdtemp(join(tmpdir(), 'nt-sandbox-'))
   const dataDir = join(dir, 'data')
   await mkdir(dataDir)
-  const db = await openMigratedDatabase(options ?? { backend: 'sqlite', path: join(dataDir, 'studio.sqlite') })
   const namespace = 'cert-' + randomUUID()
   const volumes: string[] = []
   const volume = async (suffix: string) => {
@@ -33,10 +32,11 @@ async function fixture(t: TestContext, real: boolean, options?: DatabaseOptions)
     volumes.push(name)
     return { name, path: await dockerCommand(['volume', 'inspect', '--format', '{{.Mountpoint}}', name]) }
   }
-  const store = new StudioStore(db.shared)
   const cache = real ? await volume('cache') : { name: '', path: join(dir, 'cache') }
   const skills = real ? await volume('skills') : { name: '', path: join(dir, 'skills') }
   await mkdir(cache.path, { recursive: true })
+  const db = real ? await openCurrentDeployment(dataDir, cache.path) : await openMigratedDatabase(options ?? { backend: 'sqlite', path: join(dataDir, 'studio.sqlite') })
+  const store = new StudioStore(db.shared)
   await mkdir(skills.path, { recursive: true })
   for (const name of ACTIVE_NOVELTEA_SKILLS) {
     await mkdir(join(skills.path, name), { recursive: true })
@@ -205,7 +205,7 @@ test('Controller authorizes only owner-scoped, canonical catalog projections', a
   await rm(join(f.storyRoot, 'redirect'))
   assert.equal(await f.raw(f.ro), 200)
   assert.equal([...f.containers.values()][0]?.mount.storyRoot, f.storyRoot)
-  assert.equal([...f.containers.values()][0]?.mount.subpath, `managed/owner/${f.story.id}/worktrees/${f.thread.id}/story`)
+  assert.equal([...f.containers.values()][0]?.mount.subpath, `managed/owner/${f.story.repositoryId}/worktrees/${f.thread.id}/story`)
 })
 
 

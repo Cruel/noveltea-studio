@@ -340,7 +340,7 @@ export class EmbeddedTurnService implements TurnService {
       targetStoryRoot: storyRoot, targetBranch: target.branchName, checkpointId: input.checkpointId,
     }, revision => this.repos.admitFork(input.ownerId, source.storyId, revision))
     await this.store.createThread(input.ownerId, { ...target, parentThreadId: source.id,
-      baseSha: source.baseSha, forkedFromCheckpointId: result.sourceCheckpointId, forkedFromCommitSha: result.commitSha,
+      baseSha: source.baseSha, publicationTargetBranch: source.publicationTargetBranch, publicationTargetState: source.publicationTargetState, forkedFromCheckpointId: result.sourceCheckpointId, forkedFromCommitSha: result.commitSha,
       defaultMode: source.defaultMode, roleOverridesJson: source.roleOverridesJson, budgetOverridesJson: source.budgetOverridesJson })
     return { threadId: target.id }
   }

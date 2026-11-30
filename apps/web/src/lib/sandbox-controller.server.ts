@@ -6,7 +6,7 @@ import { join, sep } from 'node:path'
 import { z } from 'zod'
 import { FILE_TOOLS, READ_ONLY_FILE_TOOLS, SANDBOX_REQUEST_LIMIT, SANDBOX_RESPONSE_LIMIT, type SandboxIdentity, type FileTool } from '@noveltea/engine'
 import type { QueryExecutor } from '../db/kysely-connection'
-import type { StudioDb } from '../db/migrations/legacy-studio-db'
+import type { StudioDb } from '../db/studio-db'
 
 export class SandboxError extends Error {
   constructor(readonly status: number, message: string) { super(message) }
@@ -36,16 +36,18 @@ export interface SandboxMount { subpath: string; storyRoot: string; filesystemId
 export async function resolveSandboxMount(db: QueryExecutor<StudioDb>, cacheRoot: string, identity: SandboxIdentity): Promise<SandboxMount> {
   const row = await db.selectFrom('threads').innerJoin('stories', join => join
     .onRef('threads.storyId', '=', 'stories.id').onRef('threads.ownerId', '=', 'stories.ownerId'))
-    .select(['threads.worktreePath', 'stories.id as storyId', 'stories.sourceKind', 'stories.storySubdir'])
+    .innerJoin('repositories', join => join.onRef('stories.repositoryId', '=', 'repositories.id').onRef('stories.ownerId', '=', 'repositories.ownerId'))
+    .select(['threads.worktreePath', 'repositories.id as repositoryId', 'repositories.sourceKind', 'stories.storySubdir'])
+    .where('threads.archivedAt', 'is', null).where('stories.archivedAt', 'is', null).where('repositories.archivedAt', 'is', null)
     .where('threads.ownerId', '=', identity.ownerId).where('threads.id', '=', identity.threadId).executeTakeFirst()
   if (!row) throw new SandboxError(404, 'Thread not found.')
-  const prefix = row.sourceKind === 'managed' ? 'managed' : ['github', 'gitlab'].includes(row.sourceKind) ? 'remotes' : null
+  const prefix = row.sourceKind === 'managed' ? 'managed' : row.sourceKind === 'remote' ? 'remotes' : null
   const safe = (s: string) => /^[a-zA-Z0-9_-]+$/.test(s)
   const subdir = row.storySubdir.split('/')
-  if (!prefix || !safe(identity.ownerId) || !safe(identity.threadId) || !safe(row.storyId) ||
+  if (!prefix || !safe(identity.ownerId) || !safe(identity.threadId) || !safe(row.repositoryId) ||
       subdir.some(s => !s || s.startsWith('.') || /[\\,=\x00-\x1f]/.test(s)))
     throw new SandboxError(409, 'Invalid or empty Story subdirectory or unsupported cache namespace.')
-  const worktree = join(cacheRoot, prefix, identity.ownerId, row.storyId, 'worktrees', identity.threadId)
+  const worktree = join(cacheRoot, prefix, identity.ownerId, row.repositoryId, 'worktrees', identity.threadId)
   const storyRoot = join(worktree, ...subdir)
   if (row.worktreePath !== worktree) throw new SandboxError(409, 'Thread worktree path mismatch.')
   let filesystemIdentity: string
@@ -285,7 +287,7 @@ async function readBody(req: IncomingMessage) {
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) }
   catch { throw new SandboxError(400, 'Invalid JSON.') }
 }
-export function createControllerServer(controller: SandboxController, token: string, ready: () => boolean = () => true) {
+export function createControllerServer(controller: SandboxController, token: string, ready: () => boolean | Promise<import('../db/migrations/cutover').StorageGeneration> = () => true) {
   if (token.length < 48) throw new Error('Sandbox token must contain at least 48 characters.')
   const expected = Buffer.from('Bearer ' + token)
   return createServer(async (req, res) => {
@@ -295,9 +297,11 @@ export function createControllerServer(controller: SandboxController, token: str
     }
     const supplied = Buffer.from(req.headers.authorization ?? '')
     if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) return send(401, { error: 'Unauthorized.' })
-    if (!ready()) return send(503, { error: 'Sandbox controller is starting.' })
+    let generation
+    try { generation = await ready(); if (!generation) throw new Error('Not ready') }
+    catch { return send(503, { error: 'Sandbox controller is not ready.' }) }
     try {
-      if (req.method === 'GET' && req.url === '/health') return send(200, { status: 'ok' })
+      if (req.method === 'GET' && req.url === '/health') return send(200, { status: 'ok', ...(generation === true ? {} : { generation }) })
       if (req.method !== 'POST') return send(405, { error: 'Method not allowed.' })
       const body = await readBody(req)
       if (req.url === '/acquire') return send(200, { lease: await controller.acquire(identitySchema.parse(body)) })

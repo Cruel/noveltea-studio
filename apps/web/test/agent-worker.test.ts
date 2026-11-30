@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite'
-import { openMigratedDatabase } from '../src/db/migrations'
+import { openCurrentTestDatabase as openMigratedDatabase, openCurrentDeployment } from './current-schema-fixture'
 import { StudioStore } from '../src/db/studio-store'
 import { KyselySteeringStore } from '../src/db/steering-store'
 import { createStudioAuth } from '../src/lib/auth.server'
@@ -47,7 +47,7 @@ test('Worker authenticates requests, scopes every resource, forwards SSE without
     steeringStore: new KyselySteeringStore(db.shared),
   })
   const worker = await workerFixture({ store, repos, turns, inspector: turns.inspector,
-    publication: new PublicationService(store, repos, turns, hosting), vault })
+    publication: new PublicationService(store, repos, turns, hosting), vault }, hosting)
   t.after(async () => {
     await worker.close(); saver.db.close(); await db.shared.close(); await rm(root, { recursive: true, force: true })
     if (previous === undefined) delete process.env.PI_OFFLINE
@@ -204,7 +204,8 @@ test('getStoryGraph maintains embedded and agent-worker RPC parity for scopes, h
   // 2. Agent-worker RPC mode over real HTTP workerFixture + real OAuth sessions in child process
   const workerDataDir = join(root, 'worker-data')
   await mkdir(workerDataDir, { recursive: true })
-  const db = await openMigratedDatabase({ backend: 'sqlite', path: join(workerDataDir, 'studio.sqlite') })
+  const workerWorkspace = join(root, 'worker-git')
+  const db = await openCurrentDeployment(workerDataDir, workerWorkspace)
   const saver = SqliteSaver.fromConnString(join(workerDataDir, 'checkpoints.sqlite'))
   const oauthConfig = {
     mode: 'oauth' as const,
@@ -227,7 +228,7 @@ test('getStoryGraph maintains embedded and agent-worker RPC parity for scopes, h
   const alice = await seedUser('alice')
   const bob = await seedUser('bob')
   const hosting = new GitHosting({}, async () => { throw new Error('Unexpected Git access') })
-  const repos = new StoryRepoManager(store, workerDataDir, 'local', hosting)
+  const repos = new StoryRepoManager(store, workerDataDir, 'local', hosting, { workspaceDir: workerWorkspace })
   const vault = new PiVault(db.shared, Buffer.alloc(32, 7))
   const turns = new EmbeddedTurnService(store, repos, new SettingsService(store, owner => vault.catalog(owner)), {
     runtime: { async run() { throw new Error('Unexpected agent invocation') } }, checkpointer: saver,
@@ -247,7 +248,7 @@ test('getStoryGraph maintains embedded and agent-worker RPC parity for scopes, h
     return origWorkerGraph(...args)
   })
   const worker = await workerFixture({ store, repos, turns, inspector: turns.inspector,
-    publication: new PublicationService(store, repos, turns, hosting), vault })
+    publication: new PublicationService(store, repos, turns, hosting), vault }, hosting, undefined, db.verify)
 
   t.after(async () => {
     await worker.close(); saver.db.close(); await db.shared.close()

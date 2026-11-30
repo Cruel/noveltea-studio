@@ -20,6 +20,7 @@ const steps = z.strictObject({
   CHECKPOINT_ACTIVE: sha256.optional(),
   STORAGE_ACTIVE: sha256.optional(),
   VERIFIED: sha256.optional(),
+  SPARSE_ALIGNED: sha256.optional(),
 })
 const journalSchema = z.strictObject({
   version: z.literal(1),

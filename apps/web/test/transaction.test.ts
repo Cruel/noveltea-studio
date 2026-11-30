@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { openMigratedDatabase } from '../src/db/migrations'
+import { openCurrentTestDatabase as openMigratedDatabase } from './current-schema-fixture'
 import { openKyselyDatabase, type DatabaseOptions } from '../src/db/kysely-connection'
 import { withDisposablePostgres } from '../src/db/disposable-postgres'
 import { StudioStore } from '../src/db/studio-store'
@@ -12,7 +12,7 @@ import { requireUser } from '../src/lib/session.server'
 
 async function transactionConformance(options: DatabaseOptions) {
   const first = await openMigratedDatabase(options)
-  const second = openKyselyDatabase(options)
+  const second = openKyselyDatabase<import('../src/db/studio-db').StudioDb>(options)
   try {
     const user = await requireUser(new StudioStore(first.shared))
     const guards = [{ kind: 'owner' as const, id: user.id, ownerId: user.id }]

@@ -4,7 +4,7 @@ import { mkdir, realpath } from 'node:fs/promises'
 import { KyselySteeringStore } from '../db/steering-store'
 import { EmbeddedTurnService } from './embedded-turn-service.server'
 import { openCheckpointer } from './checkpointer.server'
-import type { openMigratedDatabase } from '../db/migrations'
+import type { openRuntimeDatabase } from '../db/migrations'
 import type { DatabaseOptions } from '../db/kysely-connection'
 import { studioDataDir, studioWorkspaceDir } from '../db/options'
 import { StudioStore } from '../db/studio-store'
@@ -16,7 +16,7 @@ import { StoryRepoManager } from './story-repo.server'
 import { piCredentialsResponse } from './pi-credentials-http.server'
 import { authError } from './session.server'
 
-export async function createEmbeddedServices(connection: Awaited<ReturnType<typeof openMigratedDatabase>>,
+export async function createEmbeddedServices(connection: Awaited<ReturnType<typeof openRuntimeDatabase>>,
   options: DatabaseOptions, mode: 'local' | 'oauth', hosting = new GitHosting({}, async () => {
     throw authError(403, 'Remote access must be resolved by web.')
   })) {
@@ -37,7 +37,7 @@ export async function createEmbeddedServices(connection: Awaited<ReturnType<type
       : createPiRuntimeProvider({ sessionsDir: join(studioDataDir(), 'pi-sessions'),
         suppressAmbientHostCredentials: true, modelRuntime: owner => vault!.runtime(owner) }),
     ...(vault ? { tracing: { enabled: false } } : {}),
-    checkpointer: await openCheckpointer(options, studioDataDir()),
+    checkpointer: await openCheckpointer(options, studioDataDir(), true),
     steeringStore: new KyselySteeringStore(connection.shared),
   })
   const inspector = turns.inspector

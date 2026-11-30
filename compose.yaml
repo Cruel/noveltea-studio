@@ -15,8 +15,10 @@ services:
     environment:
       NT_INIT_MANAGED: "1"
       STUDIO_DATA_DIR: /data
+      STUDIO_GIT_CACHE_DIR: /cache
     volumes:
       - noveltea-data:/data
+      - noveltea-cache:/cache
       - noveltea-maintenance:/maintenance
       - sandbox-runtime:/run/noveltea
       - noveltea-skills:/opt/noveltea-skills

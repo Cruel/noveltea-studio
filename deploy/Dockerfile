@@ -82,7 +82,7 @@ WORKDIR /app/apps/web
 CMD ["flock", "-n", "-F", "/run/noveltea/controller.lock", "sh", "-ec", "rm -f /run/noveltea/controller.sock; exec node --import tsx src/lib/sandbox-controller-cli.ts"]
 
 FROM runtime AS agent
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates libstdc++6 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates libstdc++6 util-linux && rm -rf /var/lib/apt/lists/*
 COPY --from=noveltea-cli noveltea /usr/local/bin/noveltea
 RUN noveltea --version
 COPY --link --from=dependencies /app/ /app/

@@ -62,8 +62,8 @@ export async function withDisposableState<T>(
         const env = { ...process.env, NT_INIT_MANAGED: '1', NT_COMPOSE_CONTROLLER_GRANT: '0',
           DATABASE_URL: databaseUrl ?? '', STUDIO_DATA_DIR: data }
         const args = coordinated
-          ? ['--import', 'tsx', '--input-type=module', '-e', "import { initializeSchema } from './src/db/compose-init.ts'; await initializeSchema('migrate'); await initializeSchema('verify')"]
-          : ['--import', 'tsx', 'src/db/migrate-cli.ts']
+          ? ['--import', 'tsx', '--input-type=module', '-e', "import { initializeSchema } from './src/db/maintenance/legacy-fixture-init.ts'; await initializeSchema('migrate'); await initializeSchema('verify')"]
+          : ['--import', 'tsx', '--input-type=module', '-e', "import { openMigratedDatabase } from './src/db/migrations.ts'; import { databaseOptions } from './src/db/options.ts'; const connection = await openMigratedDatabase(databaseOptions()); await connection.shared.close()"]
         execFileSync(process.execPath, args, { cwd: fileURLToPath(new URL('../../', import.meta.url)), env, stdio: 'pipe' })
       },
       async backup() {

@@ -1,6 +1,7 @@
 import { openRuntimeDatabase } from '../db/migrations'
-import { assertCheckpointerReady } from './checkpointer.server'
-import { databaseOptions, studioDataDir } from '../db/options'
+import { maintenanceJournalPath } from '../db/storage-generation'
+import { assertLocalStorageReady, assertWebStorageReady } from '../db/storage-readiness'
+import { databaseOptions, studioDataDir, studioWorkspaceDir } from '../db/options'
 import { StudioStore } from '../db/studio-store'
 import { getRequest } from '@tanstack/react-start/server'
 import { readAuthConfig, readAgentRpcConfig } from './auth-config'
@@ -17,23 +18,27 @@ async function initializeStudio() {
   const config = readAuthConfig()
   const connection = await openRuntimeDatabase(options)
   try {
-    if (process.env.NT_INIT_MANAGED === '1') await assertCheckpointerReady(options, studioDataDir())
     const store = new StudioStore(connection.shared)
     const auth = config.mode === 'oauth' ? createStudioAuth(connection.db, config) : undefined
     const hosting = createGitHosting(config, store, auth)
     if (process.env.NT_AGENT_RPC_URL) {
-      const remote = remoteWorkerClients(new AgentRpcClient(readAgentRpcConfig()), store, hosting)
+      const rpc = new AgentRpcClient(readAgentRpcConfig())
+      const verify = () => assertWebStorageReady(connection.db, maintenanceJournalPath(), () => rpc.generation())
+      await verify()
+      const remote = remoteWorkerClients(rpc, store, hosting)
       const settings = new SettingsService(store, remote.catalog)
-      return { store, config, auth, hosting, settings, ...remote,
+      return { store, config, auth, hosting, settings, verify, ...remote,
         eventResponse: remote.turns.eventResponse.bind(remote.turns) }
     }
+    const verify = () => assertLocalStorageReady(connection.db, maintenanceJournalPath(), studioWorkspaceDir(), options, studioDataDir())
+    await verify()
     const { createEmbeddedServices } = await import('./worker-services.server')
     const embedded = await createEmbeddedServices(connection, options, config.mode, hosting)
     if (config.mode === 'local') {
       const user = await requireUser(store)
       await embedded.settings.get(user.id)
     }
-    return { config, auth, hosting, ...embedded,
+    return { config, auth, hosting, verify, ...embedded,
       eventResponse: (key: import('@noveltea/engine').ThreadKey, signal: AbortSignal) => threadEventResponse(embedded.turns, key, signal) }
   } catch (error) {
     await connection.shared.close()
@@ -47,7 +52,9 @@ export async function studioServices() {
     studio = undefined
     throw error
   })
-  return studio
+  const services = await studio
+  await services.verify()
+  return services
 }
 
 export async function studioContext(request?: Request) {

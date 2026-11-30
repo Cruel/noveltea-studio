@@ -16,6 +16,8 @@ import { hashMaintenanceFile, writeMaintenanceEvidence } from './evidence'
 import { captureSqliteBackup, validateBackupPaths, externalRootsForMaintenance, verifyFileBackup } from './backup'
 import { stageBackedUpSqliteCutover, activateSqliteCutover, restoreSqliteCutover, durableMove } from './activate'
 import { capturePostgresBackup, stagePostgresCutover, activatePostgresCutover, restorePostgresCutover } from './postgres'
+import { alignRetainedSparseWorktrees } from './sparse-alignment'
+import type { StudioDb } from '../studio-db'
 import { verifyOfflineIntegrity } from './verify'
 import { sourceDatabase, withAdmin, assertNoSessions, allowConnections, type PostgresMaintenanceOptions } from './postgres-snapshot'
 
@@ -37,10 +39,10 @@ const configSchema = z.strictObject({
 async function main() {
   const [command, configPath, confirmation, approval, retry] = process.argv.slice(2)
   const prepareRetry = command === 'prepare' && approval === '--retry' && retry === undefined
-  if (!command || !['prepare','stage','activate','verify','restore'].includes(command) || !configPath || confirmation !== '--offline-confirmed' ||
-    (['stage','activate','verify'].includes(command) && !/^[a-f0-9]{64}$/.test(approval ?? '')) ||
+  if (!command || !['prepare','stage','activate','verify','align-sparse','restore'].includes(command) || !configPath || confirmation !== '--offline-confirmed' ||
+    (['stage','activate','verify','align-sparse'].includes(command) && !/^[a-f0-9]{64}$/.test(approval ?? '')) ||
     (retry !== undefined && (command !== 'stage' || retry !== '--retry')))
-    throw new Error('Usage: maintenance:cutover prepare|stage|activate|verify|restore /absolute/config.json --offline-confirmed [approved-manifest-sha256] [--retry] (prepare --retry retries incomplete backup)')
+    throw new Error('Usage: maintenance:cutover prepare|stage|activate|verify|align-sparse|restore /absolute/config.json --offline-confirmed [approved-manifest-sha256] [--retry] (prepare --retry retries incomplete backup)')
   if (!isAbsolute(configPath) || realpathSync(configPath) !== configPath || !lstatSync(configPath).isFile() || lstatSync(configPath).mode & 0o077)
     throw new Error('Maintenance configuration must be a protected canonical regular file')
   const config = configSchema.parse(JSON.parse(await readFile(configPath, 'utf8')))
@@ -149,6 +151,20 @@ async function main() {
     } else if (command === 'verify') {
       const digest = await verifyOfflineIntegrity(paths, pg)
       console.log('VERIFIED offline integrity: ' + digest + '. Runtime release remains blocked.')
+    } else if (command === 'align-sparse') {
+      if (journal.phase !== 'ACTIVATING' || !journal.steps.VERIFIED) throw new Error('Maintenance sparse alignment requires verified offline integrity')
+      // Verify the exact prior state again, before this distinct mutation.
+      await verifyOfflineIntegrity(paths, pg)
+      const options = pg ? { backend: 'postgres' as const, connection: { connectionString: pg.sourceUrl } }
+        : { backend: 'sqlite' as const, path: join(paths.data, 'studio.sqlite'), fileMustExist: true }
+      const connection = openSchemaConnection<StudioDb>(options)
+      try {
+        const threads = await alignRetainedSparseWorktrees(connection.db, paths.workspace)
+        const digest = await writeMaintenanceEvidence(join(paths.dataStage, 'sparse-alignment.json'), { generation, integrity: journal.steps.VERIFIED, threads }, 0o600)
+        const current = await readMaintenanceJournal(paths.journalPath)
+        await writeMaintenanceEvidence(paths.journalPath, { ...current, steps: { ...current.steps, SPARSE_ALIGNED: digest } }, 0o640, true)
+        console.log('SPARSE_ALIGNED: retained Thread worktrees verified. Runtime remains blocked.')
+      } finally { await connection.shared.close() }
     } else {
       if (pg) await restorePostgresCutover(paths, pg)
       else await restoreSqliteCutover(paths)

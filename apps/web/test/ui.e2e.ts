@@ -12,7 +12,7 @@ import { chromium, type Page } from 'playwright'
 import { symmetricEncrypt } from 'better-auth/crypto'
 import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite'
 import type { PiRunRequest, PiRuntimeProvider } from '@noveltea/engine'
-import { openMigratedDatabase } from '../src/db/migrations'
+import { openCurrentDeployment } from './current-schema-fixture'
 import { StudioStore } from '../src/db/studio-store'
 import { KyselySteeringStore } from '../src/db/steering-store'
 import { createStudioAuth } from '../src/lib/auth.server'
@@ -246,15 +246,18 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
   const base = 'http://127.0.0.1:' + await freePort()
   const config = { mode: 'oauth' as const, baseURL: base, secret: 'fixture-studio-secret-0123456789abcdef',
     providers: { [provider]: { clientId: 'fixture', clientSecret: 'fixture' } } }
-  const db = await openMigratedDatabase({ backend: 'sqlite', path: join(dataDir, 'studio.sqlite') })
+  const db = await openCurrentDeployment(dataDir, join(root, 'git'))
   const saver = SqliteSaver.fromConnString(join(root, 'checkpoints.sqlite'))
   const ctx = await createStudioAuth(db.db, config).$context
   const user = await ctx.internalAdapter.createUser({ name: 'UI Author', email: 'ui@example.test', emailVerified: true }, { method: 'test' })
   const session = await ctx.internalAdapter.createSession(user.id, false)
   assert.ok(session)
   const cookie = encodeURIComponent(session.token + '.' + createHmac('sha256', config.secret).update(session.token).digest('base64'))
-  await ctx.internalAdapter.createAccount({ userId: user.id, providerId: provider, accountId: 'fixture-' + provider,
+  const loginAccount = await ctx.internalAdapter.createAccount({ userId: user.id, providerId: provider, accountId: 'fixture-' + provider,
     accessToken: await symmetricEncrypt({ key: ctx.secretConfig, data: host.token }) })
+  await db.db.insertInto('gitConnections').values({ id: 'fixture-connection', ownerId: user.id, provider, providerAccountId: 'fixture-' + provider,
+    authorizationSource: 'login', state: 'connected', displayIdentity: null, loginAccountId: loginAccount.id, ciphertext: null, accessExpiresAt: null, refreshExpiresAt: null,
+    refreshLeaseId: null, refreshLeaseExpiresAt: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }).execute()
   const store = new StudioStore(db.shared)
   await store.ensureUser({ id: user.id, name: user.name, email: user.email, role: "author" })
   await store.setSettings(user.id, [{ id: 'fixture', name: 'Fixture', provider: 'test', modelId: 'scripted',
@@ -285,7 +288,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     steeringStore: new KyselySteeringStore(db.shared), tracing: { enabled: false } })
   const providerFor = (kind: 'github' | 'gitlab') => host.providers[kind]
   const worker = await workerFixture({ store, repos, turns, inspector: turns.inspector,
-    publication: new PublicationService(store, repos, turns, hosting, providerFor), vault }, hosting, providerFor)
+    publication: new PublicationService(store, repos, turns, hosting, providerFor), vault }, hosting, providerFor, db.verify)
   const server = spawn(process.execPath, ['.output/server/index.mjs'], { env: {
     PATH: '/nonexistent', HOME: root, HOST: '127.0.0.1', PORT: new URL(base).port, STUDIO_DATA_DIR: dataDir,
     STUDIO_AUTH_MODE: 'oauth', BETTER_AUTH_URL: base, BETTER_AUTH_SECRET: config.secret,

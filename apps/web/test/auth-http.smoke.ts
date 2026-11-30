@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { createServer } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium, type Request as BrowserRequest } from 'playwright'
-import { openMigratedDatabase } from '../src/db/migrations'
+import { openCurrentDeployment } from './current-schema-fixture'
 import { createStudioAuth } from '../src/lib/auth.server'
 import { StudioStore } from '../src/db/studio-store'
 import { openGeneralSettings } from './shell-fixture'
@@ -52,7 +52,7 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
   const base = 'http://127.0.0.1:' + port
   const config = { mode: 'oauth' as const, baseURL: base, secret: 'test-secret-for-studio-0123456789-abcdef',
     providers: { github: { clientId: 'test-id', clientSecret: 'test-secret' } } }
-  const connection = await openMigratedDatabase({ backend: 'sqlite', path: join(dataDir, 'studio.sqlite') })
+  const connection = await openCurrentDeployment(dataDir, dataDir + '-git')
   const auth = createStudioAuth(connection.db, config)
   const ctx = await auth.$context
   const store = new StudioStore(connection.shared)
@@ -263,7 +263,8 @@ test('split production web and agent-worker start with disjoint credentials and 
   const token = 'test-agent-rpc-token-0123456789abcdef'
   const config = { mode: 'oauth' as const, baseURL: base, secret: 'test-secret-for-studio-0123456789-abcdef',
     providers: { github: { clientId: 'test-id', clientSecret: 'test-secret' } } }
-  const connection = await openMigratedDatabase({ backend: 'sqlite', path: join(dataDir, 'studio.sqlite') })
+  const workerGit = join(dir, 'worker-git')
+  const connection = await openCurrentDeployment(dataDir, workerGit)
   const ctx = await createStudioAuth(connection.db, config).$context
   const store = new StudioStore(connection.shared)
   async function user(name: string) {
@@ -275,7 +276,6 @@ test('split production web and agent-worker start with disjoint credentials and 
   }
   const a = await user('split-a')
   const b = await user('split-b')
-  const workerGit = join(dir, 'worker-git')
   const repos = new StoryRepoManager(store, dataDir, 'oauth', undefined, { workspaceDir: workerGit })
   const story = await repos.createStory(a.id, { sourceKind: 'managed', title: 'Split story' })
   const [thread] = await store.listThreads(a.id, story.id)

@@ -5,7 +5,7 @@ import { promisify } from 'node:util'
 import { mkdtemp, mkdir, rm, writeFile, readFile, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openMigratedDatabase } from '../src/db/migrations'
+import { openCurrentTestDatabase as openMigratedDatabase } from './current-schema-fixture'
 import { StudioStore } from '../src/db/studio-store'
 import { requireUser } from '../src/lib/session.server'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
@@ -39,7 +39,7 @@ test('managed and connected Stories have independent Thread worktrees and preser
     await git(local, 'add', '.')
     await git(local, '-c', 'user.name=Test', '-c', 'user.email=test@local.invalid', 'commit', '-m', 'Initial')
     await writeFile(join(local, 'story', 'record.md'), 'dirty primary')
-    for (const storySubdir of ['', 'story']) {
+    for (const storySubdir of ['story']) {
       const story = await manager.createStory(user.id, { title: 'Local', sourceKind: 'local', repoPath: local, storySubdir })
       assert.equal(story.storySubdir, storySubdir)
       const thread = await manager.createThread(user.id, story.id, 'Alternate')
@@ -63,6 +63,7 @@ test('managed and connected Stories have independent Thread worktrees and preser
       assert.equal(await readFile(join(local, 'story', 'record.md'), 'utf8'), 'dirty primary')
       assert.equal(await git(local, 'branch', '--show-current'), 'main')
     }
+    await assert.rejects(manager.createStory(user.id, { title: 'Overlapping root', sourceKind: 'local', repoPath: local, storySubdir: '' }), /overlap/)
     await assert.rejects(manager.createStory(user.id, { title: 'Invalid', sourceKind: 'local', repoPath: local, storySubdir: '../' }))
   } finally {
     await connection.shared.close()

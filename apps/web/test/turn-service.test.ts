@@ -11,7 +11,7 @@ import { withDisposablePostgres } from '../src/db/disposable-postgres'
 import type { DatabaseOptions } from '../src/db/kysely-connection'
 import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite'
 import { ACTIVE_NOVELTEA_SKILLS, type PiRunRequest, type PiRuntimeProvider } from '@noveltea/engine'
-import { openMigratedDatabase } from '../src/db/migrations'
+import { openCurrentTestDatabase as openMigratedDatabase } from './current-schema-fixture'
 import { StudioStore } from '../src/db/studio-store'
 import { KyselySteeringStore } from '../src/db/steering-store'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
@@ -365,7 +365,7 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
       const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
         import assert from 'node:assert/strict'
         import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite'
-        import { openMigratedDatabase } from './src/db/migrations.ts'
+        import { openSchemaConnection } from './src/db/kysely-connection.ts'
         import { StudioStore } from './src/db/studio-store.ts'
         import { KyselySteeringStore } from './src/db/steering-store.ts'
         import { StoryRepoManager } from './src/lib/story-repo.server.ts'
@@ -378,7 +378,7 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
         import { PublicationService } from './src/lib/publication.server.ts'
         import { join } from 'node:path'
         const { root, skillsDir, key, crashAt, message, oldText, newText } = JSON.parse(process.argv[1])
-        const db = await openMigratedDatabase({ backend: 'sqlite', path: join(root, 'app.sqlite') })
+        const db = openSchemaConnection({ backend: 'sqlite', path: join(root, 'app.sqlite'), fileMustExist: true })
         const store = new StudioStore(db.shared)
         const settings = new SettingsService(store, async () => ({ models: ['second', 'author'].map(id => ({ provider: 'test', id, thinkingLevels: ['medium', 'high'] })), message: null }))
         const saver = SqliteSaver.fromConnString(join(root, 'checkpoints.sqlite'))

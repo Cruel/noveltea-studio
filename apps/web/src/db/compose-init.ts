@@ -1,21 +1,16 @@
-import { sql } from 'kysely'
-import { assertLegacyRuntimeNotInMaintenance } from './legacy-runtime-guard'
-import { openMigratedDatabase, openRuntimeDatabase } from './migrations'
-import { databaseOptions, studioDataDir } from './options'
-import { initializeCheckpointer, assertCheckpointerReady } from '../lib/checkpointer.server'
+import { openRuntimeDatabase } from './migrations'
+import { databaseOptions, studioDataDir, studioWorkspaceDir } from './options'
+import { maintenanceJournalPath } from './storage-generation'
+import { initializeFreshGeneration, journalExists } from './fresh-generation'
+import { assertLocalStorageReady } from './storage-readiness'
 
 export async function initializeSchema(mode: 'verify' | 'migrate') {
-  await assertLegacyRuntimeNotInMaintenance()
   const options = databaseOptions()
-  const connection = mode === 'verify' ? await openRuntimeDatabase(options, true) : await openMigratedDatabase(options)
-  try {
-    if (mode === 'migrate') {
-      if (options.backend === 'postgres' && process.env.NT_COMPOSE_CONTROLLER_GRANT === '1') {
-        await sql`grant usage on schema public to studio_controller`.execute(connection.db)
-        await sql`grant select on public.threads, public.stories to studio_controller`.execute(connection.db)
-      }
-      await initializeCheckpointer(options, studioDataDir())
-    }
-    await assertCheckpointerReady(options, studioDataDir())
-  } finally { await connection.shared.close() }
+  const journal = maintenanceJournalPath()
+  const data = studioDataDir(), workspace = studioWorkspaceDir()
+  if (mode === 'migrate' && !await journalExists(journal))
+    await initializeFreshGeneration(options, data, workspace, journal, process.env.NT_COMPOSE_CONTROLLER_GRANT === '1')
+  const connection = await openRuntimeDatabase(options, true)
+  try { await assertLocalStorageReady(connection.db, journal, workspace, options, data) }
+  finally { await connection.shared.close() }
 }

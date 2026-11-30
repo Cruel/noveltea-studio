@@ -4,12 +4,12 @@ import { Pool } from 'pg'
 import { chmod, lstat, mkdir, readFile, realpath, unlink } from 'node:fs/promises'
 import { dirname, isAbsolute, sep } from 'node:path'
 import { databaseOptions, studioDataDir, studioWorkspaceDir } from '../db/options'
-import { assertLegacyRuntimeNotInMaintenance } from '../db/legacy-runtime-guard'
-import type { StudioDb } from '../db/migrations/legacy-studio-db'
+import { maintenanceJournalPath } from '../db/storage-generation'
+import { assertControllerStorageReady } from '../db/storage-readiness'
+import type { StudioDb } from '../db/studio-db'
 import { createControllerServer, createSandboxDocker, resolveSandboxMount, SandboxController } from './sandbox-controller.server'
 
 async function main() {
-  await assertLegacyRuntimeNotInMaintenance()
   const options = databaseOptions()
   const socket = process.env.NT_SANDBOX_SOCKET ?? ''
   const tokenFile = process.env.NT_SANDBOX_TOKEN_FILE ?? ''
@@ -37,7 +37,11 @@ async function main() {
   })
   const controller = new SandboxController(key => resolveSandboxMount(db, cache, key), docker, undefined, undefined, namespace)
   let ready = false
-  const server = createControllerServer(controller, token, () => ready)
+  const verify = () => assertControllerStorageReady(db, maintenanceJournalPath(), cache)
+  const server = createControllerServer(controller, token, async () => {
+    if (!ready) throw new Error('Controller starting')
+    return verify()
+  })
   // The shared private socket is the single-controller ownership boundary.
   // Refuse existing sockets rather than unlinking an active controller.
   await mkdir(dirname(socket), { recursive: true, mode: 0o700 })
@@ -53,7 +57,7 @@ async function main() {
     // for startup; hold request dispatch until reconciliation has completed.
   } catch (error) { await db.destroy(); throw error }
   try {
-    await db.selectFrom('threads').innerJoin('stories', 'threads.storyId', 'stories.id').select(['threads.worktreePath', 'stories.storySubdir', 'stories.sourceKind']).limit(0).execute()
+    await verify()
     await controller.reapOrphans()
     ready = true
   } catch (error) {

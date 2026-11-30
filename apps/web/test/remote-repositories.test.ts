@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { mkdir, rm, writeFile, readFile, stat, symlink, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { openMigratedDatabase } from '../src/db/migrations'
+import { openCurrentTestDatabase as openMigratedDatabase, seedGitConnections } from './current-schema-fixture'
 import { StudioStore } from '../src/db/studio-store'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
 import { GitHosting, repositoryToken } from '../src/lib/git-hosting.server'
@@ -36,7 +36,7 @@ async function fixture(httpGit = false) {
   const providerFor = (kind: GitProvider) => providers[kind]
   const db = await openMigratedDatabase({ backend: 'sqlite', path: ':memory:' })
   const store = new StudioStore(db.shared)
-  for (const id of ['alice', 'bob']) await store.ensureUser({ id, name: id, email: id + '@local.invalid', role: 'author' })
+  for (const id of ['alice', 'bob']) { await store.ensureUser({ id, name: id, email: id + '@local.invalid', role: 'author' }); await seedGitConnections(db.db, id) }
   const manager = new StoryRepoManager(store, join(dir, 'data'), 'oauth', hosting, { workspaceDir: workspace, sandbox: true })
   return { ...host, hosting, providerFor, store, manager, db,
     get createCount() { return host.createCount },
@@ -188,7 +188,7 @@ test('GitHub and GitLab smart HTTP Git credentials are ephemeral, including on f
     }
     f.denyGit()
     try {
-      await f.manager.createStory('alice', { sourceKind: 'github', title: 'Denied', remoteRepoId: '10', storySubdir: 'story' })
+      await f.manager.createStory('bob', { sourceKind: 'github', title: 'Denied', remoteRepoId: '10', storySubdir: 'story' })
       assert.fail('Expected Git denial')
     } catch (error) {
       assert.ok(error instanceof Response)
@@ -361,8 +361,8 @@ test('Publication refuses invalid native history and structural errors, but veri
     await commit(f.source)
     await git(f.source, 'push', f.bare, 'main')
     for (const kind of ['github', 'gitlab'] as const) {
-      const story = await f.manager.createStory('alice', { sourceKind: kind, title: 'Empty baseline', remoteRepoId: '10', storySubdir: 'story' })
-      const [thread] = await f.store.listThreads('alice', story.id)
+      const story = kind === 'github' ? invalidStory : await f.manager.createStory('alice', { sourceKind: kind, title: 'Empty baseline', remoteRepoId: '10', storySubdir: 'story' })
+      const thread = kind === 'github' ? await f.manager.createThread('alice', story.id, 'Empty baseline') : (await f.store.listThreads('alice', story.id))[0]
       const key = { ownerId: 'alice', threadId: thread!.id }
       const directory = join(thread!.worktreePath, 'story/creative-direction')
       await mkdir(directory)
@@ -435,7 +435,7 @@ test('Worker RPC attaches remote Git Stories, refreshes Threads and publishes a 
       // The RPC schema rejects arbitrary credential forwarding destinations.
       await assert.rejects(worker.rpc.call('createStory', 'alice', {
         sourceKind: kind, title: 'Bad URL', remoteRepoId: '10', storySubdir: 'story',
-      }, { kind, repo: { id: '10', fullName: 'org/repo', defaultBranch: 'main' }, cloneURL: 'https://other.invalid/repo.git', token: f.token }), status(400))
+      }, { ownerId: 'alice', connectionId: 'alice-' + kind, kind, repo: { id: '10', fullName: 'org/repo', defaultBranch: 'main' }, cloneURL: 'https://other.invalid/repo.git', token: f.token }), status(400))
     }
   } finally { await worker.close(); saver.db.close(); await f.close() }
 })

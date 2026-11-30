@@ -26,10 +26,13 @@ export async function remoteGit(cwd: string, kind: GitProvider, token: string, .
  * Observe actual staged disk growth while Git runs and kill its process group
  * (including index-pack and HTTP helper) on failure. Never surface raw stderr. */
 async function checkedTransport(cwd: string, kind: GitProvider, token: string,
-  check: () => Promise<void>, args: string[]) {
+  check: () => Promise<void>, args: string[], maxFileBytes?: number) {
   await check()
   return new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
-    const child = spawn('git', ['-c', 'protocol.version=2', '-c', 'fetch.unpackLimit=0', ...args], {
+    const gitArgs = ['-c', 'protocol.version=2', '-c', 'fetch.unpackLimit=0', ...args]
+    // Bound a single pack file even between periodic aggregate quota checks.
+    const child = spawn(maxFileBytes === undefined ? 'git' : 'prlimit', maxFileBytes === undefined ? gitArgs :
+      ['--fsize=' + maxFileBytes + ':' + maxFileBytes, '--', 'git', ...gitArgs], {
       cwd, env: { ...transportEnv(kind, token), GIT_TRACE_PACKET: '1' },
       detached: true, stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -52,13 +55,14 @@ async function checkedTransport(cwd: string, kind: GitProvider, token: string,
     }, 100)
     const timeout = setTimeout(() => stop(authError(409, 'Remote Git operation timed out.')), 120_000)
     child.once('error', stop)
-    child.once('close', code => {
+    child.once('close', (code, signal) => {
       clearInterval(monitor); clearTimeout(timeout)
       void (async () => {
         await checking
         if (failure) throw failure
-        if (code !== 0) throw authError(409, 'Remote Git operation failed. Verify repository access, partial clone support or reconnect your Git account.')
+        if (code !== 0 && (signal === 'SIGXFSZ' || /file size limit|file too large|SIGXFSZ|signal 25/i.test(Buffer.concat(stderr).toString('utf8')))) throw authError(413, 'Git transfer exceeded file quota.')
         await check()
+        if (code !== 0) throw authError(409, 'Remote Git operation failed. Verify repository access, partial clone support or reconnect your Git account.')
         return { stdout: Buffer.concat(stdout).toString('utf8').trim(), stderr: Buffer.concat(stderr).toString('utf8') }
       })().then(resolve, reject)
     })
@@ -74,8 +78,8 @@ export async function requirePartialClone(cwd: string, kind: GitProvider, token:
 }
 
 export async function partialRemoteGit(cwd: string, kind: GitProvider, token: string,
-  check: () => Promise<void>, ...args: string[]) {
-  const { stdout, stderr } = await checkedTransport(cwd, kind, token, check, args)
+  check: () => Promise<void>, maxFileBytes: number, ...args: string[]) {
+  const { stdout, stderr } = await checkedTransport(cwd, kind, token, check, args, maxFileBytes)
   if (/filtering not recognized|filtering not supported|server does not support filter/i.test(stderr))
     throw authError(409, 'Remote Git server did not honor partial clone filtering.')
   return stdout

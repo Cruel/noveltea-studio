@@ -1,4 +1,6 @@
-import { lstat, readdir, realpath, rm } from 'node:fs/promises'
+import { lstat, readdir, realpath, rm, mkdir, open } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import type { StudioStore } from '../db/studio-store'
 import { authError } from './session.server'
@@ -27,7 +29,21 @@ export class RemoteCache {
   private tail: Promise<unknown> = Promise.resolve()
   constructor(private readonly root: string, private readonly store: StudioStore, readonly limits: CacheLimits, private readonly git: Git) {}
   serialize<T>(operation: () => Promise<T>): Promise<T> {
-    const next = this.tail.then(operation)
+    const next = this.tail.then(async () => {
+      await mkdir(this.root, { recursive: true, mode: 0o700 })
+      if (await realpath(this.root) !== this.root) throw new Error('Noncanonical workspace root')
+      const file = await open(join(this.root, '.repository.lock'), constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600)
+      try {
+        const stat = await file.stat()
+        if (!stat.isFile() || stat.mode & 0o077) throw new Error('Invalid repository lock')
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn('flock', ['-w', '120', '3'], { stdio: ['ignore', 'ignore', 'ignore', file.fd] })
+          child.on('error', reject)
+          child.on('close', code => code === 0 ? resolve() : reject(authError(409, 'Repository storage is busy.')))
+        })
+        return await operation()
+      } finally { await file.close() }
+    })
     this.tail = next.catch(() => {})
     return next
   }
@@ -85,18 +101,27 @@ export class RemoteCache {
     }
     return checkoutBytes + dirs.size * 4096
   }
+  async transferBudget(ownerId: string) {
+    const root = join(this.root, 'remotes')
+    const available = Math.min(this.limits.ownerBytes - await diskBytes(join(root, ownerId)),
+      this.limits.globalBytes - await diskBytes(root))
+    if (available <= 0) throw authError(413, 'Remote Git cache quota exceeded.')
+    return available
+  }
   async enforce(ownerId: string, protectedPath: string, extraBytes = 0) {
     const root = join(this.root, 'remotes')
     const ownerRoot = join(root, ownerId)
     const overOwner = async () => await diskBytes(ownerRoot) + extraBytes > this.limits.ownerBytes
     const overGlobal = async () => await diskBytes(root) + extraBytes > this.limits.globalBytes
     if (!await overOwner() && !await overGlobal()) return
-    const candidates = (await this.store.listRemoteStories()).sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
+    const candidates = (await this.store.listRemoteStories(this.root)).sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
     const evict = async (story: typeof candidates[number]) => {
       if (story.repoPath === protectedPath || !/^[a-zA-Z0-9_-]+$/.test(story.ownerId) || !/^[a-zA-Z0-9_-]+$/.test(story.id)) return
       // Retained worktrees (even archived ones) are durable user history.
-      if ((await this.store.listThreads(story.ownerId, story.id, true)).length) return
-      const expected = join(root, story.ownerId, story.id, 'repo')
+      for (const sibling of await this.store.repositoryStories(story.ownerId, story.repositoryId)) {
+        if ((await this.store.listThreads(story.ownerId, sibling.id, true)).length || sibling.initializationSha) return
+      }
+      const expected = join(root, story.ownerId, story.repositoryId, 'repo')
       if (story.repoPath !== expected) return
       try {
         if (await realpath(expected) !== expected) return
@@ -109,7 +134,7 @@ export class RemoteCache {
         }
         const worktrees = await this.git(expected, 'worktree', 'list', '--porcelain')
         if (worktrees.split('\n').filter(l => l.startsWith('worktree ')).length !== 1) return
-        await rm(join(root, story.ownerId, story.id), { recursive: true, force: true })
+        await rm(join(root, story.ownerId, story.repositoryId), { recursive: true, force: true })
       } catch { /* Unverifiable history is never eligible. */ }
     }
     const quotaError = () => authError(413, 'Remote Git cache quota exceeded; protected Thread history cannot be evicted.')

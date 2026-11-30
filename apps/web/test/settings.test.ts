@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { resolveRoleProfile } from '@noveltea/engine'
-import { openMigratedDatabase } from '../src/db/migrations'
+import { openCurrentTestDatabase as openMigratedDatabase } from './current-schema-fixture'
 import { StudioStore } from '../src/db/studio-store'
 import { resolveTurnSettings, starterProfiles, validateProfiles } from '../src/lib/settings'
 import { SettingsService } from '../src/lib/settings.server'

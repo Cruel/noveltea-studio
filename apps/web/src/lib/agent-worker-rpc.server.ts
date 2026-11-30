@@ -31,6 +31,7 @@ const text = z.string().trim().min(1).max(100_000)
 const revision = commitShaSchema.optional()
 const checkpoint = z.string().min(1).max(256)
 const remoteAccess = (providerFor: typeof defaultGitProvider) => z.strictObject({
+  ownerId: owner, connectionId: z.string().min(1).max(256),
   kind: z.enum(['github', 'gitlab']),
   repo: z.strictObject({ id: z.string().regex(/^\d+$/), fullName: z.string().min(1).max(1024), defaultBranch: z.string().min(1).max(1024) }),
   cloneURL: z.string().url(), token: z.string().min(1).max(16384),
@@ -82,7 +83,7 @@ export type WorkerResult<K extends WorkerOperation> = Awaited<ReturnType<ReturnT
 const requestLimit = 1024 * 1024
 const digest = (value: string) => createHash('sha256').update(value).digest()
 
-export function createAgentWorkerServer(services: WorkerServices, token: string, providerFor = defaultGitProvider) {
+export function createAgentWorkerServer(services: WorkerServices, token: string, providerFor = defaultGitProvider, verify?: () => Promise<import('../db/migrations/cutover').StorageGeneration>) {
   if (!token) throw new Error('Worker RPC token required')
   const expected = digest('Bearer ' + token)
   return createServer(async (req, res) => {
@@ -100,8 +101,11 @@ export function createAgentWorkerServer(services: WorkerServices, token: string,
         await send(authError(401, 'Unauthorized worker request'))
         return
       }
+      let generation
+      try { generation = await verify?.() }
+      catch { await send(authError(503, 'Worker storage generation is not ready.')); return }
       if (req.url === '/health' && req.method === 'GET') {
-        await send(Response.json({ ready: true }))
+        await send(Response.json({ ready: true, ...(generation ? { generation } : {}) }))
         return
       }
       if (req.method !== 'POST' || !req.url?.startsWith('/rpc/')) {

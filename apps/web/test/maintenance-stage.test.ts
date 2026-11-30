@@ -10,6 +10,9 @@ import Database from 'better-sqlite3'
 import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite'
 import { openSchemaConnection } from '../src/db/kysely-connection'
 import { migrateDatabase } from '../src/db/migrations'
+import type { StudioDb } from '../src/db/studio-db'
+import { StudioStore } from '../src/db/studio-store'
+import { StoryRepoManager } from '../src/lib/story-repo.server'
 import { cutoverIdentity } from '../src/db/migrations/0004_git_connections'
 import { createCatalogPlan, manifestDigest } from '../src/db/migrations/catalog-plan'
 import { inventoryOwnedStorage } from '../src/db/maintenance/owned-storage'
@@ -180,6 +183,15 @@ for (const local of [false, true]) for (const interruption of [null, 'SQL_ACTIVE
       assert.equal(git(final, 'rev-parse', 'HEAD'), sha)
       assert.equal(await readFile(join(final, 'story.md'), 'utf8'), 'private edit')
       assert.equal(git(final, 'rev-parse', '--path-format=absolute', '--git-common-dir'), local ? join(repo, '.git') : join(final, '..', '..', 'repo', '.git'))
+      const current = openSchemaConnection<StudioDb>({ backend: 'sqlite', path: join(data, 'studio.sqlite'), fileMustExist: true })
+      try {
+        const store = new StudioStore(current.shared)
+        const manager = new StoryRepoManager(store, data, 'local', undefined, { workspaceDir: workspace })
+        const retained = await manager.resolveThread('owner', 'thread')
+        assert.equal(retained.story.repositoryId, repositoryId)
+        assert.equal(retained.storyRoot, final)
+        assert.equal(await readFile(join(retained.storyRoot, 'story.md'), 'utf8'), 'private edit')
+      } finally { await current.shared.close() }
       const active = new SqliteSaver(new Database(join(data, 'checkpoints.sqlite')))
       try { assert.equal((await active.getTuple(config))?.checkpoint.channel_values.storyRoot, final) }
       finally { active.db.close() }

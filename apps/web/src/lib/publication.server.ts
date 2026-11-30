@@ -4,7 +4,7 @@ import type { ThreadKey } from '@noveltea/engine'
 import type { StudioStore } from '../db/studio-store'
 import type { StoryRepoManager } from './story-repo.server'
 import type { EmbeddedTurnService } from './embedded-turn-service.server'
-import { defaultGitProvider, assertRemoteAccess, type RemoteAccess, type GitHosting } from './git-hosting.server'
+import { defaultGitProvider, assertRemoteAccess, resolveRemoteAccess, type RemoteAccess, type GitHosting } from './git-hosting.server'
 import type { DraftReview, PublicationPreview, PublishRequest } from './publication'
 import { authError } from './session.server'
 import { commitShaSchema, pinnedHead, preflightRevision, pushPublication, verifyRemoteBranch } from './publication-git.server'
@@ -31,17 +31,17 @@ export class PublicationService {
         const { thread, story, storyRoot } = await this.repos.resolveThread(key.ownerId, key.threadId)
         if (thread.archivedAt || (story.sourceKind !== 'github' && story.sourceKind !== 'gitlab'))
           throw conflict('Publication requires an idle, remote-backed Thread.')
-        if (!commitShaSchema.safeParse(thread.baseSha).success || !story.remoteRepoId)
+        if (!commitShaSchema.safeParse(thread.baseSha).success || !story.remoteRepoId || thread.publicationTargetState !== 'pinned' || !thread.publicationTargetBranch)
           throw conflict('Thread has no verified remote baseline.')
         const revision = { worktreePath: thread.worktreePath, storyRoot, baseSha: thread.baseSha!, remoteBranch: thread.branchName }
         const commitSha = await pinnedHead(revision, request?.commitSha)
-        const { repo, provider, token } = access
-          ? { ...assertRemoteAccess(access, story.sourceKind, story.remoteRepoId),
-              provider: this.remoteProvider(access.kind) }
-          : await this.hosting.select(key.ownerId, story.sourceKind, story.remoteRepoId)
-        if (repo.fullName !== story.remoteFullName || repo.defaultBranch !== story.defaultBranch)
+        const authorized = await assertRemoteAccess(access ?? await resolveRemoteAccess(this.hosting, this.store, key.ownerId, story.sourceKind, story.remoteRepoId, story.connectionId),
+          this.store, key.ownerId, story.sourceKind, story.remoteRepoId, story.connectionId)
+        const { repo, token } = authorized
+        const provider = access ? this.remoteProvider(authorized.kind) : (await this.hosting.access(key.ownerId, authorized.kind, authorized.connectionId)).provider
+        if (repo.fullName !== story.remoteFullName || repo.defaultBranch !== thread.publicationTargetBranch)
           throw conflict('Repository identity or default branch changed. Reconnect the Story.')
-        const credentials = { provider: provider.kind, cloneURL: access?.cloneURL ?? provider.cloneURL(repo), token }
+        const credentials = { provider: provider.kind, cloneURL: authorized.cloneURL, token }
         const prior = await this.store.getPublication(key.ownerId, key.threadId)
         if (prior && (prior.provider !== provider.kind || prior.remoteBranch !== thread.branchName || prior.targetBranch !== repo.defaultBranch ||
           (prior.phase === 'linked' && prior.number === null)))

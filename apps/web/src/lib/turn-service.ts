@@ -1,7 +1,7 @@
 import type { ResumeTurnInput, Steering, ThreadInspection, ThreadKey, TurnEvent, TurnBudget } from '@noveltea/engine'
 import type { TurnTrace, TraceVersion } from './turn-trace'
 import type { StoryDiff } from './story-inspector'
-import type { ThreadMessages } from '../db/migrations/legacy-studio-db'
+import type { ThreadMessages } from '../db/studio-db'
 
 export type CreativeMode = 'collaborative' | 'autonomous'
 export type StartRequest = ThreadKey & { objective: string; mode?: CreativeMode; budget?: TurnBudget }

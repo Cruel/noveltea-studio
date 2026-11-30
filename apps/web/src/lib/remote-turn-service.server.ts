@@ -11,6 +11,12 @@ import { authError } from './session.server'
 
 export class AgentRpcClient {
   constructor(private readonly config: { url: string; token: string }) {}
+  async generation(): Promise<import('../db/migrations/cutover').StorageGeneration> {
+    const response = await fetch(this.config.url + '/health', { headers: { Authorization: 'Bearer ' + this.config.token },
+      redirect: 'error', signal: AbortSignal.timeout(5000) })
+    if (!response.ok) throw authError(503, 'Agent worker not ready.')
+    return (await response.json()).generation
+  }
   async response(name: WorkerOperation | 'events' | 'piCredentials', ownerId: string, args: unknown[], signal?: AbortSignal) {
     try {
       const response = await fetch(this.config.url + '/rpc/' + name, {
@@ -110,7 +116,7 @@ export function remoteWorkerClients(rpc: AgentRpcClient, store: StudioStore, hos
   const storyAccess = async (ownerId: string, storyId: string) => {
     const story = await store.getStory(ownerId, storyId)
     return story.sourceKind === 'github' || story.sourceKind === 'gitlab'
-      ? resolveRemoteAccess(hosting, ownerId, story.sourceKind, story.remoteRepoId!) : null
+      ? resolveRemoteAccess(hosting, store, ownerId, story.sourceKind, story.remoteRepoId!, story.connectionId) : null
   }
   const threadAccess = async (key: ThreadKey, status: 404 | 409) => {
     try {
@@ -125,7 +131,7 @@ export function remoteWorkerClients(rpc: AgentRpcClient, store: StudioStore, hos
     repos: {
       async createStory(ownerId: string, input: CreateStory) {
         const remote = input.sourceKind === 'github' || input.sourceKind === 'gitlab'
-          ? await resolveRemoteAccess(hosting, ownerId, input.sourceKind, input.remoteRepoId) : null
+          ? await resolveRemoteAccess(hosting, store, ownerId, input.sourceKind, input.remoteRepoId, (await store.findRepository(ownerId, input))?.connectionId) : null
         return rpc.call('createStory', ownerId, input, remote)
       },
       async createThread(ownerId: string, storyId: string, title: string) {

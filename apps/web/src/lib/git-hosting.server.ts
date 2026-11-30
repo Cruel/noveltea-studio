@@ -203,15 +203,15 @@ export class GitLabHostingProvider implements GitHostingProvider {
 export class GitHosting {
   private readonly tokenRequests = new Map<string, Promise<string>>()
   constructor(private readonly providers: Partial<Record<GitProvider, GitHostingProvider>>,
-    private readonly tokenFor: (ownerId: string, kind: GitProvider) => Promise<string>) {}
+    private readonly tokenFor: (ownerId: string, kind: GitProvider, connectionId?: string) => Promise<string>) {}
   get kinds() { return Object.keys(this.providers) as GitProvider[] }
-  async access(ownerId: string, kind: GitProvider) {
+  async access(ownerId: string, kind: GitProvider, connectionId?: string) {
     const provider = this.providers[kind]
     if (!provider) throw authError(403, 'Git host is not enabled.')
-    const key = JSON.stringify([ownerId, kind])
+    const key = JSON.stringify([ownerId, kind, connectionId ?? null])
     let pending = this.tokenRequests.get(key)
     if (!pending) {
-      pending = this.tokenFor(ownerId, kind).finally(() => this.tokenRequests.delete(key))
+      pending = this.tokenFor(ownerId, kind, connectionId).finally(() => this.tokenRequests.delete(key))
       this.tokenRequests.set(key, pending)
     }
     return { provider, token: await pending }
@@ -220,8 +220,8 @@ export class GitHosting {
     const { provider, token } = await this.access(ownerId, kind)
     return provider.listRepositories(token)
   }
-  async select(ownerId: string, kind: GitProvider, id: string) {
-    const { provider, token } = await this.access(ownerId, kind)
+  async select(ownerId: string, kind: GitProvider, id: string, connectionId?: string) {
+    const { provider, token } = await this.access(ownerId, kind, connectionId)
     const repo = await provider.getRepository(token, id)
     if (!repo) throw authError(404, 'Repository is not accessible.')
     return { repo, provider, token }
@@ -231,20 +231,29 @@ export function createGitHosting(config: AuthConfig, store: StudioStore, auth?: 
   return new GitHosting(config.mode === 'oauth' ? {
     ...(config.providers.github && { github: configuredGitProvider('github', config.gitHosts?.github ?? {}) }),
     ...(config.providers.gitlab && { gitlab: configuredGitProvider('gitlab', config.gitHosts?.gitlab ?? {}) }),
-  } : {}, async (ownerId, kind) => {
+  } : {}, async (ownerId, kind, connectionId) => {
     if (!auth) throw reconnect(kind)
-    return repositoryToken(auth, store, ownerId, kind)
+    const connection = await store.gitConnection(ownerId, kind, connectionId)
+    // #55 supplies the independent credential resolver. A login-backed
+    // connection always references the exact grant, never the first account.
+    if (!connection || connection.authorizationSource !== 'login' || !connection.loginAccountId) throw reconnect(kind)
+    return repositoryToken(auth, { gitAccountId: async () => connection.loginAccountId! }, ownerId, kind)
   })
 }
 
 /** Per-call credential envelope. Never stored in the application database or Git configuration. */
-export type RemoteAccess = { kind: GitProvider; repo: RemoteRepository; cloneURL: string; token: string }
-export async function resolveRemoteAccess(hosting: GitHosting, ownerId: string, kind: GitProvider, id: string): Promise<RemoteAccess> {
-  const { repo, provider, token } = await hosting.select(ownerId, kind, id)
-  return { kind, repo, cloneURL: provider.cloneURL(repo), token }
+export type RemoteAccess = { ownerId: string; connectionId: string; kind: GitProvider; repo: RemoteRepository; cloneURL: string; token: string }
+export async function resolveRemoteAccess(hosting: GitHosting, store: StudioStore, ownerId: string, kind: GitProvider, id: string, binding?: string | null): Promise<RemoteAccess> {
+  if (binding === null) throw reconnect(kind)
+  const connection = await store.gitConnection(ownerId, kind, binding)
+  if (!connection) throw reconnect(kind)
+  const { repo, provider, token } = await hosting.select(ownerId, kind, id, connection.id)
+  return { ownerId, connectionId: connection.id, kind, repo, cloneURL: provider.cloneURL(repo), token }
 }
-export function assertRemoteAccess(access: RemoteAccess, kind: GitProvider, id: string) {
-  if (access.kind !== kind || access.repo.id !== id || !access.token) throw authError(403, 'Repository access mismatch.')
+export async function assertRemoteAccess(access: RemoteAccess, store: StudioStore, ownerId: string, kind: GitProvider, id: string, binding?: string | null) {
+  if (access.ownerId !== ownerId || access.kind !== kind || access.repo.id !== id || !access.token ||
+      binding === null || (binding !== undefined && access.connectionId !== binding) ||
+      !await store.gitConnection(ownerId, kind, access.connectionId)) throw authError(403, 'Repository access mismatch.')
   return access
 }
 
