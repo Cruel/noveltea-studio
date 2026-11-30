@@ -23,7 +23,7 @@ import { Skeleton } from './ui/skeleton'
 
 type Workspace = Awaited<ReturnType<typeof getWorkspace>>
 type Selection = NonNullable<Awaited<ReturnType<typeof resolveWorkspace>>>
-type Action = () => Promise<void>
+type Action = () => Promise<void | 'navigated'>
 
 export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
   const queryClient = useQueryClient()
@@ -67,7 +67,15 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
   const mutation = useMutation({
     mutationFn: (action: Action) => action(),
     onMutate: () => setActionError(''),
-    onSuccess: async () => { await queryClient.invalidateQueries({ queryKey: ['workspace'] }); await router.invalidate(); setForm(null); setDeleteTarget(null) },
+    onSuccess: async outcome => {
+      // Navigation already reloads the authorized destination. Invalidating it
+      // again can cancel a just-started route loader on the next navigation.
+      if (outcome !== 'navigated') {
+        await queryClient.invalidateQueries({ queryKey: ['workspace'] })
+        await router.invalidate({ sync: true })
+      }
+      setForm(null); setDeleteTarget(null)
+    },
     onError: e => setActionError(e instanceof Error ? e.message : 'Request failed'),
   })
   const busy = mutation.isPending
@@ -85,6 +93,7 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
         const result = await createThread({ data: { storyId: story.id, title: name } })
         await queryClient.invalidateQueries({ queryKey: ['workspace'] })
         await goThread(story.id, result.id)
+        return 'navigated'
       } else if (form === 'rename' && thread) {
         await renameThread({ data: { id: thread.id, title: name } })
       }
@@ -107,7 +116,7 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
                 <PublishSheet key={thread.id} threadId={thread.id} provider={story.sourceKind} disabled={busy || publicationDisabled} />}
               <Button ref={threadSettingsTrigger} variant="ghost" size="sm" aria-label="Thread settings" onClick={() => setThreadSettingsId(v => v === thread.id ? null : thread.id)}><Settings />{thread.defaultMode === 'autonomous' ? 'Autonomous' : 'Collaborative'}</Button>
               <IconButton label="Rename Thread" disabled={busy} onClick={() => openForm('rename', thread.title)}><Pencil /></IconButton>
-              <IconButton label="Archive Thread" disabled={busy} onClick={() => mutation.mutate(async () => { await archiveThread({ data: thread.id }); await queryClient.invalidateQueries({ queryKey: ['workspace'] }); await goStory(thread.storyId) })}><Archive /></IconButton>
+              <IconButton label="Archive Thread" disabled={busy} onClick={() => mutation.mutate(async () => { await archiveThread({ data: thread.id }); await queryClient.invalidateQueries({ queryKey: ['workspace'] }); await goStory(thread.storyId); return 'navigated' })}><Archive /></IconButton>
               <IconButton ref={deleteTrigger} label="Delete Thread" disabled={busy} onClick={() => { setActionError(''); setDeleteTarget(thread); setForm(null) }}><Trash2 /></IconButton>
             </div>}
           </div>
@@ -131,7 +140,13 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
           {form === 'story' && <NewStoryForm repositories={data?.repositories ?? []} busy={busy} onCancel={() => setForm(null)}
             onCreate={request => mutation.mutate(async () => {
               const result = await createStory({ data: request })
-              await queryClient.invalidateQueries({ queryKey: ['workspace'] }); await goStory(result.id)
+              await Promise.all([
+                queryClient.invalidateQueries({ queryKey: ['workspace'] }),
+                queryClient.invalidateQueries({ queryKey: ['repository-catalog'] }),
+                queryClient.invalidateQueries({ queryKey: ['repository-detail'] }),
+              ])
+              await goStory(result.id)
+              return 'navigated'
             })} />}
           {form && form !== 'story' && <form className="grid gap-3" onSubmit={submit}>
             <Field><FieldLabel htmlFor="thread-title">Title</FieldLabel><Input id="thread-title" autoFocus required maxLength={200} value={name} onChange={e => setName(e.target.value)} /></Field>
@@ -141,7 +156,7 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
       </DialogContent>
     </Dialog>
     <DeleteThreadDialog title={deleteTarget?.title} busy={busy} error={actionError} trigger={deleteTrigger}
-      onClose={() => setDeleteTarget(null)} onConfirm={() => { if (deleteTarget) mutation.mutate(async () => { await deleteThread({ data: deleteTarget.id }); await queryClient.invalidateQueries({ queryKey: ['workspace'] }); await goStory(deleteTarget.storyId) }) }} />
+      onClose={() => setDeleteTarget(null)} onConfirm={() => { if (deleteTarget) mutation.mutate(async () => { await deleteThread({ data: deleteTarget.id }); await queryClient.invalidateQueries({ queryKey: ['workspace'] }); await goStory(deleteTarget.storyId); return 'navigated' }) }} />
     {thread && !archived && <SettingsOverlay key={thread.id} open={threadSettingsId === thread.id} threadId={thread.id}
       trigger={threadSettingsTrigger} onClose={() => setThreadSettingsId(null)} />}
   </main>

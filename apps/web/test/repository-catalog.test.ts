@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import type { DatabaseOptions } from '../src/db/kysely-connection'
+import { withDisposablePostgres } from '../src/db/disposable-postgres'
 import { StudioStore } from '../src/db/studio-store'
 import { openCurrentTestDatabase, seedGitConnections } from './current-schema-fixture'
 import { GitHosting } from '../src/lib/git-hosting.server'
 import { RepositoryCatalog } from '../src/lib/repository-catalog.server'
 import type { GitHostingProvider } from '../src/lib/git-hosting.server'
 
-test('catalog registration is owner scoped, deduplicates stable identities, and refreshes without cloning', async () => {
-  const db = await openCurrentTestDatabase({ backend: 'sqlite', path: ':memory:' })
+async function registrationTest(options: DatabaseOptions) {
+  const db = await openCurrentTestDatabase(options)
   try {
     const store = new StudioStore(db.shared)
     for (const id of ['alice', 'bob']) {
@@ -40,12 +42,12 @@ test('catalog registration is owner scoped, deduplicates stable identities, and 
     await assert.rejects(catalog.refresh('alice', first.id), e => e instanceof Response && e.status === 404)
     assert.equal((await catalog.list('alice', false))[0]?.remoteFullName, fullName)
   } finally { await db.shared.close() }
-})
+}
 
-test('discovery isolates connection failures, deduplicates identities and requires explicit verified rebinding', async () => {
+async function discoveryTest(options: DatabaseOptions) {
   const { randomBytes } = await import('node:crypto')
   const { GitConnectionService } = await import('../src/lib/git-connections.server')
-  const db = await openCurrentTestDatabase({ backend: 'sqlite', path: ':memory:' })
+  const db = await openCurrentTestDatabase(options)
   try {
     const store = new StudioStore(db.shared)
     await store.ensureUser({ id: 'alice', name: 'Alice', email: 'alice@test.invalid', role: 'author' })
@@ -76,7 +78,16 @@ test('discovery isolates connection failures, deduplicates identities and requir
     assert.equal(updated.connectionId, b.id)
     assert.equal((await catalog.discover('alice', await connections.list('alice'))).candidates[0]!.registeredId, registered.id)
   } finally { await db.shared.close() }
-})
+}
+
+const pgURL = process.env.NT_TEST_PG_URL ?? process.env.DATABASE_URL
+for (const [name, run] of [
+  ['catalog registration is owner scoped, deduplicates stable identities, and refreshes without cloning', registrationTest],
+  ['discovery isolates connection failures, deduplicates identities and requires explicit verified rebinding', discoveryTest],
+] as const) {
+  test(name + ' (SQLite)', () => run({ backend: 'sqlite', path: ':memory:' }))
+  test(name + ' (Postgres)', { skip: !pgURL }, () => withDisposablePostgres(pgURL!, run))
+}
 
 test('GitHub installation and repository pagination and GitLab project pagination exclude denied projects', async t => {
   const { GitHubHostingProvider, GitLabHostingProvider } = await import('../src/lib/git-hosting.server')

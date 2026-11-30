@@ -300,6 +300,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     [provider.toUpperCase() + '_CLIENT_ID']: 'fixture', [provider.toUpperCase() + '_CLIENT_SECRET']: 'fixture',
     [provider.toUpperCase() + '_API_URL']: host.apiURL + (mobile ? '/api/v4' : ''), [provider.toUpperCase() + '_GIT_URL']: host.gitURL,
     NT_AGENT_RPC_URL: worker.url, NT_AGENT_RPC_TOKEN: worker.token,
+    GITHUB_APP_SLUG: 'noveltea-fixture',
   }, stdio: ['ignore', 'pipe', 'pipe'] })
   let logs = ''
   server.stdout.on('data', chunk => { logs += chunk })
@@ -348,11 +349,26 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await capture('account-menu')
     await page.keyboard.press('Escape')
     await page.getByRole('menu').waitFor({ state: 'hidden' })
+    const remoteRequestsBeforeCatalog = host.requests.length
     await page.getByRole('link', { name: 'Repositories', exact: true }).click()
+    await page.getByText('No registered repositories.', { exact: false }).waitFor()
+    assert.equal(host.requests.length, remoteRequestsBeforeCatalog, 'Registered catalog must not enumerate providers')
     await page.getByRole('link', { name: 'Add repository', exact: true }).click()
     await page.getByText('org/repo', { exact: true }).waitFor()
+    if (!mobile) {
+      const install = page.getByRole('link', { name: /Configure GitHub App access/ })
+      assert.equal(await install.getAttribute('href'), 'https://github.com/apps/noveltea-fixture/installations/new')
+      const beforeReturn = host.requests.filter(r => r.startsWith('/user/installations?')).length
+      await page.goto(base + '/api/github/install/callback?installation_id=999&setup_action=update')
+      await page.getByText('org/repo', { exact: true }).waitFor()
+      assert.ok(host.requests.filter(r => r.startsWith('/user/installations?')).length > beforeReturn, 'Installation return must recheck provider access')
+      assert.equal((await store.listRepositories(user.id, false)).length, 0, 'Untrusted installation return must not register a repository')
+    }
     await page.getByRole('button', { name: 'Add', exact: true }).click()
     await page.getByRole('heading', { name: 'org/repo', exact: true }).waitFor()
+    assert.equal((await store.listRepositories(user.id, false)).length, 1)
+    assert.equal((await store.listStories(user.id)).length, 0)
+    assert.equal(host.gitAuth.length, 0, 'Registration and catalog browsing must not clone or fetch')
     await page.getByRole('link', { name: 'NovelTea Studio home' }).click()
     if (mobile) await page.getByRole('button', { name: 'Open Stories and Threads' }).click()
     await page.getByRole('button', { name: 'New Story', exact: true }).click()
@@ -659,17 +675,19 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await navigation('Main')
     await page.locator('.chat-header').getByText('Main', { exact: true }).waitFor()
     await navigation('Scratch')
+    await page.locator('.chat-header').getByText('Scratch', { exact: true }).waitFor()
     await page.getByRole('button', { name: 'Rename Thread' }).click()
     await page.getByLabel('Title', { exact: true }).fill('Temporary')
     await page.getByRole('button', { name: 'Save', exact: true }).click()
     await page.locator('.chat-header').getByText('Temporary', { exact: true }).waitFor()
-    const remove = page.getByRole('button', { name: 'Delete Thread', exact: true })
+    await page.getByRole('dialog', { name: 'Rename Thread' }).waitFor({ state: 'hidden' })
+    const remove = page.locator('.chat-header').getByRole('button', { name: 'Delete Thread', exact: true })
     await remove.focus()
     await remove.press('Enter')
     const confirmDelete = page.getByRole('alertdialog', { name: 'Delete Temporary?' })
     await confirmDelete.waitFor()
     await page.keyboard.press('Escape')
-    await confirmDelete.waitFor({ state: 'hidden' })
+    await page.getByRole('alertdialog').waitFor({ state: 'hidden' })
     await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Delete Thread')
     await remove.click()
     await page.getByRole('alertdialog').getByRole('button', { name: 'Delete Thread' }).click()

@@ -46,7 +46,7 @@ function RepositoryDetails() {
       </div>}
       <h2 className="font-semibold">Stories</h2>
       {!data.stories.length && <p className="text-muted-foreground">No Stories registered in this repository yet.</p>}
-      {data.stories.map(s => <Link key={s.id} to="/stories/$storyId" params={{ storyId: s.id }} className="flex items-center justify-between gap-2 py-1"><span>{s.title}{s.archivedAt ? ' (Archived)' : ''}</span><span className="text-sm text-muted-foreground">{s.storySubdir || '/'}</span></Link>)}
+      {data.stories.map(s => <Link key={s.id} to="/stories/$storyId" preload={false} params={{ storyId: s.id }} className="flex items-center justify-between gap-2 py-1"><span>{s.title}{s.archivedAt ? ' (Archived)' : ''}</span><span className="text-sm text-muted-foreground">{s.storySubdir || '/'}</span></Link>)}
     </>}
   </div></main></StudioShell>
 }

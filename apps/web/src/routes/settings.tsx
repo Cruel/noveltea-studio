@@ -49,7 +49,7 @@ function SettingsPage() {
   return <StudioShell user={user} authMode={authMode}>
     <main aria-label="Settings" className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
       <div className="mx-auto grid w-full max-w-3xl content-start gap-4">
-        <div className="flex items-center justify-between gap-2"><h1 className="text-xl font-semibold">Settings</h1><Link {...destination} className="text-sm text-primary">Back to workspace</Link></div>
+        <div className="flex items-center justify-between gap-2"><h1 className="text-xl font-semibold">Settings</h1><Link {...destination} preload={false} className="text-sm text-primary">Back to workspace</Link></div>
         {saved && <p role="status" className="text-sm">Settings saved.</p>}
         <WorkspaceSettingsTabs authMode={authMode} section={section} onSectionChange={value => void navigate({ search: previous => ({ ...previous, section: value }), replace: true })}
           onCredentialsChanged={async () => { await owner.refetch() }}

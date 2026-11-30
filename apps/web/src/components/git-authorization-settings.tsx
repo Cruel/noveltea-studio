@@ -138,7 +138,12 @@ export function GitAuthorizationSettings({ section, callbackError, result }: { s
         return
       }
       client.setQueryData(queryKey, value)
-      await client.invalidateQueries({ queryKey: ['workspace'] })
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['workspace'] }),
+        client.invalidateQueries({ queryKey: ['repository-catalog'] }),
+        client.invalidateQueries({ queryKey: ['repository-detail'] }),
+        client.invalidateQueries({ queryKey: ['repository-discovery'] }),
+      ])
       setMessage('Authorization settings updated.')
     } catch (e) { setError(e instanceof Error ? e.message : 'Unable to update authorization.') }
     finally { setBusy(false) }
