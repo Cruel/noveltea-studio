@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import { sql } from 'kysely'
 import { openSchemaConnection } from '../../src/db/kysely-connection'
 import { openCheckpointer } from '../../src/lib/checkpointer.server'
+import Database from 'better-sqlite3'
+import { Pool } from 'pg'
 import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite'
 import type { DisposableState } from './disposable-state'
 
@@ -48,6 +50,22 @@ export async function withSaver<T>(state: DisposableState, fn: (saver: Awaited<R
   try { return await fn(saver) }
   finally { if (saver instanceof SqliteSaver) saver.db.close(); else await saver.end() }
 }
+export async function checkpointManifest(state: DisposableState) {
+  const sort = (rows: unknown[]) => rows.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
+  if (state.options.backend === 'sqlite') {
+    const db = new Database(join(state.data, 'checkpoints.sqlite'), { readonly: true, fileMustExist: true })
+    try {
+      return Object.fromEntries(['checkpoints', 'writes'].map(table => [table, sort(db.prepare('select * from ' + table).all())]))
+    } finally { db.close() }
+  }
+  const pool = new Pool(state.options.connection)
+  try {
+    const tables = ['checkpoint_migrations', 'checkpoints', 'checkpoint_blobs', 'checkpoint_writes']
+    return Object.fromEntries(await Promise.all(tables.map(async table =>
+      [table, sort((await pool.query('select * from studio_checkpoints.' + table)).rows)])))
+  } finally { await pool.end() }
+}
+
 export async function gitManifest(repo: string, worktree: string) {
   const files: Record<string, string> = {}
   for (const entry of await readdir(worktree, { recursive: true, withFileTypes: true })) {

@@ -3,6 +3,7 @@ import { cp, mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { Pool } from 'pg'
 import type { DatabaseOptions } from '../../src/db/kysely-connection'
 
@@ -25,6 +26,7 @@ const quote = (id: string) => '"' + id + '"'
 export async function withDisposableState<T>(
   backend: Backend, url: string | undefined, run: (state: DisposableState) => Promise<T>,
 ): Promise<T> {
+  if (backend === 'postgres' && !url) throw new Error('A disposable PostgreSQL URL is required')
   const root = await mkdtemp(join(tmpdir(), 'studio-migration-cert-'))
   const data = join(root, 'data')
   const git = join(root, 'git')
@@ -62,7 +64,7 @@ export async function withDisposableState<T>(
         const args = coordinated
           ? ['--import', 'tsx', '--input-type=module', '-e', "import { initializeSchema } from './src/db/compose-init.ts'; await initializeSchema('migrate'); await initializeSchema('verify')"]
           : ['--import', 'tsx', 'src/db/migrate-cli.ts']
-        execFileSync(process.execPath, args, { env, stdio: 'pipe' })
+        execFileSync(process.execPath, args, { cwd: fileURLToPath(new URL('../../', import.meta.url)), env, stdio: 'pipe' })
       },
       async backup() {
         const directory = await mkdtemp(join(root, 'backup-'))

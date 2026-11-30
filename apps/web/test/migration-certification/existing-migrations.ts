@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, writeFile, rm, readFile } from 'node:fs/promises'
+import { mkdir, writeFile, rename, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { openSchemaConnection } from '../../src/db/kysely-connection'
 import { symmetricEncrypt, symmetricDecrypt } from 'better-auth/crypto'
@@ -7,7 +7,7 @@ import { seal, unseal } from '../../src/lib/pi-credential-store.server'
 import { assertDatabaseReady, migrateDatabase } from '../../src/db/migrations'
 import { withDisposableState, type Backend, type DisposableState } from './disposable-state'
 import { certify, stages, type Stage } from './harness'
-import { databaseManifest, schemaManifest, git, gitManifest, withSaver } from './manifest'
+import { databaseManifest, schemaManifest, checkpointManifest, git, gitManifest, withSaver } from './manifest'
 
 const now = '2026-11-01T00:00:00.000Z'
 const dates = { createdAt: now, updatedAt: now }
@@ -38,15 +38,15 @@ async function seedHistorical(state: DisposableState) {
 
 async function historicalScenario(state: DisposableState, fresh: Awaited<ReturnType<typeof schemaManifest>>) {
   await seedHistorical(state)
-  const capture = () => databaseManifest(state)
+  const capture = async () => ({ rows: await databaseManifest(state), schema: await schemaManifest(state) })
   await certify({
     capture, backup: state.backup, restore: state.restore, discard: state.discard,
     preflight: async () => {}, stage: async () => {}, activate: async () => {},
     migrate: () => state.migrate(false),
-    async verify(before, after) {
+    async verify({ rows: before }, { rows: after, schema }) {
       assert.deepEqual(after.kysely_migration?.map(row => row.name).sort(), ['0001_initial', '0002_steering_delivery', '0003_multi_user'])
       for (const row of before.kysely_migration!) assert.ok(after.kysely_migration!.some(actual => actual.name === row.name && actual.timestamp === row.timestamp))
-      assert.deepEqual(await schemaManifest(state), fresh)
+      assert.deepEqual(schema, fresh)
       for (const [table, rows] of Object.entries(before)) {
         if (table === 'kysely_migration') continue
         assert.equal(after[table]?.length, rows.length, table)
@@ -69,18 +69,13 @@ async function seedCurrent(state: DisposableState) {
   git(repo, 'init', '-b', 'main')
   git(repo, 'config', 'user.name', 'Certification')
   git(repo, 'config', 'user.email', 'cert@example.invalid')
-  await writeFile(join(repo, 'story.md'), 'Original\n')
-  git(repo, 'add', 'story.md'); git(repo, 'commit', '-m', 'baseline')
+  for (const id of ['story', 'remote-other', 'local', 'managed']) {
+    const dir = join(repo, id)
+    await mkdir(dir)
+    await writeFile(join(dir, 'story.md'), 'Original\n')
+  }
+  git(repo, 'add', '.'); git(repo, 'commit', '-m', 'baseline')
   const base = git(repo, 'rev-parse', 'HEAD')
-  git(repo, 'worktree', 'add', '-b', 'studio/thread-a', worktree, base)
-  await writeFile(join(worktree, 'story.md'), 'Private revision\n')
-  git(worktree, 'commit', '-am', 'private revision')
-  const head = git(worktree, 'rev-parse', 'HEAD')
-  git(repo, 'update-ref', 'refs/studio/checkpoints/thread-a', head)
-  await writeFile(join(worktree, 'story.md'), 'Staged\n')
-  git(worktree, 'add', 'story.md')
-  await writeFile(join(worktree, 'story.md'), 'Unstaged\n')
-  await writeFile(join(worktree, 'draft.md'), 'Untracked\n')
   // Legacy layout: one independent cache per Story, even when provider IDs match.
   const sources = new Map([['remote-a', repo]])
   for (const id of ['remote-b', 'remote-other', 'local', 'managed']) {
@@ -88,6 +83,15 @@ async function seedCurrent(state: DisposableState) {
     git(state.git, 'clone', '--no-hardlinks', repo, source)
     sources.set(id, source)
   }
+  git(repo, 'worktree', 'add', '-b', 'studio/thread-a', worktree, base)
+  await writeFile(join(worktree, 'story', 'story.md'), 'Private revision\n')
+  git(worktree, 'commit', '-am', 'private revision')
+  const head = git(worktree, 'rev-parse', 'HEAD')
+  git(repo, 'update-ref', 'refs/studio/checkpoints/thread-a', head)
+  await writeFile(join(worktree, 'story', 'story.md'), 'Staged\n')
+  git(worktree, 'add', 'story/story.md')
+  await writeFile(join(worktree, 'story', 'story.md'), 'Unstaged\n')
+  await writeFile(join(worktree, 'story', 'draft.md'), 'Untracked\n')
   const { db, shared } = openSchemaConnection(state.options)
   try {
     for (const owner of ['a', 'b']) {
@@ -102,7 +106,7 @@ async function seedCurrent(state: DisposableState) {
       ['remote-other', 'a', 'gitlab'], ['local', 'a', 'local'], ['managed', 'b', 'managed']] as const) {
       const remote = sourceKind === 'github' || sourceKind === 'gitlab'
       await db.insertInto('stories').values({ id, ownerId, sourceKind, title: id, repoPath: sources.get(id)!,
-        storySubdir: id, remoteRepoId: remote ? 'shared-provider-id' : null, remoteFullName: remote ? 'fixture/repo' : null,
+        storySubdir: id === 'remote-a' || id === 'remote-b' ? 'story' : id, remoteRepoId: remote ? 'shared-provider-id' : null, remoteFullName: remote ? 'fixture/repo' : null,
         defaultBranch: remote ? 'main' : null, ...dates }).execute()
     }
     for (const ownerId of ['a', 'b']) {
@@ -127,6 +131,11 @@ async function seedCurrent(state: DisposableState) {
       channel_values: { state: { commitSha: head, interrupted: true } }, channel_versions: { state: 1 },
       versions_seen: {} }, { source: 'loop', step: 1, parents: {} }, { state: 1 })
     await saver.putWrites(saved, [['state', { pending: true }]], 'fixture-task', 'fixture/path')
+    const archivedId = '00000000-0000-4000-8000-000000000002'
+    const archived = await saver.put({ configurable: { thread_id: 'thread-b', checkpoint_ns: '' } },
+      { v: 1, id: archivedId, ts: now, channel_values: { state: { commitSha: base } },
+        channel_versions: { state: 1 }, versions_seen: {} }, { source: 'loop', step: 1, parents: {} }, { state: 1 })
+    await saver.putWrites(archived, [['state', { archived: true }]], 'archived-task', 'archive/path')
   })
   return { repo, worktree, head, sources }
 }
@@ -135,6 +144,8 @@ async function coordinatedScenario(state: DisposableState, fault?: { stage: Stag
   const { repo, worktree, head, sources } = await seedCurrent(state)
   const capture = async () => ({
     database: await databaseManifest(state),
+    schema: await schemaManifest(state),
+    checkpointStorage: await checkpointManifest(state),
     git: await gitManifest(repo, worktree),
     archivedGit: await gitManifest(sources.get('remote-b')!, join(state.git, 'worktree-b')),
     otherGit: await Promise.all(['remote-other', 'local', 'managed'].map(id => gitManifest(sources.get(id)!, sources.get(id)!))),
@@ -147,8 +158,8 @@ async function coordinatedScenario(state: DisposableState, fault?: { stage: Stag
   // Exercise actual migration/verification entry points; the only converter
   // here is a synthetic, logically neutral staged replacement. On the first
   // selected attempt also corrupt all three stores to prove recovery.
-  const probe = join(worktree, 'draft.md')
-  const staged = join(state.root, 'staged-probe')
+  const probe = join(worktree, 'story', 'draft.md')
+  const staged = join(state.data, 'staged-probe')
   let corrupt = fault?.stage === 'migrate' && fault.when === 'after'
   await certify({
     capture, backup: state.backup, restore: state.restore, discard: state.discard,
@@ -162,12 +173,12 @@ async function coordinatedScenario(state: DisposableState, fault?: { stage: Stag
         try { await db.deleteFrom('threadMessages').where('id', '=', 'message-a').execute() }
         finally { await shared.close() }
         await withSaver(state, saver => saver.deleteThread('thread-a'))
+        git(repo, 'update-ref', '-d', 'refs/studio/checkpoints/thread-a')
         await writeFile(probe, 'Interrupted conversion corruption\n')
       }
     },
     activate: async () => {
-      await writeFile(probe, await readFile(staged))
-      await rm(staged)
+      await rename(staged, probe)
     },
     async verify(before, after) {
       assert.deepEqual(after, before)
