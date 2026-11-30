@@ -1,6 +1,6 @@
 # Milestone 4 offline integrity certification (#53)
 
-Status: **partial certification; not release authorization**.
+Status: **offline integrity acceptance passed; not runtime or release authorization**.
 Execution date: 2026-11-30. Approved design revision: `165291b`.
 Implementation candidate: `6362fd56e5509bef8682c646183444a878dd2377`
 (parent `3595adc3ad1ca3ddc3dc924e725b2122dff6b2e2`).
@@ -84,24 +84,75 @@ written. Source values and secrets are not printed.
   machine paths, Pi boundary identity and non-COMPLETE/mismatched-generation
   readiness rejection. These tests ran with PostgreSQL enabled.
 
-## Outstanding certification
+## Follow-up certification — 0909d50
 
-This is not the entire §7 matrix. Still unproven are target-only clean
-installation equivalence; exhaustive mid-operation crash/retry tests
-(including database rebuild, individual receipt/rename writes, restore
-interruption); full populated integrated Publication/fork/history fixtures;
-all pathological Git inventory cases, and complete catalog query-plan
-equivalence. The future runtime role restart/health/COMPLETE and
-inspect/rewind/fork/resume/Publication operations require aligned services
-(#54 onward, #63/#64); they are not claimed here. Do not deploy.
+The follow-up implementation is commit `0909d5049331af3af798712d0a99b61463a097e6`.
+It adds real maintenance-process SIGKILL injection through an isolated test
+preload and synchronous diagnostic boundaries (no production fault switch).
 
-Independent standards review found no hard coding-standard violation and
-flagged backend-specific gate structure as a possible duplication; row
-comparison is shared, while engine-specific physical checks are deliberate.
-The configuration-check concern is covered by verifyFileBackup's
-unconditional comparison of both current and backup configuration hashes.
-The spec review flagged incomplete crash and clean-install coverage.
-The reported archived Story concern does not apply to 0003: the approved
-catalog conversion initializes replacement Story archivedAt to null;
-legacy Thread archivedAt is preserved and exercised. These review findings
-do not close the remaining certification gaps.
+The six-scenario Compose rehearsal passed:
+
+| Engine / scenario | Project | VERIFIED SHA-256 / recovery |
+| --- | --- | --- |
+| SQLite empty | nt53cert-b66906f3 | `d1f7098157bc6f9f6d0c3d2b83c8bad0c5426a8f260aa71825281d566a12a33b` |
+| SQLite populated | nt53cert-43a88a79 | `4aee11388144985b04f58756049b27e204248ab55453dd994efaac533811195f` |
+| SQLite interrupted activation | nt53cert-ee5800cc | Restoration passed |
+| PostgreSQL empty | nt53cert-a6a47d75 | `6b8c1f60f83d84f987f7f2f908bb5e5897f80da978437694e02771b27f252446` |
+| PostgreSQL populated | nt53cert-15f964aa | `796228c1d34bbee2904e1f8e5bb3b480857530d6bc613b5546f4b527436f3761` |
+| PostgreSQL interrupted activation | nt53cert-edada40d | Restoration passed |
+
+All six restored the original stores. Both populated projects recovered from
+seven process-loss injections: backup entry, stage DB copy, SQL shadow-graph
+rebuild, checkpoint precommit, Git object union, pre-stage-journal, and
+pre-verification-receipt. The SQLite interrupted-activation case recovered
+after removal of the old checkpoint file and two interrupted restores; the
+PG case recovered after checkpoint rewrite, file removal during restore,
+transactional database rename and pre-restore-journal. Each interruption
+left the startup gate closed. Additional local managed and external-local
+CLI cases proved recovery after repository relocation or external link
+repair, then another interruption while installing restored entries.
+The Compose cases use actual maintenance images and real database and Git
+stores; no provider calls or network-dependent SQL were required.
+
+The populated fixture now includes an archived Publication-bearing ancestor,
+a fork, linked and pending Publications, private draft/rescue refs, historical
+checkpoint IDs across two namespaces and pending review Send/author text.
+The fresh-schema entrypoint and populated migration match actual SQLite
+and PostgreSQL schema/constraint/index manifests; catalog and recent-Thread
+query plans use owner-scoped index access. PostgreSQL planner choices are
+not required to be identical to SQLite on tiny fixtures. The Git regression
+tests prove preservation of divergent non-ancestor upstream observations,
+different clone-created default branches, missing tracking refs and linked
+deletions; ambiguous dirty primary/index states, missing objects, unsafe
+admin symlinks, locks and unsupported object formats fail closed.
+The default-branch configuration correction ignores only the verified
+clone scaffold's original remote/merge pair when comparing common settings;
+source manifests retain the original observations.
+
+Additional executed checks:
+
+- `NT_DOCKER_TEST=1 pnpm cert:maintenance-compose`: six scenarios passed.
+- `NT_TEST_PG_ROLE_GRANTS=1 pnpm typecheck` and `pnpm test` with a disposable
+  PostgreSQL URL: engine 134 passed, 17 opt-in skips; web 180 passed,
+  2 opt-in skips; zero failures. The full suite ran before the last narrowly
+  scoped Git/schema/CLI crash test refinements.
+- Final affected tests: Git 6 passed, same-engine fresh/upgrade catalog 2
+  passed (neither engine skipped), managed/external CLI crash 2 passed.
+- `pnpm --filter @noveltea/studio typegen:check` and
+  `pnpm --filter @noveltea/studio schema:parity` with disposable PG: passed.
+  Generated current/historical types and cross-engine columns, defaults,
+  keys, foreign keys, checks, indexes and value parity verified.
+
+The Compose image run preceded the final narrow scaffold-config correction;
+that correction and the final manifest comparison were separately tested.
+No claim of exhaustive power-loss testing at every filesystem syscall is
+made. The standards review found no hard violation. The spec review found
+no demonstrated integrity defect but flagged the old certification record's
+unproven items and the breadth of the crash matrix. The executed follow-up
+cases above resolve the earlier Publication/fork/history, pathological Git,
+schema parity and major operation-boundary gaps. Actual role restart/health,
+authorization refresh, inspect/rewind/fork/resume, COMPLETE transitions and
+live cutover remain runtime/release certification (#54 onward, #63/#64).
+The clean schema comparison is the supported 0005 disposable entrypoint,
+not a future baseline migration. No runtime was released or live data
+changed.
