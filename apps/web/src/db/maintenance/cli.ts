@@ -157,14 +157,25 @@ async function main() {
       await verifyOfflineIntegrity(paths, pg)
       const options = pg ? { backend: 'postgres' as const, connection: { connectionString: pg.sourceUrl } }
         : { backend: 'sqlite' as const, path: join(paths.data, 'studio.sqlite'), fileMustExist: true }
-      const connection = openSchemaConnection<StudioDb>(options)
-      try {
-        const threads = await alignRetainedSparseWorktrees(connection.db, paths.workspace)
-        const digest = await writeMaintenanceEvidence(join(paths.dataStage, 'sparse-alignment.json'), { generation, integrity: journal.steps.VERIFIED, threads }, 0o600)
-        const current = await readMaintenanceJournal(paths.journalPath)
-        await writeMaintenanceEvidence(paths.journalPath, { ...current, steps: { ...current.steps, SPARSE_ALIGNED: digest } }, 0o640, true)
-        console.log('SPARSE_ALIGNED: retained Thread worktrees verified. Runtime remains blocked.')
-      } finally { await connection.shared.close() }
+      const align = async () => {
+        const connection = openSchemaConnection<StudioDb>(options)
+        try { return await alignRetainedSparseWorktrees(connection.db, paths.workspace) }
+        finally { await connection.shared.close() }
+      }
+      // Offline verification deliberately leaves the source database closed.
+      // Reopen it only under the maintenance lock, and close it before
+      // publishing alignment evidence even when alignment fails.
+      const threads = pg ? await withAdmin(pg, async admin => {
+        const database = sourceDatabase(pg)
+        try {
+          await allowConnections(admin, database, true)
+          return await align()
+        } finally { await allowConnections(admin, database, false) }
+      }) : await align()
+      const digest = await writeMaintenanceEvidence(join(paths.dataStage, 'sparse-alignment.json'), { generation, integrity: journal.steps.VERIFIED, threads }, 0o600)
+      const current = await readMaintenanceJournal(paths.journalPath)
+      await writeMaintenanceEvidence(paths.journalPath, { ...current, steps: { ...current.steps, SPARSE_ALIGNED: digest } }, 0o640, true)
+      console.log('SPARSE_ALIGNED: retained Thread worktrees verified. Runtime remains blocked.')
     } else {
       if (pg) await restorePostgresCutover(paths, pg)
       else await restoreSqliteCutover(paths)
