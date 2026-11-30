@@ -432,8 +432,9 @@ D/repos/O/S and D/worktrees/O/T is explicitly recognized by current
 StoryRepoManager.assertStoryAllowed/assertThreadPath; enumerate and convert
 these too, not just /cache. The new runtime accepts only target paths. Use
 existing non-bare primary checkout format for migrated repositories, keep it
-unmaterialized for remote (if legacy primary itself contains changes, block
-until approved preservation plan); no gratuitous repack or shallow conversion.
+unmaterialized for remote; classify legacy primary checkouts as described
+below before deciding whether working state needs preservation. No gratuitous
+repack or shallow conversion.
 New acquisitions (#54) use partial clone contract. Existing migrated full
 history is retained, not forcibly made shallow. Existing full Thread worktrees
 stay full in the **offline integrity stage**; #54 aligns them with sparse
@@ -455,6 +456,26 @@ without rows, refs without rows, incoming-* staging dirs, and orphan
 checkpoints are inventoried, never silently cleaned; explicit resolution
 required if not provably safe to retain. An evicted remote cache with zero
 Threads and no retained state may remain absent; no network reconstruction.
+
+For remote primary checkouts, distinguish the storage scaffold created by
+StoryRepoManager.clone (git clone --no-checkout, with no subsequent primary
+checkout in the normal runtime) from user working state. Inspect the index
+before any status invocation, using GIT_OPTIONAL_LOCKS=0 and read-only Git
+commands. A verified Studio-owned clone scaffold with valid HEAD, absent
+index and no filesystem entries outside its Git administrative directory
+is intentionally unmaterialized; a present but empty index is equivalent
+only if retained provenance establishes it was never populated. Git status
+may report every HEAD file as a staged deletion in this state; that alone
+is not a change. A materialized primary with clean index/worktree and no
+untracked or ignored data is also admissible; its contents remain
+reconstructible from the retained commit and are recorded in the source
+manifest. Any actual staged, unstaged, untracked or ignored data in a
+primary must be preserved and explicitly resolved before consolidation.
+An empty index with ambiguous provenance (e.g. possible intentional
+staging of all deletions), unexpected entries or a missing index in a
+nonempty working directory is not assumed to be a clone scaffold.
+The exception never applies to a linked Thread worktree, even when empty.
+Do not create/populate an index or reset a source to make it pass.
 
 For every common directory and worktree:
 - Capture realpath, lstat ownership/mode, Git object format (sha1/sha256),
@@ -495,9 +516,16 @@ For every common directory and worktree:
 
 1. Stage copies into protected sibling directories on the destination
    filesystem; each copy checks manifest, preserves bytes/modes and avoids
-   following symlinks. For remote groups select primary source by sorted Story
-   ID (not as identity/branch authority); copy its Git common directory and
+   following symlinks. For remote groups select a primary source as below
+   (not as identity/branch authority); copy its Git common directory and
    primary checkout without linked-worktree paths pointing at live storage.
+   Prefer an unmaterialized admissible primary when available (tie-break by
+   sorted Story ID); otherwise choose a clean primary by sorted Story ID.
+   Preserve the selected primary HEAD/index/files exactly for offline
+   integrity; other clean primary checkouts are reconstructible from retained
+   commits and their source manifests/backups. The primary HEAD is not an
+   upstream authority or Thread baseline. #54 may dematerialize a clean
+   primary after verification under maintenance; never discard actual edits.
    Merge remaining stores offline by importing their complete object inventory:
    copy verified loose objects and pack/index sets by content identity (same
    filename must have identical bytes or verified identical object sets; abort
@@ -509,24 +537,65 @@ For every common directory and worktree:
    refs/noveltea/migration/<sourceStoryId>/<objectSha> for commits required
    by checkpoint/history/reflog evidence. No ordinary cache eviction of
    retained worktrees, private refs or baseline refs.
-2. Union refs using Git ref transactions and symbolic-ref semantics; same
-   name+target is deduplicated only when semantics identical. Conflicting
-   heads, hidden refs, tracking refs, tags, symbolic targets or incompatible
-   config/reflog metadata block activation and produce per-source evidence.
-   Explicit approved resolution may retain differing origin/tag values under
-   refs/noveltea/migration/<sourceStoryId>/refs/<originalRef> with canonical
-   value selected by documented operator evidence, never overwrite private
-   Thread refs. Private branch/draft conflict requires remediation before
-   conversion; never rename Thread branch or change checkpoint ref to conceal
-   conflict. Also detect Git file/directory ref name collisions. Preserve
-   all original reflog records including old tips (retain source logs as
-   protected audit files under migration receipt if logs differ, preserve
-   canonical log where identical; no invented merged chronological log).
+2. Union refs using Git ref transactions and symbolic-ref semantics. Classify
+   refs by ownership and provenance before comparing names:
+   - Verified origin tracking refs (refs/remotes/origin/* excluding symbolic
+     HEAD) are upstream observations, not private branch authority. Distinct
+     cached tips, missing refs and divergent/non-ancestor observations are
+     normal. Automatically retain every observed direct target, including
+     the common value when identical, under
+     refs/noveltea/migration/<sourceStoryId>/refs/<originalRef>, preserving
+     exact object IDs. Inventory origin/HEAD symbolic targets and retain their
+     resolved commits under the same source-specific namespace when present;
+     record symbolic targets (including absent/dangling targets) in the
+     manifest. Do not copy a guessed origin/HEAD into the target. Remove
+     canonical origin tracking refs from the staged consolidated remote
+     store, including those with unanimous values: the first authorized,
+     identity-verified refresh establishes current upstream refs and
+     symbolic default HEAD from provider/Git evidence. No network during
+     migration. If refresh fails or authorization is unavailable, leave
+     canonical upstream refs absent, not fabricated from timestamps,
+     commit ancestry or the selected primary. Existing Thread operations
+     resolve retained SHAs and pinned targets directly, including native
+     validation, rewind, fork, and resume; new independent remote Threads
+     and Publication operations requiring upstream must refresh first.
+     Refresh updates only verified upstream refs/metadata, never existing
+     Thread branches or pinned Publication targets.
+     No runtime code may use the migration retention namespace as current
+     upstream authority. Preserve source refs/reflogs and pinned target
+     evidence in the manifest before removing canonical observations.
+   - Clone-created local default branch (refs/heads/<original-default>)
+     can also differ naturally between no-checkout clones. Classify as
+     scaffold only with retained clone provenance (e.g. initial clone
+     reflog, no subsequent private branch updates, not a Thread branch or
+     other user-owned ref). Preserve every verified scaffold tip under
+     the same source-specific retention scheme. Retain the selected
+     primary's local HEAD/branch as an inert scaffold; do not select it
+     as an upstream baseline. Non-scaffold local heads remain private;
+     an ambiguous collision with a scaffold or another private ref
+     blocks conversion. Never infer scaffold solely from a branch name.
+   - Tags and other refs with proven upstream-only provenance may retain
+     differing observations under source-specific refs; leave conflicting
+     canonical values unset until explicitly verified. If provenance is
+     unknown or private, conflicting direct/symbolic targets block
+     activation. Private Thread branches, draft/history/rescue refs,
+     stash and other private refs must preserve exact original names and
+     targets; deduplicate identical semantics only. Never rename a private
+     Thread branch or change a checkpoint ref to conceal a conflict.
+   Detect retention namespace collisions and Git file/directory ref name
+   collisions before updates; abort if they cannot be represented without
+   ambiguity. Preserve all original reflog records including old tips
+   (retain source logs as protected audit files alongside the migration
+   manifest if logs differ; preserve canonical private log where identical;
+   no invented merged chronological log). Retain direct objects reachable
+   from source observations, tags and reflog tips, not just current heads.
    Common config must be reconciled field-by-field: only known identity/path
    changes allowed, disable auto maintenance, keep credential-free origin;
    incompatible extensions/shallow boundaries require review (no naive union
    of shallow markers). For managed, use same copy and verification without
-   grouping unrelated repos. Old cache bytes remain in backup.
+   grouping unrelated repos or clearing its refs. Old cache bytes remain
+   in backup. Verify the union against the manifest including every
+   retention ref and recorded symbolic observation.
 3. Copy each linked checkout and its entire worktree admin directory, keeping
    HEAD/index/per-worktree state and files byte-equivalent. Assign admin
    name deterministically from Thread ID for owned worktrees; reserve other
@@ -666,70 +735,114 @@ generation contract changes (ordinary later migration history checked
 separately). Receipt columns available to controller read-only. This is
 a readiness receipt, not an activity table.
 
-Use durable private directory D/migrations/0005/<generationId> with immutable
-canonical manifest.json, backups manifest, and journal.json (v1, generationId,
-source schema history/hash, target schema version, source/target canonical roots,
-backup locations+digests, plan hash, stage receipts, phase, completed activation
-steps). Hash SHA-256 over deterministic UTF-8 canonical JSON (sorted keys,
-arrays in defined ID order, no secrets). Journal writes temp+fsync file+atomic
-rename+fsync parent, mode 0600/0700, retain one exclusive in-progress intent.
-Record before/after each irreversible substep with hashes; never log tokens
-or user content. Backup manifest paths restricted to trusted roots.
-Persistent generation receipts also:
-- D/storage-generation.json and W/storage-generation.json: v1, generationId,
-  manifestSha256, schemaVersion, written atomically/fsynced;
-- checkpoint store separate receipt table studio_storage_generation
-  (SQLite checkpoints DB, or PostgreSQL studio_checkpoints schema):
-  singleton INTEGER PK NOT NULL CHECK=1, generation_id TEXT NOT NULL,
-  manifest_sha256 TEXT NOT NULL, schema_version TEXT NOT NULL, created_at TEXT
-  NOT NULL; no defaults, no change to saver-owned table definitions/versions.
-  Write in same transaction as checkpoint conversion.
-- maintenance marker D/maintenance.json (generationId, phase) set durably
-  before any change; present blocks all normal startup/readiness even if
-  individual receipts match. Stage verifier is a separate offline command,
-  not runtime accepting mismatches.
+Use exactly four durable coordination representations: the app generation
+row above, the checkpoint generation row, the Git storage receipt, and one
+authoritative maintenance journal. Manifests/backups are evidence, not additional
+readiness state.
 
-Web, agent, embedded local, controller, init --verify-only and health readiness
-all fail closed if maintenance marker exists, missing generation, mismatch
-between app row, checkpoint receipt and both filesystem receipts, unexpected
-schema migration history or saver version. Current controller does not read
-checkpoint DB and must not be granted checkpoint content; controller verifies
-SQL generation row and filesystem receipts; checkpoint readiness is an
-init/web/worker gate before controller starts, and for controller use a
-read-only, non-secret D/checkpoint-generation.json attestation atomically
-written only after actual checkpoint receipt verification. Controller verifies
-this against D/W/app receipt. Current Compose init lacks W mount: grant W to the maintenance/init role
-for generation checks and verified migration, not web. Init writes a
-non-secret D/checkpoint-generation.json attestation and a second
-D/cache-generation.json attestation only after checking actual W receipt;
-web already mounts D, uses these attestations and verifies actual app and
-checkpoint receipts (no W access). Worker verifies actual W and checkpoint
-store; controller verifies actual W, app receipt and checkpoint attestation.
-Agent/controller health checks must fail if their actual generation changes;
-web readiness also depends on healthy agent/controller, not attestations
-alone. Current controller mounts D for SQLite DB; prefer read-only D mount
-for that role (verify SQLite WAL access in fixtures), do not extend access
-merely for readiness. Only web receives NT_GIT_CREDENTIAL_KEY.
-Compose dependency ordering and health checks enforce entire-stack gate;
-runtime services never run migration writer. Fresh install init with no
-existing content creates DB/checkpoint schema, generation UUID and empty
-manifest, same receipts, then enables readiness; local automatic init allowed
-only demonstrably fresh/DB-only compatible state, never populated conversion.
-Existing DB-only #49 readiness stays unchanged until #51 introduces gate.
+- Checkpoint receipt table studio_storage_generation (SQLite checkpoints DB,
+  or PostgreSQL studio_checkpoints schema): singleton INTEGER PK NOT NULL
+  CHECK=1, generation_id TEXT NOT NULL, manifest_sha256 TEXT NOT NULL,
+  schema_version TEXT NOT NULL, created_at TEXT NOT NULL; no defaults,
+  no change to saver-owned tables/versions. Write in same transaction as
+  checkpoint conversion.
+- W/storage-generation.json: v1, generationId, manifestSha256, schemaVersion;
+  write atomically/fsync only after all Git namespaces/admin links activated
+  and verified. It is the receipt for the actual W filesystem, not a copy
+  in D. Keep it outside per-Repository eviction scopes.
+- A single stable journal path: local D/migrations/journal.json; Compose
+  /maintenance/journal.json in a dedicated persistent named volume mounted
+  read-write only by the init/maintenance tool and read-only by runtime
+  roles. Use the same mount in both Compose variants; PostgreSQL controller
+  has tmpfs /data and PostgreSQL web has no /data mount, so D cannot be
+  the shared journal path in Compose. No access to checkpoint/Pi data or W
+  granted to a role just for readiness. In local mode the embedded service
+  reads the same D journal. Journal v1 includes generationId, manifestSha256,
+  source schema history/hash, target schema version, opaque plan/backup
+  references and hashes, phase, completed activation steps and digests.
+  Keep detailed manifests, roots, backup locations and restore instructions
+  in private D/migrations/0005/<generationId> (or trusted operator backup
+  storage); runtime-readable journal contains no credentials or authored
+  content. During QUIESCING/BACKED_UP, plan hash and later evidence fields
+  may be null until established; COMPLETE requires all final fields and
+  verification steps. Preserve the previous COMPLETE journal as backup
+  evidence before replacing it with a new intent. Journal is also the
+  maintenance marker: only a valid COMPLETE
+  phase for the expected generation permits runtime. Every other phase,
+  missing/corrupt/unreadable journal, or mismatch fails closed. No separate
+  maintenance marker, D generation receipt or filesystem attestations.
+  Keep completed journal durable; never remove it to enable readiness.
+
+Hash manifests using SHA-256 over deterministic UTF-8 canonical JSON
+(sorted keys, arrays in defined ID order, no secrets). Journal and filesystem
+receipt writes use temp+fsync file+atomic rename+fsync parent; private
+manifests mode 0600/0700 and journal directory/file restricted to the service
+UID/group with runtime mounts read-only. Under exclusive lifecycle lock,
+record before/after each irreversible substep; one in-progress generation.
+Journal references immutable evidence; never treat a phase alone as proof
+of storage consistency. An offline verifier may inspect in-progress
+generations; no normal runtime bypass.
+
+### Readiness by role
+
+Each role compares its actual available receipts to the journal's COMPLETE
+generation (generationId, manifestSha256 and storage schemaVersion) and
+validates its own schema where applicable. Do not broaden DB grants or
+mount private volumes merely to duplicate verification.
+
+| Role | Actual verification |
+| --- | --- |
+| Init/maintenance and embedded local | journal, app migration history and generation, checkpoint schema/version and generation, W generation; init needs trusted W mount in both Compose variants. |
+| Controller | journal, read-only app generation row via existing restricted SQL role, actual W receipt; owner/Repository/Thread mount checks; no checkpoint access. |
+| Agent worker | journal, app migration history/generation, checkpoint schema/version/generation, actual W receipt; controller readiness. |
+| Web | journal, app migration history/generation, authenticated agent readiness for same generation; no additional W or checkpoint access required. |
+
+Controller health fails on mismatch and worker checks controller health/
+generation over the existing authenticated controller boundary. Worker
+health fails on any local mismatch or controller unavailability/mismatch;
+web checks authenticated worker readiness/generation, including downstream
+controller readiness. Use existing RPC/SSE and health interfaces (extend
+readiness response with generation if needed), no new daemon or durable
+attestation. Compose startup dependency ordering remains init -> controller
+-> agent -> web, but startup ordering alone is insufficient: repeat checks
+on readiness probes and before accepting runtime operations/leases or
+reusing a service after restart; failure blocks new work and mount/RPC
+access, including direct web/worker calls, until consistency restored.
+Maintenance must quiesce all writers and acquire the exclusive lifecycle
+lock before mutation; readiness is not a replacement for that lock.
+Only web receives NT_GIT_CREDENTIAL_KEY. Current SQLite controller D
+mount/read-only query boundary and PostgreSQL column grants remain as
+specified in §3; do not grant checkpoint contents to controller.
+Init --verify-only performs full actual-store checks and never repairs
+mismatches. Fresh install requires demonstrably empty stores and no prior
+journal, then uses the same journal lifecycle and three receipts to
+initialize the empty generation. Missing journal on existing target data
+requires explicit verified recovery, never automatic fresh init. Local
+automatic init allowed only for demonstrably fresh/DB-only compatible
+state; never populated conversion. Existing DB-only #49 readiness stays
+unchanged until #51 introduces gate.
 
 ### Ordered operator protocol
 
-0. **Preflight and quiesce.** Verify approved design/plan and exact old migration
-   history; maintenance flag and exclusive deployment lifecycle lock (extend
-   current Compose controller lifecycle lock; external process/operator lock
-   must cover local mode too). Disable ingress and new Turns/auth refresh/
-   Publication, drain in-flight external writes (uncertain Publication intent
-   retained, no replay); settle or persist interruption at checkpoint, stop
-   web/worker/controller and sandbox containers, assert no process holds
-   SQLite handles/Git locks, revoke other DB writers, verify Postgres sessions
-   and local source quiescence. Never stop a remote push and assume it failed.
-   Marker blocks new startup; current old binary does not know marker, so
-   operator keeps old services stopped and ingress disabled until restored.
+0. **Preflight and quiesce.** Verify approved design and exact old migration
+   history; take an exclusive operator maintenance admission lock (covers
+   local mode too) to prevent concurrent maintenance/startup. Disable ingress
+   and new Turns/auth refresh/Publication, drain in-flight external writes
+   (uncertain Publication intent retained, no replay); settle or persist
+   interruption at checkpoint. Preserve any previous COMPLETE journal and
+   durably set QUIESCING, then stop web/worker/controller and sandbox
+   containers. Acquire the deployment lifecycle lock after controller stops:
+   current Compose controller holds controller.lock for its lifetime, so
+   do not wait for that lock before stopping it. Maintain exclusive
+   admission/lifecycle locks through activation; all init/runtime startup
+   paths honor the lock/journal, including local mode. Assert no remaining
+   SQLite handles/Git locks, revoke other DB writers, verify PostgreSQL
+   sessions and local source quiescence. No storage mutation before these
+   checks; keep journal non-COMPLETE until release. Never stop a remote
+   push and assume it failed.
+   Non-COMPLETE journal blocks new startup; the old binary does not know
+   the journal, so operator keeps old services stopped and ingress disabled
+   until restored.
 1. **Backup.** With writers stopped, make SQLite online backup/checkpoint
    API snapshots of studio.sqlite and checkpoints.sqlite (never copy
    standalone live WAL database); verify integrity on reopened copies.
@@ -739,7 +852,7 @@ Existing DB-only #49 readiness stays unchanged until #51 introduces gate.
    transcripts, relevant external local Git admin state and working files,
    environment/secrets/keys (Better Auth, Pi, Git key, service settings)
    encrypted/access-restricted, plus deployment image/version/compose
-   configuration. No provider tokens in manifest. Verify restore checksums,
+   configuration and previous generation journal/receipts if present. No provider tokens in manifest. Verify restore checksums,
    DB row counts, Git manifests, checkpoint tuples and credentials decryptable
    in isolated authorized test without network. Keep originals and backup.
    Journal BACKED_UP only after backup verified.
@@ -762,8 +875,9 @@ Existing DB-only #49 readiness stays unchanged until #51 introduces gate.
    namespace into W, record each before/after and fsync directories;
    update external local Git admin links only as planned. Never overwrite
    existing final paths; if ambiguous actual state, stop and restore.
-   Write app/checkpoint generation rows as specified and fsynced filesystem
-   receipts only after matching verification. Keep marker throughout. Record
+   Write app generation with the final SQL migration, checkpoint generation
+   with checkpoint conversion and W receipt after Git activation verification.
+   Keep the journal non-COMPLETE throughout. Record
    explicit journal steps SQL_ACTIVE, CHECKPOINT_ACTIVE, STORAGE_ACTIVE,
    VERIFIED with row/file digests. SQL and filesystem are not one transaction;
    mismatch is expected only under maintenance.
@@ -774,19 +888,22 @@ Existing DB-only #49 readiness stays unchanged until #51 introduces gate.
 5. **Runtime gate (#63).** Only aligned current-schema services may start,
    on isolated rehearsal copy, with synthetic credentials/provider fixture
    and external network disabled except controlled test endpoints. For
-   certification release marker only in isolated copy after integrity
-   verifies, then exercise migrated operations; live marker remains until
-   #63 and #64 pass and explicit operator authorization. Sparse alignment
-   (#54) and any changed physical manifest require separate verified
-   maintenance receipt/updated plan before enabling final services.
+   certification set journal COMPLETE only in isolated copy after integrity
+   verifies and runtime alignment is present, then exercise migrated operations;
+   live journal stays non-COMPLETE during cutover until #63 and #64 pass
+   and explicit operator authorization. Sparse alignment (#54) and any
+   changed physical manifest require updated plan, verified receipts and
+   journal transition under maintenance before enabling final services.
 6. **Release.** On approved live maintenance cutover, run same approved
    entrypoint/version, verify integrity, matching receipts and pre-release
-   smoke checks, record COMPLETE journal atomically; only then remove marker
-   fsync parent and release lock, enable current services in dependency order.
-   Crash between COMPLETE and marker removal: verify all receipts, complete
-   only explicit restart of maintenance tool; never automatically clear
-   marker. Retain coordinated backup and signed-off evidence until operator
-   accepts postcutover runtime; never delete old namespaces just because
+   smoke checks (offline, not normal runtime bypass), record COMPLETE journal
+   atomically/fsync parent and release lock, enable current services in
+   dependency order. COMPLETE is the single durable release point, not a
+   precursor to another marker removal. If interrupted before COMPLETE,
+   explicit maintenance recovery must verify all receipts and resume/restore;
+   after COMPLETE, startup still requires matching actual receipts. Retain
+   coordinated backup and signed-off evidence until operator accepts
+   postcutover runtime; never delete old namespaces just because
    schema migrated. After new writes, restoration would discard them: stop,
    take new backup and require explicit recovery decision, not rollback
    automatically.
@@ -799,10 +916,15 @@ exact expected new state, skip completed step or retry idempotently; if any
 ambiguous or unverifiable step, default to coordinated restore of **all**
 DB/checkpoint/filesystem stores and external Git admin records, never reverse
 Git changes speculatively. Restore in maintenance, revalidate original
-invariants and receipts/history before restoring old service images and
-clearing marker. PostgreSQL restore to separate verified database before
-switching connection; SQLite restore all files with no open handles and
-remove stale WAL/SHM only after originals safely backed up. After restore,
+invariants and receipts/history before recording restored state. For a
+previous generation with receipts, atomically restore its COMPLETE journal
+from verified backup after all stores match; retain failed-attempt evidence
+in private manifests. For pre-generation legacy restore, record RESTORED_LEGACY
+(non-COMPLETE, current runtime remains blocked), then explicitly restart only
+the verified old service images under operator control. PostgreSQL restore
+to separate verified database before switching connection; SQLite restore
+all files with no open handles and remove stale WAL/SHM only after originals
+safely backed up. After restore,
 retry fresh generation from same source with re-approved manifest.
 No rollback to old runtime against target schema, no mixed-generation
 readiness, no network during conversion. Failure reports contain stage,
@@ -821,10 +943,24 @@ not mocked serialization. #53 full offline integrity certification includes:
   preserved encrypted Better Auth/Pi settings and login identity, unresolved
   targets, pending and linked Publication, parent/fork ancestry;
 - reject duplicate/overlap including root, invalid path/owner/provider,
-  stale/aliased source, duplicate refs (incl. tracking), missing object,
+  stale/aliased source, conflicting private refs, missing object,
   incompatible Git format, unknown checkpoint path, insufficient disk,
   unsafe symlink, unquiesced external worktree. Test concurrent same-owner
   register/prefix overlap and refresh lease CAS; other-owner independence.
+- real legacy git clone --no-checkout with absent index and apparent
+  staged deletions; prove conversion succeeds without materializing it.
+  Also test a clean materialized primary, actual staged deletions (including
+  all files), untracked/ignored primary data and an ambiguous empty index:
+  require preservation/resolution, not false clean classification. Test
+  linked Thread deletion changes are never mistaken for clone scaffolds.
+- multiple same-owner Story caches with differing origin tips (including
+  non-ancestor/force-push history and different symbolic default HEAD),
+  missing tracking refs and different verified clone-created local heads.
+  Assert every source observation retained, no guessed origin/HEAD or
+  canonical tracking ref, exact private branch/draft identity and offline
+  inspect/rewind/fork/resume using retained SHA. Verify next authorized
+  refresh establishes current refs; failed/denied refresh does not.
+  Conflicting private refs or ambiguous scaffold/tag provenance still block.
 - real archived/interrupted Threads with staged/unstaged/untracked/ignored
   binary content, non-HEAD draft index, hidden draft/history/rescue refs,
   reflog-only objects, fork and multiple historic checkpoint IDs/namespaces,
@@ -836,9 +972,12 @@ not mocked serialization. #53 full offline integrity certification includes:
 - inject kill/failure before/during/after backup, stage copy/object union,
   SQL migration (between 0004/0005, during graph rebuild), checkpoint
   blob/write update, each namespace rename/external admin repair, each
-  receipt write, verified journal write and marker removal. Prove no
-  runtime role ready on mixed generation, wrong/missing receipt or stale
-  maintenance marker; retry or complete restore, compare same invariant
+  receipt write, journal transition before/during/after COMPLETE and restore
+  of prior journal. Prove no runtime role ready on mixed generation, wrong/
+  missing receipt, missing/corrupt/non-COMPLETE journal or unhealthy downstream
+  service. Exercise restart of individual roles, failed downstream generation
+  checks and both Compose variants with actual minimal mounts/grants; no
+  duplicate attestations. Retry or complete restore, compare same invariant
   manifest and no duplicate IDs/refs. Fault during restore also fails closed
   and is retryable. Validate grant denials, no credentials in reports or
   Git config. Record actual engine versions and command results.
@@ -905,8 +1044,9 @@ adapter.
 The proposed persistent choices needing explicit approval are: exact schema
 and owner/provider FK contract (including account unique index without token
 duplication), deterministic IDs and unresolved legacy policy, retention of
-full legacy object stores and conflict-stop conversion, staged path and
-generation receipt protocol, and forward-only 0004/0005 plus baseline
+full legacy object stores, automatic upstream observation retention and
+private-conflict stop policy, staged path and simplified journal/three-receipt
+protocol, and forward-only 0004/0005 plus baseline
 adoption procedure. No production data inventory, backup or destructive
 operation has been performed by this design ticket. Actual populated
 inventory may expose blockers; resolve by documented plan/approval,
