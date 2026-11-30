@@ -66,10 +66,49 @@ Three lenses cost 3.28 times as much with nearly the same wall time. Keep the cu
 
 Commit `07be3eb` adds response replays, controlled review experiment, strict phase 3 telemetry checks, and planner/tool guidance: don't call metrics before Creative Direction exists; use native Milestone IDs only for actual Milestone-completion objectives; no fake recommendation/delegation options. This is guidance, not a new hard lock. The existing offline regression suite exercises approval and Protected canon. Focused-edit live retest passed; remaining live retests are required. A follow-up harness change records revision provenance at run start and preserves local Git diffs for prose assessment. The pre-fix Sol Autonomous response scorecard was labeled with the later commit at write time; its process started before the fix and is treated as pre-fix evidence. Offline: 262 passing, 0 failures, 30 opt-in skips; workspace typecheck passed, and targeted benchmark tests/typecheck passed after the provenance change. Standards and spec review performed directly; no DevSpace subagent review facility was advertised.
 
-- [ ] Full four-phase matrix, with actual historical binary when measuring CLI attribution.
+- [x] Full four-phase fixed-revision matrix recorded; historical CLI attribution remains limited by use of the current binary.
 - [ ] Both models/modes pass discovery response, question presentation and Foundation approval checks with zero post-control and native errors.
 - [x] Controlled holistic/three-lens experiment executed and documented.
 - [ ] End-to-end Story plus focused edit complete with zero native errors, intact Protected canon and independent narrative/branch quality evidence.
 - [x] Parent summary publication (partial findings; not a completion claim).
 
-At report publication the full Sol Story benchmark had committed Foundation and architecture and was drafting composition. Historical pinned replays and post-fix discovery response checks had not all completed. Their completed scorecards, not their launch, determine acceptance. Do not close #46 or #38 on partial evidence.
+## Follow-up certification — 2026-11-30
+
+All historical replays completed. Additional scorecards (same columns as above, including incomplete attempts; quota-interrupted rows are not successful trials):
+
+| Phase / Studio | Scenario | Model / mode | Result | Uncached | Cached | Output | Reasoning | Calls | Post-control | CLI errors | Peak context | Active s | Est. USD |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+
+| baseline | final-review | gpt-6.2-sol / autonomous | pass | 187,000 | 619,008 | 10,196 | 1,746 | 29 | 5 | 0 | 44,914 | 109.4 | 0.537861 |
+| baseline | focused | gpt-6-luna / collaborative | pass | 367,127 | 1,066,880 | 27,170 | 13,393 | 100 | 13 | 3 | 47,397 | 835.2 | 0.060966 |
+| baseline | discovery | gpt-6-luna / autonomous | pass | 4,626 | 3,968 | 491 | 65 | 2 | 1 | 0 | 4,540 | 10.3 | 0.000748 |
+| baseline | discovery | gpt-6.2-sol / autonomous | pass | 12,141 | 31,744 | 971 | 20 | 5 | 1 | 0 | 11,047 | 31.0 | 0.037166 |
+| phase1 | final-review | gpt-6.2-sol / autonomous | fail | 341,505 | 1,197,312 | 20,798 | 4,698 | 58 | 0 | 0 | 51,289 | 239.0 | 1.010721 |
+| phase1 | focused | gpt-6-luna / collaborative | pass | 114,582 | 342,144 | 8,987 | 4,481 | 34 | 0 | 0 | 29,512 | 1453.2 | 0.019373 |
+| phase1 | discovery | gpt-6-luna / autonomous | pass | 6,911 | 3,840 | 1,236 | 208 | 2 | 0 | 0 | 6,716 | 27.3 | 0.001347 |
+| phase1 | discovery | gpt-6.2-sol / autonomous | pass | 10,803 | 13,056 | 711 | 14 | 3 | 0 | 0 | 10,411 | 16.7 | 0.030022 |
+| phase2 | final-review | gpt-6.2-sol / autonomous | pass | 469,942 | 1,730,816 | 28,347 | 8,102 | 82 | 0 | 1 | 53,908 | 324.6 | 1.396436 |
+| phase2 | discovery | gpt-6-luna / autonomous | pass | 8,621 | 0 | 848 | 139 | 1 | 0 | 0 | 8,621 | 16.3 | 0.001286 |
+| phase2 | discovery | gpt-6.2-sol / autonomous | pass | 9,020 | 8,448 | 1,451 | 35 | 2 | 0 | 1 | 8,848 | 34.4 | 0.033395 |
+| phase3 0d66852 | discovery-response | gpt-6.2-sol / autonomous | pass | 56,533 | 114,688 | 3,049 | 189 | 15 | 0 | 0 | 14,970 | 95.3 | 0.155025 |
+| phase3 0d66852 | discovery-response | gpt-6-luna / collaborative | fail | 58,124 | 105,984 | 4,544 | 1,609 | 13 | 0 | 2 | 17,379 | 107.6 | 0.009144 |
+| phase3 0d66852 | discovery-response | gpt-6-luna / autonomous | fail | 64,829 | 168,960 | 5,447 | 2,017 | 17 | 0 | 4 | 20,067 | 137.3 | 0.010896 |
+| phase3 0d66852 | discovery-response | gpt-6.2-sol / collaborative | pass | 62,379 | 104,704 | 3,168 | 140 | 14 | 0 | 0 | 15,168 | 86.8 | 0.166908 |
+| phase3 a257ae8 | discovery-response | gpt-6-luna / collaborative | pass | 62,065 | 68,992 | 4,342 | 1,943 | 11 | 0 | 0 | 15,930 | 102.3 | 0.009067 |
+| phase3 1c1933e | discovery-response | gpt-6-luna / autonomous | pass | 77,567 | 113,792 | 6,142 | 1,966 | 15 | 0 | 0 | 21,561 | 152.1 | 0.011966 |
+| phase3 1c1933e | discovery-response | gpt-6-luna / collaborative | fail | 11,447 | 31,744 | 3,350 | 734 | 3 | 0 | 0 | 19,097 | 64.0 | 0.003137 |
+| phase3 1c1933e | final-review | gpt-6.2-sol / autonomous | pass | 189,501 | 397,568 | 7,617 | 1,024 | 24 | 0 | 0 | 48,928 | 81.4 | 0.494929 |
+| phase3 2192056 | discovery-response | gpt-6-luna / collaborative | quota | 36,365 | 22,016 | 2,841 | 880 | 6 | 0 | 0 | 14,935 | 59.0 | 0.005277 |
+| phase3 2192056 | discovery-response | gpt-6.2-sol / collaborative | quota | 35,875 | 21,248 | 2,418 | 0 | 6 | 0 | 0 | 13,733 | 56.6 | 0.098055 |
+| phase3 2192056 | discovery-response | gpt-6.2-sol / autonomous | quota | 36,466 | 30,976 | 2,069 | 79 | 6 | 0 | 0 | 18,665 | 51.4 | 0.096720 |
+| phase3 2192056 | discovery-response | gpt-6-luna / autonomous | quota | 50,896 | 7,936 | 2,787 | 652 | 6 | 0 | 0 | 15,058 | 59.3 | 0.006562 |
+
+Focused replays across baseline/Phase 1/Phase 2/corrected Phase 3 used 100/34/26/18 calls, 13/0/0/0 post-control calls, 3/0/1/0 CLI errors and $0.060966/$0.019373/$0.012539/$0.011094 estimated cost. This is an 82% call reduction versus the matched baseline replay. Phase 1 wall time is an outlier (overlapping runs, variable service latency); do not attribute a wall-time improvement to each individual phase. Final-review replays are not directly comparable as repair workloads differ: baseline and Phase 3 twice returned three passes on the known pre-repair revision, Phase 1 escalated a snapshot mismatch, Phase 2 repaired one authored-content file across three rounds and passed. The controlled experiment caught a blocker missed in both Phase 3 graph samples. Retain the lenses; review reliability needs additional evidence independent of efficiency.
+
+Foundation-response certification: Sol passed both modes at 0d66852 with zero CLI and post-control errors. Luna Collaborative passed at a257ae8 and Autonomous at 1c1933e with the same strict telemetry targets. Luna Collaborative still offered a placeholder recommendation and a later run legitimately requested more specificity; therefore the stricter concrete-option check and coherent partial answer in 2192056 are not yet certified. Earlier Luna runs recovered from YAML scalar/type errors, not CLI usage errors. The repeated Foundation approval was traced to a substantive Editorial repair and stale proposed-status guidance. 0d66852 clarifies exact-revision host approval without bypassing the requirement to approve revised content; the benchmark rejects identical repeated proposals but permits genuinely changed proposals. a257ae8 verifies no extra inference after accepted rubric submission; 1c1933e adds general YAML scalar guidance, 2192056 clarifies concrete question options and adjusts the replay answer. No model-specific branches or new hard gates. Targeted tests and workspace typecheck/full offline suite passed (134 engine + 129 web; 30 opt-in skips) before the final guidance-only changes; targeted Foundation test passed afterward.
+
+Full Story: The Return Envelope, revision b8c6a8a234f3c288e9142fedce21a7d9171d7a49, generated in 62 calls, 346,847 uncached / 899,328 cached / 27,104 output / 3,624 reasoning tokens, peak context 42,869, $1.0546668 estimated cost, 562.6 s reported active execution (633 s including rubric). Zero post-control calls, one nonzero native metrics call (Creative Direction absent), zero final diagnostics, 35 records, two reachable routes, six passing Editorial verdicts including all three final lenses. The original rubric rejected a valid ending without local branches. After correcting the test to accept a route-exclusive upstream branch while checking actual route and linked prose, the independent reassessment of the same unchanged revision passed all four criteria (3/3 each) with two verified passages and no rubric failures. Raw reassessment: .local/efficiency/phase3-full/2026-11-30T05-02-54-124Z/rubric-retest.json. This establishes literary/branch quality, not zero intermediate CLI errors or runtime playtesting.
+
+Quota interruption: four 2192056 discovery-response attempts stopped during author execution; all recorded zero CLI/post-control errors up to the interruption. The second full run (The Last Deposition) stopped after the Foundation and architecture commits, 30 reported calls, $0.4570168 estimated cost; the kept Story and checkpoint database are under .local/efficiency/phase3-full-retest/stories/2026-11-30T05-54-51-331Z-autonomous-gpt-6.2-sol/. No remaining live processes were observed. The full replay had zero native/post-control errors through 29 completed calls before the quota interruption; a clean end-to-end result has not been verified. Do not count quota failures as narrative failures or passes.
+
+Remaining: after quota refresh, verify the latest four discovery combinations and attempt to resume the preserved full Story from its checkpoint, including complete strict telemetry and independent rubric. A fresh full run is needed only if recovery/certification of the preserved run is not feasible. No need to repeat the historical comparison or controlled lens experiment. Keep #46 open until the strict outstanding acceptance criteria are established.
