@@ -1,9 +1,12 @@
 # Milestone 4 persistent design and maintenance cutover
 
-**Status: proposed; maintainer approval required (#48).** Parent #47 and ADRs
+**Status: approved by the maintainer on 2026-11-30 (#48).**
+Approved design revision: 165291b. Parent #47 and ADRs
 0011–0014 control this design. Source baseline: b5529f2ddbe6b49d3a1bdeafa54221ceef7698e3
-(0003_multi_user). This document authorizes neither DDL nor conversion nor live
-deployment. Changes to the persistent contract reopen the approval gate.
+(0003_multi_user). Approval authorizes schema and storage implementation on the shared
+cutover integration branch, not live deployment or destructive operations
+on existing live data. Changes to the persistent contract reopen the
+approval gate.
 
 ## 1. Existing state and boundaries
 
@@ -1039,9 +1042,10 @@ production versions supported, migrations immutable until upgrade support
 explicitly retired with equivalent procedure. No permanent runtime legacy
 adapter.
 
-## 8. Review and approval questions
+## 8. Review and approval record
 
-The proposed persistent choices needing explicit approval are: exact schema
+The maintainer approved the following persistent choices after the three
+independent review findings were addressed in 165291b: exact schema
 and owner/provider FK contract (including account unique index without token
 duplication), deterministic IDs and unresolved legacy policy, retention of
 full legacy object stores, automatic upstream observation retention and
@@ -1050,6 +1054,6 @@ protocol, and forward-only 0004/0005 plus baseline
 adoption procedure. No production data inventory, backup or destructive
 operation has been performed by this design ticket. Actual populated
 inventory may expose blockers; resolve by documented plan/approval,
-not runtime compatibility workarounds. The approval gate remains open until
-maintainer accepts this document. #51 and #52 must not start DDL/storage
-conversion before that explicit approval.
+not runtime compatibility workarounds. The #48 approval gate is satisfied. #51 may begin once #49 is complete;
+#52 remains dependent on #51. Separate integrity, runtime and live cutover
+approvals remain required.
