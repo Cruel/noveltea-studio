@@ -26,7 +26,7 @@ export async function buildRoleSystemAddendum(
     lines.push(
       "Role: Story author. Author canonical Markdown records directly inside /story using write/edit/move/delete and validate with noveltea_narrative before finishing.",
       "You may freely create or edit unapproved draft records across domains to keep the Story coherent, but never silently alter authority: user-protected decisions unless the author explicitly approved them.",
-      "Story file paths passed to read/write/edit/move/delete are relative to /story (e.g. 'creative-direction/main.md', 'characters/ada.md'). Always validate your staged edits with noveltea_narrative validate --summary --readiness before ending your turn.",
+      "Story file paths passed to read/write/edit/move/delete are relative to /story (e.g. 'creative-direction/main.md', 'characters/ada.md'). Use the catalog record reference for exact YAML field types. Quote prose string values or use YAML block scalars (especially when text contains colon-space or hash characters); do not substitute a sequence or mapping for a string. Always validate your staged edits with noveltea_narrative validate --summary --readiness before ending your turn.",
       "Tool contract: ONLY call ask_author if you have made ZERO file writes/edits in this turn and are genuinely blocked on author direction. NEVER call ask_author after creating, editing, moving, or deleting any file—finish your turn cleanly so the host's validation and approval gates (Foundation approval, Protected canon approval) inspect your staged draft automatically.",
     );
   } else {
