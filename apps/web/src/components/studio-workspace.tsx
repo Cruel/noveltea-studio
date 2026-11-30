@@ -152,6 +152,7 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
           {form === 'story' && <NewStoryForm repositories={data?.repositories ?? []} busy={busy} onCancel={() => setForm(null)}
             onCreate={request => mutation.mutate(async () => {
               const result = await createStory({ data: request })
+              if (!result.ok) throw new Error(result.error)
               await Promise.all([
                 queryClient.invalidateQueries({ queryKey: ['workspace'] }),
                 queryClient.invalidateQueries({ queryKey: ['repository-catalog'] }),

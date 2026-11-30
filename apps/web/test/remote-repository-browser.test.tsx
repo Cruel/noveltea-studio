@@ -35,7 +35,7 @@ test('managed Story creates an implicit repository and offers quick add', async 
   await user.click(screen.getByRole('button', { name: 'Create' }))
   assert.deepEqual(requests, [{ title: 'Managed Story', sourceKind: 'managed' }])
 })
-test('New Story redirects existing remote Story imports to the registered Repository', async () => {
+test('New Story initializes a nested remote directory while offering existing Story import', async () => {
   const { user, requests } = setup()
   await user.type(screen.getByLabelText('Title'), 'Connected Story')
   await user.click(screen.getByRole('combobox', { name: 'Repository' }))
@@ -43,16 +43,32 @@ test('New Story redirects existing remote Story imports to the registered Reposi
   assert.equal(screen.queryByRole('option', { name: 'org/archived' }), null)
   await user.click(await screen.findByRole('option', { name: 'org/registered' }))
   assert.equal(screen.getByRole('link', { name: 'open the Repository' }).getAttribute('href'), '/repos/registered-github')
-  assert.equal((screen.getByRole('button', { name: 'Create' }) as HTMLButtonElement).disabled, true)
-  assert.deepEqual(requests, [])
+  await user.clear(screen.getByLabelText('Story subdirectory'))
+  await user.type(screen.getByLabelText('Story subdirectory'), 'stories/new')
+  await user.click(screen.getByRole('button', { name: 'Create' }))
+  assert.deepEqual(requests, [{ title: 'Connected Story', repositoryId: 'registered-github', storySubdir: 'stories/new' }])
 })
-test('registered local repository permits a root Story', async () => {
+test('neutral bootstrap is opt-in, requires a branch when unknown, and forwards explicit abandonment', async () => {
+  const { user, requests } = setup()
+  await user.type(screen.getByLabelText('Title'), 'Bootstrap')
+  await user.click(screen.getByRole('combobox', { name: 'Repository' }))
+  await user.click(await screen.findByRole('option', { name: 'org/registered' }))
+  await user.click(screen.getByRole('checkbox', { name: /authorize one neutral initial commit/ }))
+  assert.equal((screen.getByRole('button', { name: 'Create' }) as HTMLButtonElement).disabled, true)
+  await user.type(screen.getByLabelText('Initial branch'), 'main')
+  await user.click(screen.getByRole('checkbox', { name: /Abandon a previous uncertain attempt/ }))
+  await user.click(screen.getByRole('button', { name: 'Create' }))
+  assert.deepEqual(requests, [{ title: 'Bootstrap', repositoryId: 'registered-github', storySubdir: 'story',
+    bootstrap: { consent: true, branch: 'main', abandonUncertain: true } }])
+})
+
+test('registered local repository creates a nested Story', async () => {
   const { user, requests } = setup()
   await user.type(screen.getByLabelText('Title'), 'Local Story')
   await user.click(screen.getByRole('combobox', { name: 'Repository' }))
   await user.click(await screen.findByRole('option', { name: '/repo' }))
   await user.click(screen.getByRole('button', { name: 'Create' }))
-  assert.deepEqual(requests, [{ title: 'Local Story', repositoryId: 'local', storySubdir: '' }])
+  assert.deepEqual(requests, [{ title: 'Local Story', repositoryId: 'local', storySubdir: 'story' }])
 })
 
 test('Add Repository searches and pages candidates and requires a choice for multiple identities', async () => {

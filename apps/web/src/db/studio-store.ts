@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { StudioClientError } from '../lib/session.server'
 import { studioWorkspaceDir } from './options'
 import type { QueryExecutor, SharedDatabase, WriteGuard } from './kysely-connection'
-import type { StudioDb, Stories, Repositories, Threads, Users, ThreadMessages, ThreadSteering, Publications } from './studio-db'
+import type { StudioDb, Stories, Repositories, Threads, Users, RepositoryBootstrapIntents, ThreadMessages, ThreadSteering, Publications } from './studio-db'
 import type { OwnerSettings as OwnerPreferences, ThreadSettings } from '../lib/settings'
 import { WorkspaceNavigation } from './workspace-navigation'
 import { DashboardStore } from './dashboard'
@@ -14,7 +14,7 @@ const guard = (ownerId: string, kind: WriteGuard['kind'], id: string): WriteGuar
 
 export type CatalogResource = 'repository' | 'story' | 'thread'
 export type StorySource = 'managed' | 'local' | 'github' | 'gitlab'
-export type StoryInput = Pick<Stories, 'id' | 'title' | 'storySubdir'> & { repositoryId?: string; sourceKind: StorySource; repoPath: string; localCommonDir?: string; connectionId?: string | null } & Partial<Pick<Repositories, 'remoteRepoId' | 'remoteFullName' | 'defaultBranch'>>
+export type StoryInput = Pick<Stories, 'id' | 'title' | 'storySubdir'> & { repositoryId?: string; sourceKind: StorySource; repoPath: string; localCommonDir?: string; connectionId?: string | null } & Partial<Pick<Repositories, 'remoteRepoId' | 'remoteFullName' | 'defaultBranch'>> & Partial<Pick<Stories, 'initializationSha' | 'initializationBaseSha' | 'initializationTargetBranch'>>
 export type ThreadInput = Pick<Threads, 'id' | 'storyId' | 'title' | 'branchName' | 'worktreePath'> & Partial<Pick<Threads, 'parentThreadId' | 'forkedFromCheckpointId' | 'forkedFromCommitSha' | 'defaultMode' | 'roleOverridesJson' | 'budgetOverridesJson' | 'baseSha' | 'publicationTargetBranch' | 'publicationTargetState'>>
 
 function catalog(db: QueryExecutor<StudioDb>) {
@@ -153,6 +153,33 @@ export class StudioStore {
     })
   }
 
+  bootstrapIntent(ownerId: string, repositoryId: string) {
+    return this.db.read.selectFrom('repositoryBootstrapIntents').selectAll()
+      .where('ownerId', '=', ownerId).where('repositoryId', '=', repositoryId).executeTakeFirst()
+  }
+
+  saveBootstrapIntent(ownerId: string, input: Omit<RepositoryBootstrapIntents, 'ownerId' | 'createdAt' | 'updatedAt'>,
+    connectionId: string, previous?: RepositoryBootstrapIntents) {
+    return this.db.withWriteTransaction([guard(ownerId, 'owner', ownerId), guard(ownerId, 'repository', input.repositoryId),
+      guard(ownerId, 'connection', connectionId)], async tx => {
+      const repository = await tx.selectFrom('repositories').selectAll().where('ownerId', '=', ownerId).where('id', '=', input.repositoryId).executeTakeFirst()
+      const connection = await tx.selectFrom('gitConnections').selectAll().where('ownerId', '=', ownerId).where('id', '=', connectionId).executeTakeFirst()
+      if (!repository || repository.archivedAt || repository.provider !== input.provider || repository.remoteRepoId !== input.remoteRepoId ||
+          repository.connectionId !== connectionId || connection?.state !== 'connected')
+        throw new StudioClientError(409, 'Repository authorization changed. Reconnect or retry.')
+      const current = await tx.selectFrom('repositoryBootstrapIntents').selectAll().where('ownerId', '=', ownerId)
+        .where('repositoryId', '=', input.repositoryId).executeTakeFirst()
+      if (current?.id !== previous?.id || current?.state !== previous?.state)
+        throw new StudioClientError(409, 'Bootstrap intent changed. Refresh and retry.')
+      const timestamp = now()
+      const row = { ...input, ownerId, createdAt: current?.id === input.id ? current.createdAt : timestamp, updatedAt: timestamp }
+      if (current) await tx.updateTable('repositoryBootstrapIntents').set(row).where('ownerId', '=', ownerId)
+        .where('repositoryId', '=', input.repositoryId).execute()
+      else await tx.insertInto('repositoryBootstrapIntents').values(row).execute()
+      return row
+    })
+  }
+
   async repositoryStories(ownerId: string, repositoryId: string) {
     return this.db.read.selectFrom('stories').selectAll().where('ownerId', '=', ownerId).where('repositoryId', '=', repositoryId).execute()
   }
@@ -178,8 +205,15 @@ export class StudioStore {
       }
       const existing = await tx.selectFrom('stories').select('storySubdir').where('ownerId', '=', ownerId).where('repositoryId', '=', repositoryId).execute()
       assertNonoverlap(input.storySubdir, existing.map(row => row.storySubdir))
+      const sha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/
+      if (input.initializationSha ? !sha.test(input.initializationSha) ||
+          (remote ? !input.initializationBaseSha || !sha.test(input.initializationBaseSha) || !input.initializationTargetBranch ||
+            initialThread?.baseSha !== input.initializationBaseSha || initialThread?.publicationTargetBranch !== input.initializationTargetBranch
+            : !!input.initializationBaseSha || !!input.initializationTargetBranch)
+          : !!input.initializationBaseSha || !!input.initializationTargetBranch)
+        throw new Error('Invalid Story initialization baseline.')
       await tx.insertInto('stories').values({ id: input.id, ownerId, repositoryId, title: input.title, storySubdir: input.storySubdir,
-        createdAt: timestamp, updatedAt: timestamp, archivedAt: null, initializationSha: null, initializationBaseSha: null, initializationTargetBranch: null }).execute()
+        createdAt: timestamp, updatedAt: timestamp, archivedAt: null, initializationSha: input.initializationSha ?? null, initializationBaseSha: input.initializationBaseSha ?? null, initializationTargetBranch: input.initializationTargetBranch ?? null }).execute()
       if (initialThread) {
         if (initialThread.storyId !== input.id) throw new Error('Initial Thread belongs to a different Story')
         await tx.insertInto('threads').values(threadValues(ownerId, initialThread)).execute()

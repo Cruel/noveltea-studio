@@ -40,8 +40,8 @@ const remoteAccess = (providerFor: typeof defaultGitProvider) => z.strictObject(
   try { return value.cloneURL === provider.cloneURL(value.repo) } catch { return false }
 }, 'Invalid remote access URL')
 const story = z.discriminatedUnion('sourceKind', [
-  z.strictObject({ sourceKind: z.literal('managed'), title, repositoryId: z.string().uuid().optional(), storySubdir: z.string().max(1024).optional() }),
-  z.strictObject({ sourceKind: z.enum(['github', 'gitlab']), title, remoteRepoId: z.string().regex(/^\d+$/), repositoryId: z.string().uuid().optional(), connectionId: z.string().min(1).max(200).optional(), storySubdir: z.string().max(1024), importPin: z.strictObject({ commit: commitShaSchema, branch: z.string().min(1).max(1024) }).optional() }),
+  z.strictObject({ sourceKind: z.literal('managed'), title, initialize: z.boolean().optional(), repositoryId: z.string().uuid().optional(), storySubdir: z.string().max(1024).optional() }),
+  z.strictObject({ sourceKind: z.enum(['github', 'gitlab']), title, initialize: z.boolean().optional(), bootstrap: z.strictObject({ consent: z.literal(true), branch: z.string().max(1024).optional(), abandonUncertain: z.boolean().optional() }).optional(), remoteRepoId: z.string().regex(/^\d+$/), repositoryId: z.string().uuid().optional(), connectionId: z.string().min(1).max(200).optional(), storySubdir: z.string().max(1024), importPin: z.strictObject({ commit: commitShaSchema, branch: z.string().min(1).max(1024) }).optional() }),
 ])
 const envelope = z.strictObject({ ownerId: owner, args: z.array(z.unknown()).max(5) })
 const key = (ownerId: string, threadId: string) => ({ ownerId, threadId })
@@ -64,8 +64,8 @@ function operations(s: WorkerServices, ownerId: string, providerFor = defaultGit
     archiveThread: op(z.tuple([thread]), ([id]) => s.turns.archiveThread(key(ownerId, id))),
     deleteThread: op(z.tuple([thread]), ([id]) => s.turns.deleteThread(key(ownerId, id))),
     forkThread: op(z.tuple([thread, title, checkpoint.nullable()]), ([id, name, cp]) => s.turns.forkThread({ ...key(ownerId, id), title: name, checkpointId: cp ?? undefined })),
-    createStory: op(z.tuple([story, access.nullable()]), ([input, remote]) => s.repos.createStory(ownerId, input, remote ?? undefined)),
-    createThread: op(z.tuple([thread, title, access.nullable()]), ([id, name, remote]) => s.repos.createThread(ownerId, id, name, remote ?? undefined)),
+    createStory: op(z.tuple([story, access.nullable()]), ([input, remote]) => s.repos.createStory(ownerId, input, remote ?? undefined, providerFor)),
+    createThread: op(z.tuple([thread, title, access.nullable()]), ([id, name, remote]) => s.repos.createThread(ownerId, id, name, remote)),
     renameThread: op(z.tuple([thread, title]), ([id, name]) => s.repos.renameThread(ownerId, id, name)),
     catalog: op(z.tuple([thread, revision]), ([id, rev]) => s.inspector.catalog(key(ownerId, id), rev)),
     history: op(z.tuple([thread, commitShaSchema, z.int().nonnegative()]), ([id, sha, offset]) => s.inspector.history(key(ownerId, id), sha, offset)),

@@ -8,8 +8,9 @@ import { candidateRoot, gitObjectId, importSelection } from './story-discovery'
 import { validateImportedStory, type ImportDiagnostic } from './publication-git.server'
 import type { Threads } from '../db/studio-db'
 import { RemoteCache, cacheLimits, diskBytes, type CacheLimits } from './remote-cache.server'
-import { GitHosting, assertRemoteAccess, resolveRemoteAccess, type RemoteAccess, type RemoteRepository } from './git-hosting.server'
-import { partialRemoteGit, requirePartialClone } from './remote-git.server'
+import { GitHosting, defaultGitProvider, assertRemoteAccess, resolveRemoteAccess, type RemoteAccess, type RemoteRepository } from './git-hosting.server'
+import { bootstrapRepository, type BootstrapConsent } from './repository-bootstrap.server'
+import { partialRemoteGit, requirePartialClone, remoteGit } from './remote-git.server'
 import { authError, StudioClientError } from './session.server'
 import type { GitProvider } from './auth-config'
 import { assertNonoverlap, type StudioStore, type StoryInput, type ThreadInput, type RuntimeStory } from '../db/studio-store'
@@ -40,10 +41,10 @@ function title(value: string) {
   return result
 }
 
-export type CreateStory = { title: string } & (
+export type CreateStory = { title: string; initialize?: boolean } & (
   { sourceKind: 'managed'; repositoryId?: string; storySubdir?: string } |
-  { sourceKind: 'local'; repoPath: string; storySubdir?: string; repositoryId?: string } |
-  { sourceKind: GitProvider; remoteRepoId: string; connectionId?: string; storySubdir: string; repositoryId?: string; importPin?: { commit: string; branch: string } }
+  { sourceKind: 'local'; repoPath: string; storySubdir?: string; repositoryId?: string; importLocal?: boolean } |
+  { sourceKind: GitProvider; remoteRepoId: string; connectionId?: string; storySubdir: string; repositoryId?: string; importPin?: { commit: string; branch: string }; bootstrap?: BootstrapConsent }
 )
 
 export class StoryRepoManager {
@@ -94,7 +95,7 @@ export class StoryRepoManager {
     return normalized
   }
 
-  private async clone(ownerId: string, path: string, kind: GitProvider, remoteRepoId: string, subdir: string, access?: RemoteAccess, protectedPath = path, pinnedCommit?: string) {
+  private async clone(ownerId: string, path: string, kind: GitProvider, remoteRepoId: string, subdir: string, access?: RemoteAccess, protectedPath = path, pinnedCommit?: string, allowAbsent = false) {
     const { repo, cloneURL, token } = await assertRemoteAccess(access ?? await resolveRemoteAccess(this.hosting, this.store, ownerId, kind, remoteRepoId), this.store, ownerId, kind, remoteRepoId)
     if (!repo.defaultBranch) throw authError(409, 'Repository has no default branch. Initialize it first.')
     await this.cache.enforce(ownerId, protectedPath)
@@ -114,8 +115,8 @@ export class StoryRepoManager {
         if (!story.some(entry => candidateRoot(entry.path, entry.mode, entry.type) === subdir))
           throw authError(400, 'Selected directory contains no detected Story records.')
       }
-      await this.hydrateStory(ownerId, path, kind, token, commit, subdir, protectedPath)
-      await this.validateRemote(path, repo, subdir)
+      await this.hydrateStory(ownerId, path, kind, token, commit, subdir, protectedPath, allowAbsent)
+      await this.validateRemote(path, repo, subdir, allowAbsent)
       await this.cache.enforce(ownerId, protectedPath)
       return repo
     } catch (error) {
@@ -129,8 +130,8 @@ export class StoryRepoManager {
     }
   }
 
-  private async hydrateStory(ownerId: string, path: string, kind: GitProvider, token: string, commit: string, subdir: string, protectedPath: string) {
-    const { story, inherited } = await this.cache.storyEntries(path, commit, subdir)
+  private async hydrateStory(ownerId: string, path: string, kind: GitProvider, token: string, commit: string, subdir: string, protectedPath: string, allowAbsent = false) {
+    const { story, inherited } = await this.cache.storyEntries(path, commit, subdir, allowAbsent)
     const oids = [...new Set([...story, ...inherited].map(e => e.oid))]
     // Fetch explicit promised blobs only, under the same quota and ephemeral
     // authorization as acquisition. Never let checkout initiate lazy transport.
@@ -141,16 +142,16 @@ export class StoryRepoManager {
     }
   }
 
-  private async validateRemote(path: string, repo: RemoteRepository, subdir: string) {
+  private async validateRemote(path: string, repo: RemoteRepository, subdir: string, allowAbsent = false) {
     const ref = 'refs/remotes/origin/' + repo.defaultBranch
     const commit = await git(path, 'rev-parse', '--verify', ref + '^{commit}')
-    const checkoutBytes = await this.cache.validateTree(path, commit, subdir)
-    if (subdir && await git(path, 'cat-file', '-t', commit + ':' + subdir).catch(() => '') !== 'tree')
+    const checkoutBytes = await this.cache.validateTree(path, commit, subdir, allowAbsent)
+    if (!allowAbsent && subdir && await git(path, 'cat-file', '-t', commit + ':' + subdir).catch(() => '') !== 'tree')
       throw authError(400, 'Story subdirectory does not exist in the repository.')
     return { commit, checkoutBytes }
   }
 
-  private async refreshRemote(ownerId: string, story: Stories, kind: GitProvider, access?: RemoteAccess, pinnedCommit?: string) {
+  private async refreshRemote(ownerId: string, story: Stories, kind: GitProvider, access?: RemoteAccess, pinnedCommit?: string, allowAbsent = false) {
     const authorized = await assertRemoteAccess(access ?? await resolveRemoteAccess(this.hosting, this.store, ownerId, kind, story.remoteRepoId!, story.connectionId), this.store, ownerId, kind, story.remoteRepoId!, story.connectionId)
     const { repo, cloneURL, token } = authorized
     if (!repo.defaultBranch) throw authError(409, 'Repository has no default branch. Initialize it first.')
@@ -160,8 +161,8 @@ export class StoryRepoManager {
     const incoming = join(resolve(story.repoPath, '..'), 'incoming-' + randomUUID())
     const ref = 'refs/remotes/origin/' + repo.defaultBranch
     try {
-      await this.clone(ownerId, incoming, kind, story.remoteRepoId!, story.storySubdir, authorized, story.repoPath, pinnedCommit)
-      const { commit, checkoutBytes } = await this.validateRemote(incoming, repo, story.storySubdir)
+      await this.clone(ownerId, incoming, kind, story.remoteRepoId!, story.storySubdir, authorized, story.repoPath, pinnedCommit, allowAbsent)
+      const { commit, checkoutBytes } = await this.validateRemote(incoming, repo, story.storySubdir, allowAbsent)
       const oldTip = await git(story.repoPath, 'rev-parse', '--verify', ref + '^{commit}').catch(() => '')
       if (oldTip && oldTip !== commit) {
         const reachable = () => git(incoming, 'merge-base', '--is-ancestor', oldTip, commit).then(() => true, () => false)
@@ -243,7 +244,7 @@ export class StoryRepoManager {
         }
         await setConfig('remote.origin.promisor', 'true')
         await setConfig('remote.origin.partialclonefilter', 'blob:none')
-        await this.cache.validateTree(story.repoPath, commit, story.storySubdir)
+        await this.cache.validateTree(story.repoPath, commit, story.storySubdir, allowAbsent)
         await setConfig('remote.origin.url', cloneURL)
         await git(story.repoPath, 'update-ref', ref, commit, oldTip)
       } catch (error) {
@@ -274,14 +275,15 @@ export class StoryRepoManager {
     }
   }
 
-  async createStory(ownerId: string, input: CreateStory, access?: RemoteAccess) {
+  async createStory(ownerId: string, input: CreateStory, access?: RemoteAccess, providerFor = defaultGitProvider) {
     if (this.authMode === 'oauth' && input.sourceKind === 'local') throw new Response('Local repositories are disabled in OAuth mode', { status: 403 })
-    return this.cache.serialize(() => this.createStoryLocked(ownerId, input, access))
+    return this.cache.serialize(() => this.createStoryLocked(ownerId, input, access, providerFor))
   }
 
-  private async createStoryLocked(ownerId: string, input: CreateStory, access?: RemoteAccess): Promise<Stories & { importDiagnostics?: ImportDiagnostic[] }> {
+  private async createStoryLocked(ownerId: string, input: CreateStory, access: RemoteAccess | undefined, providerFor: typeof defaultGitProvider): Promise<Stories & { importDiagnostics?: ImportDiagnostic[] }> {
     const id = randomUUID()
     const storyTitle = title(input.title)
+    const initializing = input.initialize === true || input.sourceKind === 'managed'
     const remote = input.sourceKind === 'github' || input.sourceKind === 'gitlab' ? input : undefined
     const localPath = input.sourceKind === 'local' ? await this.localRepo(input.repoPath) : undefined
     if (localPath && input.sourceKind === 'local' && localPath !== input.repoPath) throw authError(409, 'Local repository path changed.')
@@ -295,14 +297,17 @@ export class StoryRepoManager {
       if (existing.localRepoPath !== localPath || existing.localCommonDir !== await realpath(await git(localPath, 'rev-parse', '--path-format=absolute', '--git-common-dir')))
         throw authError(409, 'Local repository identity changed.')
     }
+    if (remote && initializing && !existing) throw authError(404, 'Register the Repository before creating a Story.')
+    if (remote?.importPin && initializing) throw authError(400, 'Import and initialization are separate operations.')
     const repositoryId = existing?.id ?? randomUUID()
     if (existing?.archivedAt) throw authError(409, 'Repository is archived.')
     if (existing && remote?.connectionId !== undefined && remote.connectionId !== existing.connectionId)
       throw authError(409, 'Repository uses a different Git identity. Rebind it explicitly in Settings.')
     const repoPath = input.sourceKind === 'managed' ? this.managedRepo(ownerId, repositoryId)
       : input.sourceKind === 'local' ? localPath! : this.remotePath(ownerId, repositoryId)
-    const storySubdir = input.sourceKind === 'managed' ? existing ? this.subdir(input.storySubdir ?? '') : 'story' : input.sourceKind === 'local'
-      ? await this.localSubdir(repoPath, input.storySubdir ?? '') : this.subdir(input.storySubdir)
+    if (input.sourceKind === 'local' && input.importLocal && input.storySubdir) this.subdir(input.storySubdir)
+    const storySubdir = input.sourceKind === 'managed' ? this.subdir(input.storySubdir ?? 'story') : input.sourceKind === 'local'
+      ? initializing ? this.subdir(input.storySubdir ?? '') : await this.localSubdir(repoPath, input.storySubdir ?? '') : this.subdir(input.storySubdir)
     if (input.sourceKind === 'local' && this.sandbox && !storySubdir) throw authError(400, 'A non-empty Story subdirectory is required.')
     const siblings = await this.store.repositoryStories(ownerId, repositoryId)
     if (remote?.importPin) {
@@ -313,7 +318,7 @@ export class StoryRepoManager {
     }
     try { assertNonoverlap(storySubdir, siblings.map(row => row.storySubdir)) }
     catch (error) {
-      if (remote?.importPin) throw authError(409, 'Story directory overlaps a registered Story in this Repository.')
+      if (remote?.importPin || initializing) throw authError(409, 'Story directory overlaps a registered Story in this Repository.')
       throw error
     }
     const story: StoryInput = { id, repositoryId, title: storyTitle, sourceKind: input.sourceKind, repoPath, storySubdir,
@@ -326,27 +331,79 @@ export class StoryRepoManager {
         await mkdir(repoPath, { mode: 0o700 })
         createdRepo = true
         await git(repoPath, 'init', '-b', 'main')
-        await mkdir(join(repoPath, storySubdir))
-        await writeFile(join(repoPath, storySubdir, '.gitkeep'), '')
-        await git(repoPath, 'add', '--', storySubdir)
         await git(repoPath, '-c', 'user.name=NovelTea Studio', '-c', 'user.email=studio@local.invalid',
-          '-c', 'commit.gpgsign=false', 'commit', '-m', 'Initialize Story')
+          '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Initialize Repository')
       } else if (remote) {
         const authorized = await assertRemoteAccess(access ?? await resolveRemoteAccess(this.hosting, this.store, ownerId, remote.sourceKind, remote.remoteRepoId, existing ? existing.connectionId : remote.connectionId, remote.importPin), this.store, ownerId, remote.sourceKind, remote.remoteRepoId, existing ? existing.connectionId : remote.connectionId)
+        if (initializing) {
+          const bootstrapPath = repoPath
+          await this.prepareParent(bootstrapPath)
+          if (await lstat(bootstrapPath).then(() => true, e => { if (e.code === 'ENOENT') return false; throw e }))
+            await this.assertOwnedRepo(bootstrapPath)
+          const provider = access ? providerFor(authorized.kind) : (await this.hosting.access(ownerId, authorized.kind, authorized.connectionId)).provider
+          const repo = await bootstrapRepository({ store: this.store, repositoryId, access: authorized, provider,
+            consent: remote.bootstrap, path: bootstrapPath, git, prepare: async () => {
+              const info = await lstat(bootstrapPath).catch(e => { if (e.code === 'ENOENT') return null; throw e })
+              if (info && (!info.isDirectory() || info.isSymbolicLink() || await realpath(bootstrapPath) !== bootstrapPath))
+                throw authError(409, 'Unsafe bootstrap storage.')
+              if (!info) {
+                await mkdir(bootstrapPath, { mode: 0o700 })
+                await git(bootstrapPath, 'init', '-b', 'main')
+                await git(bootstrapPath, 'remote', 'add', 'origin', authorized.cloneURL)
+              }
+              if (await git(bootstrapPath, 'rev-parse', '--show-toplevel') !== bootstrapPath)
+                throw authError(409, 'Bootstrap storage identity changed.')
+              if (await this.hasRetainedHistory(ownerId, repositoryId))
+                throw authError(409, 'Repository has retained Story history but no remote refs. Restore it on the Git host.')
+              await this.cache.enforce(ownerId, repoPath)
+            } })
+          await this.store.refreshRepository(ownerId, repositoryId, authorized.connectionId, authorized.kind, repo)
+          authorized.repo = repo
+        }
         const { repo } = authorized
         if (remote.importPin && repo.defaultBranch !== remote.importPin.branch)
           throw authError(409, 'Default branch changed. Refresh Story discovery and select again.')
         Object.assign(story, { connectionId: authorized.connectionId, remoteRepoId: repo.id, remoteFullName: repo.fullName, defaultBranch: repo.defaultBranch })
         if (existing && await lstat(repoPath).then(() => true, () => false)) {
-          await this.refreshRemote(ownerId, { ...story, ownerId, remoteRepoId: repo.id, remoteFullName: existing.remoteFullName, defaultBranch: existing.defaultBranch } as Stories, remote.sourceKind, authorized, remote.importPin?.commit)
+          await this.refreshRemote(ownerId, { ...story, ownerId, remoteRepoId: repo.id, remoteFullName: existing.remoteFullName, defaultBranch: existing.defaultBranch } as Stories, remote.sourceKind, authorized, remote.importPin?.commit, initializing)
+          // Bootstrap starts with an unborn primary checkout. Once acquisition
+          // succeeds, establish its local HEAD without materializing any files.
+          if (!await git(repoPath, 'rev-parse', '--verify', 'HEAD^{commit}').then(() => true, () => false)) {
+            const base = await git(repoPath, 'rev-parse', '--verify', 'refs/remotes/origin/' + repo.defaultBranch + '^{commit}')
+            await git(repoPath, 'symbolic-ref', 'HEAD', 'refs/heads/' + repo.defaultBranch)
+            await git(repoPath, 'update-ref', 'HEAD', base)
+          }
         } else {
           if (existing && await this.hasRetainedHistory(ownerId, repositoryId)) throw authError(409, 'Repository storage missing with retained history.')
-          await this.clone(ownerId, repoPath, remote.sourceKind, remote.remoteRepoId, storySubdir, authorized, repoPath, remote.importPin?.commit)
+          await this.clone(ownerId, repoPath, remote.sourceKind, remote.remoteRepoId, storySubdir, authorized, repoPath, remote.importPin?.commit, initializing)
           createdRepo = true
         }
       }
-      if (input.sourceKind === 'managed' && existing && await realpath(repoPath) !== repoPath) throw authError(409, 'Managed repository storage changed.')
-      initial = await this.attach(ownerId, story, 'Main')
+      if (input.sourceKind === 'managed' && existing) await this.assertOwnedRepo(repoPath)
+      if (initializing) {
+        const base = remote ? (await this.validateRemote(repoPath, { id: story.remoteRepoId!, fullName: story.remoteFullName!, defaultBranch: story.defaultBranch! }, storySubdir, true)).commit
+          : await git(repoPath, 'rev-parse', '--verify', 'HEAD^{commit}')
+        await this.assertEmptyDirectory(story, base)
+        initial = await this.attach(ownerId, story, 'Main', { commit: base, base, allowAbsent: true, target: remote ? story.defaultBranch! : undefined })
+        const root = join(initial.worktreePath, storySubdir)
+        await mkdir(root, { recursive: true })
+        await writeFile(join(root, '.gitkeep'), '', { flag: 'wx' })
+        await git(initial.worktreePath, 'add', '-f', '--', storySubdir + '/.gitkeep')
+        await git(initial.worktreePath, '-c', 'user.name=NovelTea Studio', '-c', 'user.email=studio@local.invalid',
+          '-c', 'commit.gpgsign=false', 'commit', '-m', 'Initialize Story')
+        const sha = await git(initial.worktreePath, 'rev-parse', 'HEAD')
+        await git(repoPath, 'update-ref', 'refs/noveltea/initializations/' + id, sha)
+        Object.assign(story, { initializationSha: sha, initializationBaseSha: remote ? base : null,
+          initializationTargetBranch: remote ? story.defaultBranch : null })
+        if (!remote) initial.baseSha = sha
+      } else {
+        if (input.sourceKind === 'local' && input.importLocal) {
+          const entries = await git(repoPath, '--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', 'HEAD', '--', storySubdir || '.')
+          if (!this.hasCanonicalRecords(entries, storySubdir))
+            throw authError(400, 'Selected directory does not contain canonical Story Markdown records.')
+        }
+        initial = await this.attach(ownerId, story, 'Main')
+      }
       if (remote) await this.cache.enforce(ownerId, repoPath)
       let importDiagnostics: ImportDiagnostic[] | undefined
       if (remote?.importPin) {
@@ -360,7 +417,11 @@ export class StoryRepoManager {
       return { ...saved, ...(importDiagnostics ? { importDiagnostics } : {}) }
     } catch (error) {
       if (initial) await this.rollbackAttachment(story, initial)
-      if (createdRepo) await rm(resolve(repoPath, '..'), { recursive: true, force: true })
+      if (story.initializationSha) await git(repoPath, 'update-ref', '-d', 'refs/noveltea/initializations/' + id, story.initializationSha)
+      if (createdRepo) {
+        if (remote) { await rm(repoPath, { recursive: true, force: true }); await rmdir(resolve(repoPath, '..')).catch(() => {}) }
+        else await rm(resolve(repoPath, '..'), { recursive: true, force: true })
+      }
       throw error
     }
   }
@@ -404,19 +465,54 @@ export class StoryRepoManager {
     return subdir
   }
 
-  private async attach(ownerId: string, story: StoryInput | Stories, name: string): Promise<ThreadInput> {
+  private hasCanonicalRecords(entries: string, subdir: string) {
+    return entries.split('\0').some(entry => {
+      const match = /^(\d+) (\w+) [a-f0-9]+\t([\s\S]+)$/.exec(entry)
+      return match && candidateRoot(match[3]!, match[1]!, match[2]!) === subdir
+    })
+  }
+
+  private async assertEmptyDirectory(story: StoryInput | Stories, commit: string) {
+    const { repoPath, storySubdir } = story
+    const parts = storySubdir.split('/')
+    for (let i = 1; i <= parts.length; i++) {
+      const path = parts.slice(0, i).join('/')
+      const entry = await git(repoPath, '--literal-pathspecs', 'ls-tree', '-z', '--full-tree', commit, '--', path)
+      if (entry && !entry.startsWith('040000 tree ')) throw authError(409, 'Story directory traverses an existing Git file or unsupported entry.')
+    }
+    const entries = await git(repoPath, '--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', commit, '--', storySubdir)
+    if (entries) {
+      if (this.hasCanonicalRecords(entries, storySubdir)) throw authError(409, 'Canonical Story records already exist here. Use Import instead of Create.')
+      throw authError(409, 'Story directory already contains unrelated files. Select an empty directory.')
+    }
+    if (story.sourceKind === 'local' || story.sourceKind === 'managed') {
+      for (let i = 1; i <= parts.length; i++) {
+        const path = join(repoPath, ...parts.slice(0, i))
+        const info = await lstat(path).catch(e => { if (e.code === 'ENOENT') return null; throw e })
+        if (!info) break
+        if (!info.isDirectory() || info.isSymbolicLink() || await realpath(path) !== path)
+          throw authError(409, 'Story directory traverses an unsafe local path.')
+        if (i === parts.length && (await readdir(path)).length)
+          throw authError(409, 'Story directory contains local files. Select an empty directory.')
+      }
+    }
+  }
+
+  private async attach(ownerId: string, story: StoryInput | Stories, name: string,
+    baseline?: { commit: string; base: string; target?: string; allowAbsent?: boolean }): Promise<ThreadInput> {
     const id = randomUUID()
     const branchName = 'studio/' + id
     const worktreePath = this.worktreePath(ownerId, story, id)
     await this.prepareParent(worktreePath)
     const remote = story.sourceKind === 'github' || story.sourceKind === 'gitlab'
     let commit: string
-    if (remote) {
+    if (baseline) commit = baseline.commit
+    else if (remote) {
       const validated = await this.validateRemote(story.repoPath, { id: story.remoteRepoId!, fullName: story.remoteFullName!, defaultBranch: story.defaultBranch! }, story.storySubdir)
       await this.cache.enforce(ownerId, story.repoPath, validated.checkoutBytes)
       commit = validated.commit
     } else commit = await git(story.repoPath, 'rev-parse', '--verify', 'HEAD^{commit}')
-    if (story.storySubdir && await git(story.repoPath, 'cat-file', '-t', commit + ':' + story.storySubdir) !== 'tree') {
+    if (!baseline?.allowAbsent && story.storySubdir && await git(story.repoPath, 'cat-file', '-t', commit + ':' + story.storySubdir) !== 'tree') {
       throw new StudioClientError(409, 'Story subdirectory does not exist at the repository HEAD')
     }
     if (remote) {
@@ -430,15 +526,15 @@ export class StoryRepoManager {
         throw error
       }
     } else await git(story.repoPath, 'worktree', 'add', '-b', branchName, worktreePath, commit)
-    return { id, storyId: story.id, title: title(name), branchName, worktreePath, baseSha: commit, ...(remote ? { publicationTargetBranch: story.defaultBranch!, publicationTargetState: 'pinned' } : {}) }
+    return { id, storyId: story.id, title: title(name), branchName, worktreePath, baseSha: baseline?.base ?? commit, ...(remote ? { publicationTargetBranch: baseline?.target ?? story.defaultBranch!, publicationTargetState: 'pinned' } : {}) }
   }
 
   private async rollbackAttachment(story: StoryInput | Stories, thread: ThreadInput) {
-    await git(story.repoPath, 'worktree', 'remove', thread.worktreePath)
+    await git(story.repoPath, 'worktree', 'remove', '--force', thread.worktreePath)
     await git(story.repoPath, 'branch', '-D', thread.branchName)
   }
 
-  async createThread(ownerId: string, storyId: string, name: string, access?: RemoteAccess) {
+  async createThread(ownerId: string, storyId: string, name: string, access?: RemoteAccess | null) {
     return this.cache.serialize(() => this.createThreadLocked(ownerId, storyId, name, access))
   }
 
@@ -449,7 +545,7 @@ export class StoryRepoManager {
     return false
   }
 
-  private async createThreadLocked(ownerId: string, storyId: string, name: string, access?: RemoteAccess) {
+  private async createThreadLocked(ownerId: string, storyId: string, name: string, access?: RemoteAccess | null) {
     const story = await this.store.getStory(ownerId, storyId, this.dataDir)
     const threadTitle = title(name)
     this.assertStoryAllowed(story)
@@ -469,22 +565,58 @@ export class StoryRepoManager {
           restored = true
           Object.assign(story, { remoteFullName: repo.fullName, defaultBranch: repo.defaultBranch })
         } else {
-          if (await realpath(story.repoPath) !== story.repoPath || !(await lstat(story.repoPath)).isDirectory())
-            throw new Error('Remote repository path mismatch')
-          const authorized = await assertRemoteAccess(access ?? await resolveRemoteAccess(this.hosting, this.store, ownerId, kind, story.remoteRepoId!, story.connectionId), this.store, ownerId, kind, story.remoteRepoId!, story.connectionId)
-          await this.refreshRemote(ownerId, story, kind, authorized)
-          Object.assign(story, { remoteFullName: authorized.repo.fullName, defaultBranch: authorized.repo.defaultBranch })
+          await this.assertOwnedRepo(story.repoPath)
+          let authorized = access === null ? null : access ?? await resolveRemoteAccess(this.hosting, this.store, ownerId, kind, story.remoteRepoId!, story.connectionId)
+            .catch(error => {
+              if (!story.initializationSha || !(error instanceof Response) || ![403, 404, 409, 429, 502, 503].includes(error.status)) throw error
+              return null
+            })
+          if (authorized) {
+            await assertRemoteAccess(authorized, this.store, ownerId, kind, story.remoteRepoId!, story.connectionId)
+            // An unavailable transport can use the retained unpublished baseline;
+            // structural, quota and integrity failures during refresh cannot.
+            if (story.initializationSha) {
+              const reachable = await remoteGit(story.repoPath, kind, authorized.token, 'ls-remote', '--', authorized.cloneURL)
+                .then(() => true, error => { if (error instanceof Response && error.status === 409) return false; throw error })
+              if (!reachable) authorized = null
+            }
+            if (authorized) {
+              await this.refreshRemote(ownerId, story, kind, authorized, undefined, !!story.initializationSha)
+              Object.assign(story, { remoteFullName: authorized.repo.fullName, defaultBranch: authorized.repo.defaultBranch })
+            }
+          }
+          if (!authorized && !story.initializationSha) throw authError(409, 'Git authorization is required to create a new Thread.')
+          else if (!authorized) {
+            const cached = await git(story.repoPath, 'rev-parse', '--verify', 'refs/remotes/origin/' + story.defaultBranch + '^{commit}').catch(() => '')
+            if (!cached || await git(story.repoPath, '--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', cached, '--', story.storySubdir))
+              throw authError(409, 'A verified upstream Story baseline requires Git authorization.')
+          }
         }
         await this.cache.enforce(ownerId, story.repoPath)
       }
-      if (story.sourceKind === 'managed' && await realpath(story.repoPath) !== story.repoPath)
-        throw new Error('Managed repository path mismatch')
-      thread = await this.attach(ownerId, story, threadTitle)
+      if (story.sourceKind === 'local' && (await this.localRepo(story.repoPath) !== story.repoPath ||
+          await realpath(await git(story.repoPath, 'rev-parse', '--path-format=absolute', '--git-common-dir')) !== story.localCommonDir))
+        throw authError(409, 'Local repository identity changed.')
+      if (story.sourceKind === 'managed') await this.assertOwnedRepo(story.repoPath)
+      let baseline: { commit: string; base: string; target?: string } | undefined
+      if (story.initializationSha) {
+        const upstream = remote ? await git(story.repoPath, 'rev-parse', '--verify', 'refs/remotes/origin/' + story.defaultBranch + '^{commit}')
+          : await git(story.repoPath, 'rev-parse', '--verify', 'HEAD^{commit}')
+        const entries = await git(story.repoPath, '--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', upstream, '--', story.storySubdir)
+        const hasStory = this.hasCanonicalRecords(entries, story.storySubdir)
+        if (!hasStory) {
+          if (entries) throw authError(409, 'Upstream Story directory contains unrelated files. Resolve the conflict before creating a Thread.')
+          const sha = await git(story.repoPath, 'rev-parse', '--verify', 'refs/noveltea/initializations/' + story.id + '^{commit}')
+          if (sha !== story.initializationSha) throw authError(409, 'Retained Story initialization does not match its recorded baseline.')
+          baseline = { commit: sha, base: story.initializationBaseSha ?? sha, target: story.initializationTargetBranch ?? undefined }
+        }
+      }
+      thread = await this.attach(ownerId, story, threadTitle, baseline)
       if (remote) await this.cache.enforce(ownerId, story.repoPath)
       return await this.store.createThread(ownerId, thread)
     } catch (error) {
       if (thread) await this.rollbackAttachment(story, thread)
-      if (restored) await rm(resolve(story.repoPath, '..'), { recursive: true, force: true })
+      if (restored) await rm(story.repoPath, { recursive: true, force: true })
       throw error
     }
   }
@@ -668,8 +800,12 @@ export class StoryRepoManager {
   async removeStoryInitialization(ownerId: string, id: string) {
     const story = await this.store.getStory(ownerId, id, this.dataDir)
     this.assertStoryAllowed(story)
-    if (story.sourceKind === 'local' || !story.initializationSha) return
-    await this.assertOwnedRepo(story.repoPath)
+    if (!story.initializationSha) return
+    if (story.sourceKind === 'local') {
+      if (await this.localRepo(story.repoPath) !== story.repoPath ||
+          await realpath(await git(story.repoPath, 'rev-parse', '--path-format=absolute', '--git-common-dir')) !== story.localCommonDir)
+        throw authError(409, 'Local repository identity changed.')
+    } else await this.assertOwnedRepo(story.repoPath)
     const ref = 'refs/noveltea/initializations/' + segment(id)
     const entries = await git(story.repoPath, 'for-each-ref', '--format=%(refname) %(objectname)', ref)
     const sha = entries.split('\n').find(line => line.startsWith(ref + ' '))?.slice(ref.length + 1)

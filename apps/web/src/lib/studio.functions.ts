@@ -23,8 +23,8 @@ function requestSignal() {
 const id = z.string().uuid()
 const title = z.string().trim().min(1).max(200)
 export const storyInput = z.union([
-  z.strictObject({ sourceKind: z.literal('managed'), title }),
-  z.strictObject({ repositoryId: id, title, storySubdir: z.string().max(1024) }),
+  z.strictObject({ sourceKind: z.literal('managed'), title, storySubdir: z.string().max(1024).optional() }),
+  z.strictObject({ repositoryId: id, title, storySubdir: z.string().max(1024), importLocal: z.literal(true).optional(), bootstrap: z.strictObject({ consent: z.literal(true), branch: z.string().max(1024).optional(), abandonUncertain: z.boolean().optional() }).optional() }),
 ])
 
 export const getWorkspace = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).handler(async () => {
@@ -119,21 +119,29 @@ export const getMessages = createServerFn({ method: 'GET' }).middleware([ownerBo
 
 export const createStory = createServerFn({ method: 'POST' }).middleware([ownerBoundary]).validator(storyInput).handler(async ({ data }) => {
   const { user, repos, store, config } = await studioContext()
-  let input: import('./story-repo.server').CreateStory
-  if ('sourceKind' in data) input = data
-  else {
-    const r = await store.getRepository(user.id, data.repositoryId)
-    if (!r || r.archivedAt || (r.sourceKind === 'local' && config.mode !== 'local')) throw authError(404, 'Active Repository not found.')
-    if (r.sourceKind === 'remote' && r.connectionId && r.remoteRepoId && (r.provider === 'github' || r.provider === 'gitlab'))
-      throw authError(409, 'To import an existing remote Story, open its Repository and select Import at a verified revision.')
-    else if (r.sourceKind === 'managed')
-      input = { sourceKind: 'managed', repositoryId: r.id, title: data.title, storySubdir: data.storySubdir }
-    else if (r.sourceKind === 'local' && r.localRepoPath)
-      input = { repositoryId: r.id, sourceKind: 'local', repoPath: r.localRepoPath, title: data.title, storySubdir: data.storySubdir }
-    else throw authError(409, 'This Repository cannot currently create a Story. Check its connection.')
+  try {
+    let input: import('./story-repo.server').CreateStory
+    if ('sourceKind' in data) input = data
+    else {
+      const r = await store.getRepository(user.id, data.repositoryId)
+      if (!r || r.archivedAt || (r.sourceKind === 'local' && config.mode !== 'local')) throw authError(404, 'Active Repository not found.')
+      if (data.importLocal && r.sourceKind !== 'local') throw authError(400, 'Local import requires a local Repository.')
+      if (r.sourceKind === 'remote' && r.connectionId && r.remoteRepoId && (r.provider === 'github' || r.provider === 'gitlab'))
+        input = { sourceKind: r.provider, remoteRepoId: r.remoteRepoId, connectionId: r.connectionId, repositoryId: r.id,
+          title: data.title, storySubdir: data.storySubdir, initialize: true, bootstrap: data.bootstrap }
+      else if (r.sourceKind === 'managed')
+        input = { sourceKind: 'managed', repositoryId: r.id, title: data.title, storySubdir: data.storySubdir }
+      else if (r.sourceKind === 'local' && r.localRepoPath)
+        input = { repositoryId: r.id, sourceKind: 'local', repoPath: r.localRepoPath, title: data.title, storySubdir: data.storySubdir, initialize: !data.importLocal, importLocal: data.importLocal }
+      else throw authError(409, 'This Repository cannot currently create a Story. Check its connection.')
+    }
+    const story = await repos.createStory(user.id, input)
+    return { ok: true as const, id: story.id }
+  } catch (error) {
+    const body = error instanceof Response ? await error.json().catch(() => null) : null
+    return { ok: false as const, error: error instanceof StudioClientError ? error.message : typeof body?.error === 'string' ? body.error
+      : 'Story creation failed. Verify the directory, Repository authorization and workspace storage before retrying.' }
   }
-  const story = await repos.createStory(user.id, input)
-  return { id: story.id }
 })
 
 export const importStory = createServerFn({ method: 'POST' }).middleware([ownerBoundary])

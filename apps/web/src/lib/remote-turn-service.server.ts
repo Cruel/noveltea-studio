@@ -148,7 +148,12 @@ export function remoteWorkerClients(rpc: AgentRpcClient, store: StudioStore, hos
         return rpc.call('createStory', ownerId, input, remote)
       },
       async createThread(ownerId: string, storyId: string, title: string) {
-        return rpc.call('createThread', ownerId, storyId, title, await storyAccess(ownerId, storyId))
+        const remote = await storyAccess(ownerId, storyId).catch(async error => {
+          const story = await store.getStory(ownerId, storyId)
+          if (!story.initializationSha || !(error instanceof Response) || ![403, 404, 409, 429, 502, 503].includes(error.status)) throw error
+          return null
+        })
+        return rpc.call('createThread', ownerId, storyId, title, remote)
       },
       renameThread: (ownerId: string, id: string, title: string) => rpc.call('renameThread', ownerId, id, title),
     },

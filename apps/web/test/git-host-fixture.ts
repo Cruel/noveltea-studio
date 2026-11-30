@@ -38,6 +38,7 @@ export async function gitHostFixture(httpGit = false, storyFiles?: Record<string
   const requests: string[] = []
   const gitAuth: string[] = []
   let denyGit = false
+  let pushFault: "lost" | "refused" | "race" | undefined
   let fullName = 'org/repo'
   let defaultBranch = 'main'
   const reviews = new Map<string, { number: number; branch: string; target: string; open: boolean; draft: boolean; merged?: boolean }>()
@@ -56,27 +57,35 @@ export async function gitHostFixture(httpGit = false, storyFiles?: Record<string
       gitAuth.push(Buffer.from(auth.slice(6), 'base64').toString().split(':')[0]!)
       const prefix = '/git/' + fullName + '.git'
       if (!url.pathname.startsWith(prefix + '/')) { res.writeHead(404); res.end(); return }
-      const child = spawn('git', ['http-backend'], { env: { PATH: process.env.PATH, GIT_PROJECT_ROOT: origin,
-        GIT_HTTP_EXPORT_ALL: '1', PATH_INFO: '/org/repo.git' + url.pathname.slice(prefix.length), QUERY_STRING: url.search.slice(1),
-        REQUEST_METHOD: req.method, CONTENT_TYPE: req.headers['content-type'], CONTENT_LENGTH: req.headers['content-length'],
-        HTTP_GIT_PROTOCOL: String(req.headers['git-protocol'] ?? '') }, stdio: ['pipe', 'pipe', 'ignore'] })
-      req.pipe(child.stdin)
-      const chunks: Buffer[] = []
-      child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
-      child.on('close', code => {
-        if (code) { res.writeHead(500); res.end(); return }
-        const bytes = Buffer.concat(chunks)
-        const split = bytes.indexOf('\r\n\r\n')
-        if (split < 0) { res.writeHead(500); res.end(); return }
-        for (const line of bytes.subarray(0, split).toString().split('\r\n')) {
-          const colon = line.indexOf(':')
-          if (colon < 0) continue
-          const key = line.slice(0, colon), value = line.slice(colon + 1).trim()
-          if (key.toLowerCase() === 'status') res.statusCode = Number(value.split(' ')[0])
-          else res.setHeader(key, value)
-        }
-        res.end(bytes.subarray(split + 4))
-      })
+      const fault = req.method === 'POST' && url.pathname.endsWith('/git-receive-pack') ? pushFault : undefined
+      if (fault) pushFault = undefined
+      if (fault === 'refused') { req.resume(); res.writeHead(403); res.end(); return }
+      const start = () => {
+        const child = spawn('git', ['http-backend'], { env: { PATH: process.env.PATH, GIT_PROJECT_ROOT: origin,
+          GIT_HTTP_EXPORT_ALL: '1', PATH_INFO: '/org/repo.git' + url.pathname.slice(prefix.length), QUERY_STRING: url.search.slice(1),
+          REQUEST_METHOD: req.method, CONTENT_TYPE: req.headers['content-type'], CONTENT_LENGTH: req.headers['content-length'],
+          HTTP_GIT_PROTOCOL: String(req.headers['git-protocol'] ?? '') }, stdio: ['pipe', 'pipe', 'ignore'] })
+        req.pipe(child.stdin)
+        const chunks: Buffer[] = []
+        child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
+        child.on('close', code => {
+          if (code) { res.writeHead(500); res.end(); return }
+          if (fault === 'lost') { denyGit = true; res.destroy(); return }
+          const bytes = Buffer.concat(chunks)
+          const split = bytes.indexOf('\r\n\r\n')
+          if (split < 0) { res.writeHead(500); res.end(); return }
+          for (const line of bytes.subarray(0, split).toString().split('\r\n')) {
+            const colon = line.indexOf(':')
+            if (colon < 0) continue
+            const key = line.slice(0, colon), value = line.slice(colon + 1).trim()
+            if (key.toLowerCase() === 'status') res.statusCode = Number(value.split(' ')[0])
+            else res.setHeader(key, value)
+          }
+          res.end(bytes.subarray(split + 4))
+        })
+      }
+      if (fault === 'race') void git(bare, 'update-ref', 'refs/heads/main', firstSha).then(start, () => { res.writeHead(500); res.end() })
+      else start()
       return
     }
     if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(401); res.end(); return }
@@ -186,6 +195,7 @@ export async function gitHostFixture(httpGit = false, storyFiles?: Record<string
       const gate = new Promise<void>(resolve => { release = resolve })
       pauseLookup = () => { started(); return gate }
       return { ready, release }
-    }, denyGit() { denyGit = true },
+    }, denyGit() { denyGit = true }, allowGit() { denyGit = false },
+    faultNextPush(fault: 'lost' | 'refused' | 'race') { pushFault = fault },
     async close() { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(dir, { recursive: true, force: true }) } }
 }

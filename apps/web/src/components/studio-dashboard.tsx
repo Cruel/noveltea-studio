@@ -136,7 +136,11 @@ export function StudioDashboard() {
   const [connected, setConnected] = useState(false)
   const repositories = useQuery({ queryKey: ['repository-catalog'], queryFn: () => getRepositoryCatalog(), enabled: creating, staleTime: 0 })
   const create = useMutation({
-    mutationFn: (data: Parameters<typeof createStory>[0]['data']) => createStory({ data }),
+    mutationFn: async (data: Parameters<typeof createStory>[0]['data']) => {
+      const result = await createStory({ data })
+      if (!result.ok) throw new Error(result.error)
+      return result
+    },
     onSuccess: async story => {
       setCreating(false)
       await Promise.all([client.invalidateQueries({ queryKey: ['workspace'] }), client.invalidateQueries({ queryKey: ['repository-catalog'] }),

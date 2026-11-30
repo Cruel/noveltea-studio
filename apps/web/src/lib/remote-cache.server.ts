@@ -50,7 +50,7 @@ export class RemoteCache {
   /** Tree metadata only: asking Git for blob sizes before hydration can
    * cause a partial clone to fetch unrelated objects. Inspect only literal
    * Story entries and the ancestor attributes that govern their checkout. */
-  async storyEntries(path: string, commit: string, subdir: string) {
+  async storyEntries(path: string, commit: string, subdir: string, allowAbsent = false) {
     if (!subdir || subdir.split('/').some(p => !p || p === '.' || p === '..' || p.toLowerCase() === '.git' || /[\\\x00-\x1f\x7f]/.test(p)))
       throw authError(400, 'Invalid Story subdirectory.')
     const parse = (raw: string) => raw.split('\0').filter(Boolean).map(entry => {
@@ -62,6 +62,7 @@ export class RemoteCache {
     const ancestors = parts.map((_, i) => parts.slice(0, i + 1).join('/'))
     for (const ancestor of ancestors) {
       const entries = parse(await this.git(path, '--literal-pathspecs', 'ls-tree', '-z', '--full-tree', commit, '--', ancestor))
+      if (!entries.length && allowAbsent) break
       if (entries.length !== 1 || entries[0]!.mode !== '040000' || entries[0]!.path !== ancestor)
         throw authError(400, 'Story subdirectory does not exist or traverses an unsupported entry.')
     }
@@ -76,8 +77,8 @@ export class RemoteCache {
     if (story.length > this.limits.storyBlobs) throw authError(413, 'Story exceeds blob quota.')
     return { story, inherited }
   }
-  async validateTree(path: string, commit: string, subdir: string) {
-    const { story, inherited } = await this.storyEntries(path, commit, subdir)
+  async validateTree(path: string, commit: string, subdir: string, allowAbsent = false) {
+    const { story, inherited } = await this.storyEntries(path, commit, subdir, allowAbsent)
     let bytes = 0, checkoutBytes = 0
     const dirs = new Set<string>()
     // Only this already-hydrated subset may be queried for sizes.
@@ -131,6 +132,7 @@ export class RemoteCache {
     const candidates = (await this.store.listRemoteStories(this.root)).sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
     const evict = async (story: typeof candidates[number]) => {
       if (story.repositoryArchivedAt || story.repoPath === protectedPath || !/^[a-zA-Z0-9_-]+$/.test(story.ownerId) || !/^[a-zA-Z0-9_-]+$/.test(story.id)) return
+      if (await this.store.bootstrapIntent(story.ownerId, story.repositoryId)) return
       // Retained worktrees (even archived ones) are durable user history.
       for (const sibling of await this.store.repositoryStories(story.ownerId, story.repositoryId)) {
         if ((await this.store.listThreads(story.ownerId, sibling.id, true)).length || sibling.initializationSha) return

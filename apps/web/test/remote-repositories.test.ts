@@ -663,6 +663,11 @@ test('Worker RPC attaches remote Git Stories, refreshes Threads and publishes a 
       await assert.rejects(worker.inspector.catalog({ ...key, ownerId: 'bob' }), status(404))
       const next = await worker.repos.createThread('alice', story.id, 'New Thread')
       assert.equal(next.baseSha, initial.baseSha)
+      const created = await worker.repos.createStory('alice', { sourceKind: kind, repositoryId: repo.id,
+        remoteRepoId: '10', initialize: true, title: 'New private Story', storySubdir: 'new/private' })
+      const privateThread = await worker.repos.createThread('alice', created.id, 'Independent')
+      assert.equal(await git(privateThread.worktreePath, 'rev-parse', 'HEAD'), created.initializationSha)
+      assert.equal(privateThread.baseSha, initial.baseSha)
       await worker.repos.renameThread('alice', next.id, 'Renamed')
       assert.equal((await f.store.getThread('alice', next.id)).title, 'Renamed')
       await writeFile(join(initial.worktreePath, 'story/creative-direction/harbor.md'), direction('Set on Mars.'))
@@ -683,4 +688,168 @@ test('Worker RPC attaches remote Git Stories, refreshes Threads and publishes a 
       }, { ownerId: 'alice', connectionId: 'alice-' + kind, kind, repo: { id: '10', fullName: 'org/repo', defaultBranch: 'main' }, cloneURL: 'https://other.invalid/repo.git', token: f.token }), status(400))
     }
   } finally { await worker.close(); saver.db.close(); await f.close() }
+})
+
+test('registered remote Story initialization is private, preserves the upstream tree and uses retained unpublished baselines', async () => {
+  const f = await fixture(true)
+  try {
+    for (const kind of ['github', 'gitlab'] as const) {
+      const repo = await f.store.registerRemote('alice', kind, (await f.store.gitConnection('alice', kind))!.id,
+        { id: '10', fullName: 'org/repo', defaultBranch: 'main' })
+      const input = { sourceKind: kind, repositoryId: repo.id, remoteRepoId: '10', initialize: true, title: 'New', storySubdir: 'nested/new' }
+      const upstream = await git(f.bare, 'rev-parse', 'refs/heads/main')
+      await assert.rejects(f.manager.createStory('alice', { ...input, storySubdir: 'story' }), status(409))
+      await assert.rejects(f.manager.createStory('alice', { ...input, storySubdir: 'story/record.md/new' }), status(400))
+      const story = await f.manager.createStory('alice', input)
+      const [main] = await f.store.listThreads('alice', story.id)
+      const initialized = await git(main!.worktreePath, 'rev-parse', 'HEAD')
+      assert.equal(story.initializationSha, initialized)
+      assert.equal(story.initializationBaseSha, upstream)
+      assert.equal(story.initializationTargetBranch, 'main')
+      assert.equal(main!.baseSha, upstream)
+      assert.notEqual(initialized, upstream)
+      assert.equal(await git(story.repoPath, 'rev-parse', 'refs/noveltea/initializations/' + story.id), initialized)
+      assert.equal(await git(main!.worktreePath, 'diff', '--name-only', upstream, initialized), 'nested/new/.gitkeep')
+      assert.equal(await git(f.bare, 'rev-parse', 'refs/heads/main'), upstream)
+      await assert.rejects(f.manager.createStory('alice', { ...input, storySubdir: 'nested' }), status(409))
+      const offline = await f.manager.createThread('alice', story.id, 'Offline', null)
+      assert.equal(await git(offline.worktreePath, 'rev-parse', 'HEAD'), initialized)
+      assert.equal(offline.baseSha, upstream)
+      assert.equal(offline.publicationTargetBranch, 'main')
+      f.denyGit()
+      const disconnected = await f.manager.createThread('alice', story.id, 'Transport offline')
+      assert.equal(await git(disconnected.worktreePath, 'rev-parse', 'HEAD'), initialized)
+      f.allowGit()
+      await writeFile(join(main!.worktreePath, 'nested/new/record.md'), 'private')
+      await commit(main!.worktreePath)
+      const independent = await f.manager.createThread('alice', story.id, 'Independent')
+      assert.equal(await git(independent.worktreePath, 'rev-parse', 'HEAD'), initialized)
+      assert.equal(independent.baseSha, upstream)
+      // A different owner can initialize the same path independently.
+      const other = await f.store.registerRemote('bob', kind, (await f.store.gitConnection('bob', kind))!.id,
+        { id: '10', fullName: 'org/repo', defaultBranch: 'main' })
+      const bob = await f.manager.createStory('bob', { ...input, repositoryId: other.id })
+      assert.notEqual(bob.repositoryId, story.repositoryId)
+      assert.notEqual(bob.repoPath, story.repoPath)
+    }
+    await mkdir(join(f.source, 'nested/new/characters'), { recursive: true })
+    await writeFile(join(f.source, 'nested/new/characters/test.md'), '---\nid: character_test\n---\n')
+    const upstream = await commit(f.source)
+    await git(f.source, 'push', f.bare, 'main')
+    for (const story of await f.store.listStories('alice', f.workspace)) {
+      const thread = await f.manager.createThread('alice', story.id, 'Published')
+      assert.equal(thread.baseSha, upstream)
+      assert.equal(await git(thread.worktreePath, 'rev-parse', 'HEAD'), upstream)
+      assert.ok(story.initializationSha)
+    }
+  } catch (error) { if (error instanceof Response) throw new Error(await error.text()); throw error } finally { await f.close() }
+})
+
+test('GitHub and GitLab empty bootstrap is explicitly authorized, retained, and never includes Story files', async () => {
+  for (const kind of ['github', 'gitlab'] as const) {
+    const f = await fixture(true)
+    try {
+      await git(f.bare, 'update-ref', '-d', 'refs/heads/main')
+      const repo = await f.store.registerRemote('alice', kind, (await f.store.gitConnection('alice', kind))!.id,
+        { id: '10', fullName: 'org/repo', defaultBranch: 'main' })
+      const input = { sourceKind: kind, repositoryId: repo.id, remoteRepoId: '10', initialize: true, title: 'New', storySubdir: 'nested/new' }
+      await assert.rejects(f.manager.createStory('alice', input), status(409))
+      assert.equal(await git(f.bare, 'show-ref').catch(() => ''), '')
+      await git(f.bare, 'update-ref', 'refs/tags/only-tag', f.firstSha)
+      await assert.rejects(f.manager.createStory('alice', { ...input, bootstrap: { consent: true } }), status(409))
+      assert.equal(await git(f.bare, 'show-ref'), f.firstSha + ' refs/tags/only-tag')
+      assert.equal(await f.store.bootstrapIntent('alice', repo.id), undefined)
+      await git(f.bare, 'update-ref', '-d', 'refs/tags/only-tag')
+      const story = await f.manager.createStory('alice', { ...input, bootstrap: { consent: true } })
+      const intent = await f.store.bootstrapIntent('alice', repo.id)
+      assert.equal(intent!.state, 'confirmed')
+      assert.equal(intent!.observedSha, intent!.proposedSha)
+      assert.equal(await git(f.bare, 'rev-parse', 'refs/heads/main'), intent!.proposedSha)
+      assert.equal(await git(f.bare, 'ls-tree', '-r', 'refs/heads/main'), '')
+      assert.equal(await git(story.repoPath, 'rev-parse', 'refs/noveltea/bootstrap/' + intent!.id), intent!.proposedSha)
+      assert.equal(story.initializationBaseSha, intent!.proposedSha)
+      assert.notEqual(story.initializationSha, intent!.proposedSha)
+      const sibling = await f.manager.createStory('alice', { ...input, storySubdir: 'nested/sibling' })
+      assert.equal(sibling.initializationBaseSha, intent!.proposedSha)
+      assert.equal((await f.store.bootstrapIntent('alice', repo.id))!.id, intent!.id)
+    } catch (error) { if (error instanceof Response) throw new Error(await error.text()); throw error } finally { await f.close() }
+  }
+})
+
+test('bootstrap reconciles a lost push, rejects a concurrent winner, and requires abandonment before retrying a refused push', async () => {
+  for (const kind of ['github', 'gitlab'] as const) for (const fault of ['lost', 'refused', 'race'] as const) {
+    const f = await fixture(true)
+    try {
+      await git(f.bare, 'update-ref', '-d', 'refs/heads/main')
+      const repo = await f.store.registerRemote('alice', kind, (await f.store.gitConnection('alice', kind))!.id,
+        { id: '10', fullName: 'org/repo', defaultBranch: 'main' })
+      const input = { sourceKind: kind, repositoryId: repo.id, remoteRepoId: '10', initialize: true, title: 'New', storySubdir: 'nested/new' }
+      const confirmed = { ...input, bootstrap: { consent: true as const } }
+      const pushes = () => f.requests.filter(path => path.endsWith('/git-receive-pack')).length
+      f.faultNextPush(fault)
+      await assert.rejects(f.manager.createStory('alice', confirmed), status(409))
+      const first = (await f.store.bootstrapIntent('alice', repo.id))!
+      assert.equal(first.state, fault === 'race' ? 'conflict' : 'uncertain')
+      const attemptedPushes = pushes()
+      assert.ok(attemptedPushes >= 1)
+      assert.equal((await f.store.repositoryStories('alice', repo.id)).length, 0)
+      f.allowGit()
+      if (fault === 'refused') {
+        await assert.rejects(f.manager.createStory('alice', confirmed), status(409))
+        assert.equal(pushes(), attemptedPushes)
+        await assert.rejects(f.manager.createStory('alice', { ...input, bootstrap: { consent: true, abandonUncertain: true } }), status(409))
+        assert.equal((await f.store.bootstrapIntent('alice', repo.id))!.state, 'abandoned')
+        const story = await f.manager.createStory('alice', confirmed)
+        const next = (await f.store.bootstrapIntent('alice', repo.id))!
+        assert.equal(next.state, 'confirmed')
+        assert.notEqual(next.id, first.id)
+        assert.equal(await git(story.repoPath, 'rev-parse', 'refs/noveltea/bootstrap/' + first.id), first.proposedSha)
+        assert.ok(pushes() > attemptedPushes)
+      } else {
+        const story = await f.manager.createStory('alice', input)
+        const next = (await f.store.bootstrapIntent('alice', repo.id))!
+        assert.equal(next.id, first.id)
+        assert.equal(next.state, fault === 'race' ? 'conflict' : 'confirmed')
+        assert.equal(story.initializationBaseSha, fault === 'race' ? f.firstSha : first.proposedSha)
+        assert.equal(await git(f.bare, 'rev-parse', 'main'), story.initializationBaseSha)
+        assert.equal(pushes(), attemptedPushes)
+      }
+    } catch (error) { if (error instanceof Response) throw new Error(await error.text()); throw error } finally { await f.close() }
+  }
+})
+
+test('new remote Stories validate native Markdown and publish drafts against the real upstream baseline', async () => {
+  const f = await fixture(true)
+  const saver = SqliteSaver.fromConnString(':memory:')
+  const turns = new EmbeddedTurnService(f.store, f.manager, new SettingsService(f.store), {
+    runtime: { async run() { throw new Error('Unexpected agent invocation') } },
+    checkpointer: saver, steeringStore: new KyselySteeringStore(f.db.shared),
+  })
+  const publication = new PublicationService(f.store, f.manager, turns, f.hosting, f.providerFor)
+  try {
+    for (const kind of ['github', 'gitlab'] as const) {
+      const heads: string[] = []
+      for (const owner of ['alice', 'bob']) {
+        const repo = await f.store.registerRemote(owner, kind, (await f.store.gitConnection(owner, kind))!.id,
+          { id: '10', fullName: 'org/repo', defaultBranch: 'main' })
+        const story = await f.manager.createStory(owner, { sourceKind: kind, repositoryId: repo.id,
+          remoteRepoId: '10', initialize: true, title: 'New', storySubdir: 'new-story' })
+        const thread = (await f.store.listThreads(owner, story.id))[0]!
+        const path = join(thread.worktreePath, 'new-story/creative-direction')
+        await mkdir(path)
+        await writeFile(join(path, 'harbor.md'), direction(owner === 'alice' ? 'Set on Mars.' : 'Set on Venus.'))
+        const head = await commit(thread.worktreePath)
+        const key = { ownerId: owner, threadId: thread.id }
+        const preview = await publication.preview(key)
+        assert.equal(preview.protection, 'checked')
+        assert.deepEqual(preview.blockers, [])
+        const published = await publication.publish(key, { commitSha: head, confirmProtectedCanon: true })
+        assert.equal(published.linked?.headSha, head)
+        assert.equal(await git(f.bare, 'rev-parse', 'main'), f.firstSha)
+        assert.equal(await git(f.bare, 'show', head + ':story/record.md'), 'initial')
+        heads.push(head)
+      }
+      await assert.rejects(git(f.bare, 'merge-tree', '--write-tree', ...heads))
+    }
+  } finally { saver.db.close(); await f.close() }
 })

@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { browseRepositoryDirectories } from '../lib/studio.functions'
 import { Button } from './ui/button'
 
-export function RepositoryDirectoryBrowser({ repositoryId, ownerId, commit }: { repositoryId: string; ownerId: string; commit: string }) {
+export function RepositoryDirectoryBrowser({ repositoryId, ownerId, commit, onInitialize }: { repositoryId: string; ownerId: string; commit: string; onInitialize?: (path: string) => void }) {
   const [open, setOpen] = useState(false)
   const [path, setPath] = useState('')
   const [page, setPage] = useState(1)
@@ -33,6 +33,7 @@ export function RepositoryDirectoryBrowser({ repositoryId, ownerId, commit }: { 
           {data.status !== 'complete' && !data.nextPage && data.status !== 'stale' && <Button variant="outline" size="sm" onClick={() => void query.refetch()}>Retry</Button>}
         </div>
       </>}
+      {onInitialize && data?.status === 'complete' && <div><Button variant="outline" size="sm" onClick={() => onInitialize(path ? path + '/story' : 'story')}>New Story in this directory</Button></div>}
       <p className="text-xs text-muted-foreground">Directory metadata only. Story initialization will verify the selected location separately.</p>
     </div>}
   </div>

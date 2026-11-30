@@ -3,11 +3,13 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { z } from 'zod'
 import { getAuthStatus } from '../lib/auth.functions'
-import { getRepositoryDetails, importStory, rebindRepository, changeCatalogLifecycle } from '../lib/studio.functions'
+import { getRepositoryDetails, importStory, createStory, rebindRepository, changeCatalogLifecycle } from '../lib/studio.functions'
 import { StudioShell } from '../components/studio-shell'
 import { repositoryName } from '../components/repository-catalog'
 import { RepositoryDirectoryBrowser } from '../components/repository-directory-browser'
 import { RepositoryStoryList } from '../components/repository-story-list'
+import { NewStoryForm, type CreateStoryRequest } from '../components/remote-repository-browser'
+import { Dialog, DialogContent, DialogTitle } from '../components/ui/dialog'
 import { PanelSkeleton } from '../components/ui/panel-skeleton'
 import { DeleteThreadDialog } from '../components/delete-thread-dialog'
 import { Button } from '../components/ui/button'
@@ -26,6 +28,7 @@ function RepositoryDetails() {
   const { repositoryId } = Route.useParams()
   const client = useQueryClient()
   const navigate = useNavigate()
+  const [newSubdir, setNewSubdir] = useState<string | null>(null)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [connectionId, setConnectionId] = useState('')
   const query = useQuery({ queryKey: ['repository-detail', repositoryId, user.id], queryFn: () => getRepositoryDetails({ data: { repositoryId: z.string().uuid().parse(repositoryId) } }), retry: false, refetchOnWindowFocus: false })
@@ -61,7 +64,24 @@ function RepositoryDetails() {
       if (!result.diagnostics.length) await navigate({ to: '/stories/$storyId', params: { storyId: result.id } })
     },
   })
-  const busy = query.isFetching || continuation.isPending || mutation.isPending || lifecycle.isPending || importing.isPending
+  const creating = useMutation({
+    mutationFn: async (request: CreateStoryRequest) => {
+      const result = await createStory({ data: request })
+      if (!result.ok) throw new Error(result.error)
+      return result
+    },
+    onSuccess: async result => {
+      setNewSubdir(null)
+      await Promise.all([client.invalidateQueries({ queryKey: ['repository-detail', repositoryId] }),
+        client.invalidateQueries({ queryKey: ['repository-catalog'] }), client.invalidateQueries({ queryKey: ['workspace'] }),
+        client.invalidateQueries({ queryKey: ['dashboard'], refetchType: 'none' })])
+      await navigate({ to: '/stories/$storyId', params: { storyId: result.id } })
+    },
+  })
+  const openCreate = (path: string) => { creating.reset(); setNewSubdir(path) }
+  const canCreate = !!data && !data.repository.archivedAt && (data.repository.sourceKind !== 'remote' ||
+    data.connections.some(c => c.id === data.repository.connectionId))
+  const busy = creating.isPending || query.isFetching || continuation.isPending || mutation.isPending || lifecycle.isPending || importing.isPending
   return <StudioShell user={user} authMode={authMode}><main className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6"><div className="mx-auto grid max-w-3xl gap-4">
     <Link to="/repos" className="text-sm text-primary">Back to repositories</Link>
     {query.isPending ? <PanelSkeleton label="Loading repository…" /> : !data || query.isError ? <p role="alert">Repository not found or inaccessible.</p> : <>
@@ -69,6 +89,7 @@ function RepositoryDetails() {
       <p className="text-sm text-muted-foreground">{data.repository.sourceKind === 'remote' ? data.repository.provider + ' · ' + (data.repository.defaultBranch ?? 'No default branch') : data.repository.sourceKind}{data.repository.archivedAt ? ' · Archived' : ''}</p>
       {data.warning && <p role="alert" className="text-destructive">{data.warning}</p>}
       <div className="flex gap-2">
+        {canCreate && <Button disabled={busy} onClick={() => openCreate('story')}>New Story</Button>}
         <Button variant="outline" disabled={busy} onClick={() => lifecycle.mutate(data.repository.archivedAt ? 'restore' : 'archive')}>{data.repository.archivedAt ? 'Restore Repository' : 'Archive Repository'}</Button>
         <Button variant="destructive" disabled={busy} onClick={() => { lifecycle.reset(); setDeleteOpen(true) }}>Delete Repository</Button>
       </div>
@@ -96,7 +117,16 @@ function RepositoryDetails() {
           <li key={i} className="break-all">{d.path ? d.path + ': ' : ''}{d.message}</li>)}</ul>
         <Link to="/stories/$storyId" params={{ storyId: importing.data.id }} className="text-primary">Open imported Story</Link>
       </div>}
-      {data.discovery?.commit && <RepositoryDirectoryBrowser key={data.discovery.commit + ':' + data.repository.connectionId + ':' + data.repository.updatedAt} repositoryId={repositoryId} ownerId={user.id} commit={data.discovery.commit} />}
+      {data.discovery?.commit && <RepositoryDirectoryBrowser key={data.discovery.commit + ':' + data.repository.connectionId + ':' + data.repository.updatedAt} repositoryId={repositoryId} ownerId={user.id} commit={data.discovery.commit} onInitialize={canCreate ? openCreate : undefined} />}
+      <Dialog open={newSubdir !== null} onOpenChange={open => { if (!open && !creating.isPending) setNewSubdir(null) }}>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg" showCloseButton={!creating.isPending}>
+          <DialogTitle>New Story</DialogTitle>
+          {creating.error && <p role="alert" className="text-destructive">{creating.error.message}</p>}
+          {newSubdir !== null && <NewStoryForm repositories={[{ ...data.repository, connectionState: canCreate ? 'connected' : null }]}
+            initialRepositoryId={repositoryId} initialSubdir={newSubdir} busy={creating.isPending}
+            onCancel={() => setNewSubdir(null)} onCreate={request => creating.mutate(request)} />}
+        </DialogContent>
+      </Dialog>
       {continuation.error && <p role="alert">Unable to continue discovery. Refresh and retry.</p>}
     </>}
   </div></main></StudioShell>
