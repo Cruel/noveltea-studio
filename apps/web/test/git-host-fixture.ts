@@ -77,6 +77,43 @@ export async function gitHostFixture(httpGit = false, storyFiles?: Record<string
     }
     if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(401); res.end(); return }
     const path = new URL(req.url!, 'http://localhost').pathname
+    const githubRef = path === '/repos/org/repo/git/ref/heads/main'
+    const githubCommit = /^\/repos\/org\/repo\/git\/commits\/([a-f0-9]{40})$/.exec(path)
+    const githubTree = /^\/repos\/org\/repo\/git\/trees\/([a-f0-9]{40})$/.exec(path)
+    const gitlabBranch = path === '/api/v4/projects/10/repository/branches/main'
+    const gitlabTree = path === '/api/v4/projects/10/repository/tree'
+    if (githubRef || githubCommit || githubTree || gitlabBranch || gitlabTree) {
+      void (async () => {
+        const query = new URL(req.url!, 'http://localhost').searchParams
+        const sha = await git(bare, 'rev-parse', 'refs/heads/main')
+        let result: unknown
+        if (githubRef) result = { ref: 'refs/heads/main', object: { type: 'commit', sha } }
+        else if (githubCommit) result = { sha: githubCommit[1], tree: { sha: await git(bare, 'rev-parse', githubCommit[1] + '^{tree}') } }
+        else if (gitlabBranch) result = { name: 'main', commit: { id: sha } }
+        else {
+          const ref = githubTree?.[1] ?? query.get('ref')
+          if (!ref || !/^[a-f0-9]{40}$/.test(ref)) throw new Error('Missing immutable revision')
+          const prefix = gitlabTree ? query.get('path') ?? '' : ''
+          const object = prefix ? ref + ':' + prefix : ref
+          const recursive = githubTree ? query.get('recursive') === '1' : query.get('recursive') === 'true'
+          const raw = await git(bare, 'ls-tree', '-z', ...(recursive ? ['-r', '-t'] : []), object)
+          const entries = raw.split('\0').filter(Boolean).map(row => {
+            const match = /^(\d+) (\w+) ([a-f0-9]+)\t(.*)$/s.exec(row)
+            assert.ok(match)
+            return { mode: match[1], type: match[2], path: prefix ? prefix + '/' + match[4] : match[4], sha: match[3], id: match[3] }
+          })
+          if (githubTree) result = { sha: ref, truncated: false, tree: entries }
+          else {
+            const page = Number(query.get('page')), perPage = Number(query.get('per_page'))
+            assert.ok(Number.isSafeInteger(page) && page > 0 && perPage === 100)
+            result = entries.slice((page - 1) * perPage, page * perPage)
+            res.setHeader('x-next-page', page * perPage < entries.length ? String(page + 1) : '')
+          }
+        }
+        res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(result))
+      })().catch(() => { res.writeHead(404); res.end() })
+      return
+    }
     const reviewAPI = /^(\/repos\/org\/repo\/pulls|\/api\/v4\/projects\/10\/merge_requests)(?:\/(\d+))?$/.exec(path)
     if (reviewAPI) {
       void (async () => {

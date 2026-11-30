@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
+import type { DatabaseOptions } from '../src/db/kysely-connection'
+import { withDisposablePostgres } from '../src/db/disposable-postgres'
 import { GitHubHostingProvider, GitLabHostingProvider, GitHosting } from '../src/lib/git-hosting.server'
 import { RepositoryCatalog } from '../src/lib/repository-catalog.server'
 import { StudioStore } from '../src/db/studio-store'
@@ -10,38 +12,39 @@ const paths = ['characters/a.md', 'nested/one/events/a.md', 'nested/one/facts/b.
   'other/events/a.yaml', '../bad/events/a.md', 'nested/.git/events/a.md', 'README.md']
 const entries = paths.map(path => ({ path, type: 'blob', mode: '100644', sha: blob, id: blob }))
 
-test('repository discovery pins default branch and enumerates Markdown candidates without content or Git requests', async t => {
-  const db = await openCurrentTestDatabase({ backend: 'sqlite', path: ':memory:' })
-  t.after(() => db.shared.close())
-  const store = new StudioStore(db.shared)
-  await store.ensureUser({ id: 'alice', name: 'Alice', email: 'alice@test.invalid', role: 'author' })
-  await seedGitConnections(db.db, 'alice')
-  const seen: string[] = []
-  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
-    const url = new URL(String(input))
-    seen.push(url.pathname + url.search)
-    if (url.pathname === '/repositories/10') return Response.json({ id: 10, full_name: 'org/repo', default_branch: 'main', permissions: { push: true } })
-    if (url.pathname === '/repos/org/repo/git/ref/heads/main') return Response.json({ ref: 'refs/heads/main', object: { type: 'commit', sha } })
-    if (url.pathname === '/repos/org/repo/git/commits/' + sha) return Response.json({ sha, tree: { sha: tree } })
-    if (url.pathname === '/repos/org/repo/git/trees/' + tree && url.search === '?recursive=1')
-      return Response.json({ sha: tree, truncated: false, tree: entries })
-    assert.fail('Unexpected provider request: ' + url)
-  })
-  const provider = new GitHubHostingProvider({ apiURL: 'https://fixture.invalid' })
-  const catalog = new RepositoryCatalog(store, new GitHosting({ github: provider }, async () => 'fixture'))
-  const repo = await catalog.register('alice', 'github', '10', 'alice-github')
-  const result = await catalog.storyDiscovery('alice', repo.id)
-  assert.ok(result)
-  assert.equal(result.status, 'complete')
-  assert.equal(result.commit, sha)
-  assert.deepEqual(result.candidates.map(c => c.path), ['', 'nested/one', 'nested/two'])
-  assert.equal(result.candidates[0]?.selection, null)
-  assert.deepEqual(result.candidates[1]?.selection, { repositoryId: repo.id, commit: sha, storySubdir: 'nested/one' })
-  await catalog.storyDiscovery('alice', repo.id)
-  assert.equal(seen.filter(p => p.includes('/git/trees/')).length, 1)
-  assert.equal((await catalog.storyDiscovery('alice', repo.id, 'd'.repeat(40)))?.status, 'stale')
-  await assert.rejects(catalog.storyDiscovery('bob', repo.id))
-})
+async function catalogDiscovery(t: TestContext, options: DatabaseOptions) {
+  const db = await openCurrentTestDatabase(options)
+  try {
+    const store = new StudioStore(db.shared)
+    await store.ensureUser({ id: 'alice', name: 'Alice', email: 'alice@test.invalid', role: 'author' })
+    await seedGitConnections(db.db, 'alice')
+    const seen: string[] = []
+    t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+      const url = new URL(String(input))
+      seen.push(url.pathname + url.search)
+      if (url.pathname === '/repositories/10') return Response.json({ id: 10, full_name: 'org/repo', default_branch: 'main', permissions: { push: true } })
+      if (url.pathname === '/repos/org/repo/git/ref/heads/main') return Response.json({ ref: 'refs/heads/main', object: { type: 'commit', sha } })
+      if (url.pathname === '/repos/org/repo/git/commits/' + sha) return Response.json({ sha, tree: { sha: tree } })
+      if (url.pathname === '/repos/org/repo/git/trees/' + tree && url.search === '?recursive=1')
+        return Response.json({ sha: tree, truncated: false, tree: entries })
+      assert.fail('Unexpected provider request: ' + url)
+    })
+    const provider = new GitHubHostingProvider({ apiURL: 'https://fixture.invalid' })
+    const catalog = new RepositoryCatalog(store, new GitHosting({ github: provider }, async () => 'fixture'))
+    const repo = await catalog.register('alice', 'github', '10', 'alice-github')
+    const result = await catalog.storyDiscovery('alice', repo.id)
+    assert.ok(result)
+    assert.equal(result.status, 'complete')
+    assert.equal(result.commit, sha)
+    assert.deepEqual(result.candidates.map(c => c.path), ['', 'nested/one', 'nested/two'])
+    assert.equal(result.candidates[0]?.selection, null)
+    assert.deepEqual(result.candidates[1]?.selection, { repositoryId: repo.id, commit: sha, storySubdir: 'nested/one' })
+    await catalog.storyDiscovery('alice', repo.id)
+    assert.equal(seen.filter(p => p.includes('/git/trees/')).length, 1)
+    assert.equal((await catalog.storyDiscovery('alice', repo.id, 'd'.repeat(40)))?.status, 'stale')
+    await assert.rejects(catalog.storyDiscovery('bob', repo.id))
+  } finally { await db.shared.close() }
+}
 
 test('GitHub truncation falls back to bounded direct trees and resumes at the pinned revision', async t => {
   const host = new GitHubHostingProvider({ apiURL: 'https://fixture.invalid' })
@@ -146,43 +149,44 @@ test('optional directory browsing is pinned, validates paths and uses only direc
   assert.equal(seen.length, before)
 })
 
-test('real Git authorization revocation and explicit rebind invalidate cached candidates', async t => {
+async function authorizedDiscovery(t: TestContext, options: DatabaseOptions) {
   const { randomBytes } = await import('node:crypto')
   const { GitConnectionService } = await import('../src/lib/git-connections.server')
-  const db = await openCurrentTestDatabase({ backend: 'sqlite', path: ':memory:' })
-  t.after(() => db.shared.close())
-  const store = new StudioStore(db.shared)
-  await store.ensureUser({ id: 'alice', name: 'Alice', email: 'alice@test.invalid', role: 'author' })
-  const auth = new GitConnectionService(db.shared, randomBytes(32), async () => { throw new Error('unexpected refresh') })
-  const grant = (accessToken: string) => ({ accessToken, refreshToken: null, scope: null, tokenType: 'bearer', accessExpiresAt: null, refreshExpiresAt: null })
-  const a = await auth.authorizeIndependent('alice', 'github', { id: '1', name: 'Work' }, grant('work'))
-  const b = await auth.authorizeIndependent('alice', 'github', { id: '2', name: 'Personal' }, grant('personal'))
-  const treeTokens: string[] = []
-  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
-    const url = new URL(String(input))
-    if (url.pathname === '/repositories/10') return Response.json({ id: 10, full_name: 'org/repo', default_branch: 'main', permissions: { push: true } })
-    if (url.pathname.endsWith('/git/ref/heads/main')) return Response.json({ ref: 'refs/heads/main', object: { type: 'commit', sha } })
-    if (url.pathname.endsWith('/git/commits/' + sha)) return Response.json({ sha, tree: { sha: tree } })
-    if (url.pathname.endsWith('/git/trees/' + tree)) {
-      treeTokens.push(new Headers(init?.headers).get('Authorization')!)
-      return Response.json({ sha: tree, truncated: false, tree: entries })
-    }
-    assert.fail('Unexpected provider request: ' + url)
-  })
-  const provider = new GitHubHostingProvider({ apiURL: 'https://fixture.invalid' })
-  const catalog = new RepositoryCatalog(store, new GitHosting({ github: provider }, async () => { throw new Error('unexpected fallback') }, auth, store))
-  const repo = await catalog.register('alice', 'github', '10', a.id)
-  await catalog.storyDiscovery('alice', repo.id)
-  await catalog.storyDiscovery('alice', repo.id)
-  assert.deepEqual(treeTokens, ['Bearer work'])
-  await auth.disconnect('alice', a.id)
-  const revoked = await catalog.storyDiscovery('alice', repo.id)
-  assert.equal(revoked?.status, 'denied')
-  assert.deepEqual(revoked?.candidates, [])
-  await auth.rebind('alice', repo.id, b.id, () => provider)
-  assert.equal((await catalog.storyDiscovery('alice', repo.id))?.status, 'complete')
-  assert.deepEqual(treeTokens, ['Bearer work', 'Bearer personal'])
-})
+  const db = await openCurrentTestDatabase(options)
+  try {
+    const store = new StudioStore(db.shared)
+    await store.ensureUser({ id: 'alice', name: 'Alice', email: 'alice@test.invalid', role: 'author' })
+    const auth = new GitConnectionService(db.shared, randomBytes(32), async () => { throw new Error('unexpected refresh') })
+    const grant = (accessToken: string) => ({ accessToken, refreshToken: null, scope: null, tokenType: 'bearer', accessExpiresAt: null, refreshExpiresAt: null })
+    const a = await auth.authorizeIndependent('alice', 'github', { id: '1', name: 'Work' }, grant('work'))
+    const b = await auth.authorizeIndependent('alice', 'github', { id: '2', name: 'Personal' }, grant('personal'))
+    const treeTokens: string[] = []
+    t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/repositories/10') return Response.json({ id: 10, full_name: 'org/repo', default_branch: 'main', permissions: { push: true } })
+      if (url.pathname.endsWith('/git/ref/heads/main')) return Response.json({ ref: 'refs/heads/main', object: { type: 'commit', sha } })
+      if (url.pathname.endsWith('/git/commits/' + sha)) return Response.json({ sha, tree: { sha: tree } })
+      if (url.pathname.endsWith('/git/trees/' + tree)) {
+        treeTokens.push(new Headers(init?.headers).get('Authorization')!)
+        return Response.json({ sha: tree, truncated: false, tree: entries })
+      }
+      assert.fail('Unexpected provider request: ' + url)
+    })
+    const provider = new GitHubHostingProvider({ apiURL: 'https://fixture.invalid' })
+    const catalog = new RepositoryCatalog(store, new GitHosting({ github: provider }, async () => { throw new Error('unexpected fallback') }, auth, store))
+    const repo = await catalog.register('alice', 'github', '10', a.id)
+    await catalog.storyDiscovery('alice', repo.id)
+    await catalog.storyDiscovery('alice', repo.id)
+    assert.deepEqual(treeTokens, ['Bearer work'])
+    await auth.disconnect('alice', a.id)
+    const revoked = await catalog.storyDiscovery('alice', repo.id)
+    assert.equal(revoked?.status, 'denied')
+    assert.deepEqual(revoked?.candidates, [])
+    await auth.rebind('alice', repo.id, b.id, () => provider)
+    assert.equal((await catalog.storyDiscovery('alice', repo.id))?.status, 'complete')
+    assert.deepEqual(treeTokens, ['Bearer work', 'Bearer personal'])
+  } finally { await db.shared.close() }
+}
 
 test('GitLab directory browsing uses nonrecursive pages at the pinned commit', async t => {
   const provider = new GitLabHostingProvider({ apiURL: 'https://fixture.invalid' })
@@ -211,3 +215,12 @@ test('GitLab directory browsing uses nonrecursive pages at the pinned commit', a
   assert.equal(second.status, 'complete')
   assert.deepEqual(queries, ['1', '2'])
 })
+
+const pgURL = process.env.NT_TEST_PG_URL ?? process.env.DATABASE_URL
+for (const [name, run] of [
+  ['repository discovery pins default branch and enumerates Markdown candidates without content or Git requests', catalogDiscovery],
+  ['real Git authorization revocation and explicit rebind invalidate cached candidates', authorizedDiscovery],
+] as const) {
+  test(name + ' (SQLite)', t => run(t, { backend: 'sqlite', path: ':memory:' }))
+  test(name + ' (Postgres)', { skip: !pgURL }, t => withDisposablePostgres(pgURL!, options => run(t, options)))
+}
