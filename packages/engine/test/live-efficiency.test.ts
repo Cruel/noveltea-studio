@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
@@ -6,9 +7,12 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { StoryEngine, createPiRuntimeProvider, runNovelteaNarrative,
-  type PiRuntimeProvider, type TurnEvent, type TurnState } from "../src/index.js";
+import { StoryEngine, createPiRuntimeProvider, runNovelteaNarrative, createLocalWorkspaceBackend, createPiWorkspaceTools, resolveInstalledSkills,
+  type PiRuntimeProvider, type TurnEvent, type TurnState, type ReviewFeedback, type QuestionAnswer } from "../src/index.js";
 import { aggregateTranscripts, phases, readTranscripts, type ComparableScorecard } from "./benchmark-scorecard.js";
+
+import { createSubmitReviewTool, FINAL_REVIEW_LENSES } from "../src/editorial-review.js";
+import { buildRoleSystemAddendum } from "../src/pi-methodology.js";
 
 const enabled = process.env.NT_LIVE_TEST === "1";
 const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
@@ -31,6 +35,10 @@ const scenarios = [
       pin: null, objective: "I want a new sci-fi psychological thriller story",
     }))),
 ] as const;
+const responseScenarios = scenarios.filter(config => config.scenario === "discovery").map(config => ({
+  ...config, scenario: "discovery-response" as const,
+  objective: config.objective + ". For this Turn, establish only the Creative Direction; do not develop downstream Work units.",
+}));
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -93,9 +101,9 @@ async function validation(storyRoot: string, baseSha: string) {
   return { exitCode: result.exitCode, diagnostics: report.diagnostics, summary: report.summary };
 }
 
-for (const config of scenarios) {
+for (const config of [...scenarios, ...responseScenarios]) {
   const label = `${config.scenario}-${config.model}-${config.mode}`;
-  test(`fixed revision benchmark: ${label}`, { skip: !enabled, timeout: 45 * 60_000 }, async (t) => {
+  test(`fixed revision benchmark: ${label}`, { skip: !enabled || (config.scenario === "discovery-response" && phase !== "phase3"), timeout: 45 * 60_000 }, async (t) => {
     assert.ok(phase && (phases as readonly string[]).includes(phase), "Set NT_BENCHMARK_PHASE=baseline|phase1|phase2|phase3");
     const model = `${provider}/${config.model}`;
     const runDir = join(outputRoot, phase, runId);
@@ -121,6 +129,7 @@ for (const config of scenarios) {
     let quality: Awaited<ReturnType<typeof validation>> | undefined;
     let initialQuality: typeof quality;
     let diff: object | undefined;
+    let discoveryEvidence: object | undefined;
     const startedAt = new Date().toISOString();
     const roles = { default: { model, thinking: config.thinking } };
     try {
@@ -155,7 +164,55 @@ for (const config of scenarios) {
       assert.equal(state.cancelled, false);
       const { repo, baseSha, storyRoot } = fixture;
       const finalSha = git(repo, "rev-parse", "HEAD");
-      if (config.scenario === "discovery") {
+      if (config.scenario === "discovery-response") {
+        const prompt = state.pendingAuthorPrompt;
+        assert.equal(prompt?.kind, "question_set");
+        const explicit = prompt.questions.find(q => q.allowFreeText) ?? prompt.questions.find(q => q.options.length);
+        const delegated = prompt.questions.find(q => q.id !== explicit?.id && q.allowDelegation);
+        assert.ok(explicit && delegated && prompt.questions.length >= 3,
+          "Need distinct explicit, delegated and skipped questions for this replay");
+        const answers: QuestionAnswer[] = [
+          explicit.allowFreeText
+            ? { kind: "free_text", questionId: explicit.id, text: "A claustrophobic psychological mystery with a fair resolution." }
+            : { kind: "option", questionId: explicit.id, optionId: explicit.options[0]!.id },
+          { kind: "delegate", questionId: delegated.id },
+        ];
+        const delegateFoundationApproval = config.mode === "autonomous";
+        const response = { kind: "question_set" as const, answers, delegateRemaining: false, delegateFoundationApproval,
+          note: "Leave the unanswered questions skipped; do not interpret them as delegation. Establish only the Creative Direction for this Turn." };
+        state = await timed(() => engine!.resumeTurn({ ...key, response }));
+        assert.deepEqual(state.authorResponses[0]?.response, response);
+        discoveryEvidence = { prompt, response, nextPrompt: state.pendingAuthorPrompt };
+        if (!delegateFoundationApproval) {
+          const approval = state.pendingAuthorPrompt;
+          assert.equal(approval?.kind, "foundation_approval", "Expected dedicated Foundation approval");
+          assert.equal(git(repo, "rev-parse", "HEAD"), baseSha, "Foundation must not commit before approval");
+          assert.ok(approval.decisions.some(d => d.origin === "agent" && d.authority === "delegated"));
+          assert.ok(approval.decisions.some(d => d.origin === "user" && d.authority === "user-protected"));
+          state = await timed(() => engine!.resumeTurn({ ...key, response: {
+            kind: "foundation_approval", decision: "approve", acceptedDecisionIds: [],
+          } }));
+        }
+        assert.equal(state.pendingAuthorPrompt, null);
+        assert.equal(state.cancelled, false);
+        assert.notEqual(git(repo, "rev-parse", "HEAD"), baseSha);
+        assert.equal(git(repo, "status", "--porcelain"), "");
+        quality = await validation(storyRoot, baseSha);
+        assert.equal(quality.exitCode, 0);
+        const full = await runNovelteaNarrative({ subcommand: "validate" }, { storyRoot, binary });
+        assert.equal(full.exitCode, 0);
+        assert.equal(full.truncated, false);
+        const records = JSON.parse(full.stdout).catalog.records as { metadata: { type: string; status: string; decisions: { origin: string; authority: string }[] } }[];
+        const directions = records.filter(r => r.metadata.type === "creative-direction");
+        assert.equal(directions.length, 1);
+        const direction = directions[0]!;
+        assert.ok(direction.metadata.decisions.some(d => d.origin === "agent" && d.authority === "delegated"));
+        assert.ok(direction.metadata.decisions.some(d => d.origin === "user" && d.authority === "user-protected"));
+        if (!delegateFoundationApproval) assert.equal(direction.metadata.status, "approved");
+        assert.equal(events.some(e => e.type === "author_prompt_ready" && e.prompt.kind === "protected_canon_approval"), false);
+        if (delegateFoundationApproval) assert.equal(events.some(e => e.type === "author_prompt_ready" && e.prompt.kind === "foundation_approval"), false);
+        discoveryEvidence = { ...discoveryEvidence, direction: direction.metadata, completedResponses: state.authorResponses };
+      } else if (config.scenario === "discovery") {
         assert.equal(state.pendingAuthorPrompt?.kind, "question_set", "Underspecified Baseline discovery must pause for questions in both modes");
         assert.equal(finalSha, baseSha, "Discovery must not commit before initial author direction");
       } else {
@@ -204,12 +261,14 @@ for (const config of scenarios) {
       const report = {
         schemaVersion: 1, runId, phase, scenario: config.scenario, model, mode: config.mode,
         thinking: config.thinking, objective: config.objective, baseSha: fixture?.baseSha ?? config.pin ?? "unavailable",
-        passed: passed && !telemetryError && metrics.modelCalls > 0, error, telemetryError, startedAt, activeWallTimeMs,
+        passed: passed && !telemetryError && metrics.modelCalls > 0 &&
+          (phase !== "phase3" || (metrics.postControlCalls === 0 && metrics.cliErrors === 0)), error, telemetryError, startedAt, activeWallTimeMs,
         metrics, runtimeReportedCalls: calls, engineUsage: state?.usage, studioRevision: git(repoRoot, "rev-parse", "HEAD"),
         skillsRevision: (() => { try { return git(skillsDir, "rev-parse", "HEAD"); } catch { return null; } })(),
         cliVersion: (() => { try { return execFileSync(binary, ["--version"], { encoding: "utf8" }).trim(); } catch { return null; } })(),
         diff, initialQuality, quality,
-        protectedCanon: config.pin ? quality?.summary?.protection ?? null : { status: "not-applicable-empty-baseline" },
+        protectedCanon: quality?.summary?.protection ?? (config.pin ? null : { status: "not-applicable-empty-baseline" }),
+        discoveryEvidence,
         pendingAuthorPrompt: state?.pendingAuthorPrompt, authorResponses: state?.authorResponses,
         reviews: events.filter(event => event.type === "review_completed" || event.type === "review_lens_completed"),
         units: events.filter(event => event.type === "unit_dispatched").map(event => event.unit),
@@ -220,7 +279,77 @@ for (const config of scenarios) {
       if (passed) {
         assert.ifError(telemetryError);
         assert.ok(metrics.modelCalls > 0, "Expected persisted Pi transcript usage");
+        if (phase === "phase3") {
+          assert.equal(metrics.postControlCalls, 0);
+          assert.equal(metrics.cliErrors, 0);
+        }
       }
     }
   });
 }
+
+// This is deliberately a test-only comparison, not a configurable production review depth.
+// Both arms receive the same pinned snapshot, objective, model, tools and skill methodology.
+test("phase3 controlled holistic versus three-lens final review", {
+  skip: !enabled || phase !== "phase3", timeout: 45 * 60_000,
+}, async t => {
+  const config = scenarios.find(s => s.scenario === "final-review")!;
+  assert.ok(config.pin);
+  const source = await locateFixture(config.pin, process.env.NT_BENCHMARK_REVIEW_REPO);
+  const workRoot = await mkdtemp(join(tmpdir(), "nt-review-experiment-"));
+  t.after(() => rm(workRoot, { recursive: true, force: true }));
+  const { repo, storyRoot, baseSha } = await prepareStory(workRoot, config.pin, source);
+  const inventory = await resolveInstalledSkills({ skillsDir });
+  const skills = [inventory.get("nt-catalog"), inventory.get("nt-narrative-review")];
+  const systemAddendum = await buildRoleSystemAddendum("reviewer", skills);
+  const workspace = await createLocalWorkspaceBackend({ storyRoot, installedSkills: inventory, novelteaBinary: binary });
+  const model = `${provider}/${config.model}`;
+  const prompt = `Review the entire Story independently using nt-narrative-review.
+Turn objective: ${config.objective}
+Authoritative target Git SHA: ${baseSha}.
+Use noveltea_narrative context --kind review for whole-Story context.
+Inspect actual authored prose and trace playable branches. Cite specific record IDs or paths and explain causal defects. Submit exactly one verdict with submit_review. Reserve blockers for defects that must be fixed; put optional improvements in suggestions.`;
+  const arms = [];
+  for (const [name, lenses] of [
+    ["holistic", [null]],
+    ["specialized", Object.entries(FINAL_REVIEW_LENSES)],
+  ] as const) {
+    const armRoot = join(workRoot, name);
+    await mkdir(armRoot);
+    const runtime = createPiRuntimeProvider({ sessionsDir: armRoot, defaultProvider: provider, defaultModel: model, defaultThinking: config.thinking });
+    const start = performance.now();
+    const results = await Promise.all(lenses.map(async lens => {
+      const reviews: ReviewFeedback[] = [];
+      const id = randomUUID();
+      const lensName = lens?.[0] ?? "holistic";
+      try {
+        const usage = await runtime.run({
+          ownerId: "review-experiment", threadId: lensName, role: "reviewer",
+          sessionId: id, roleConfig: { model, thinking: config.thinking }, skills, systemAddendum,
+          extensions: [], remainingBudget: { maxWallTimeMs: 15 * 60_000 },
+          signal: AbortSignal.timeout(15 * 60_000),
+          tools: [...createPiWorkspaceTools(workspace, { profile: "read-only", gitDiffRange: { baseSha, targetSha: baseSha } }),
+            createSubmitReviewTool(review => reviews.push(review))],
+          prompt: prompt + (lens ? `\nLens: ${lens[1]}.` : "\nCover continuity, branch knowledge, clue/choice/puzzle fairness, voice, pacing and setting together."),
+        });
+        return { lens: lensName, usage, reviews, passed: reviews.length === 1 && !usage.stoppedForBudget };
+      } catch (cause) {
+        return { lens: lensName, reviews, passed: false, error: String(cause) };
+      }
+    }));
+    const activeWallTimeMs = Math.round(performance.now() - start);
+    const metrics = aggregateTranscripts(await readTranscripts(armRoot));
+    arms.push({ name, activeWallTimeMs, metrics, results, passed: results.every(r => r.passed) &&
+      metrics.modelCalls > 0 && metrics.postControlCalls === 0 && metrics.cliErrors === 0 });
+    assert.equal(git(repo, "rev-parse", "HEAD"), baseSha);
+    assert.equal(git(repo, "status", "--porcelain"), "", "Read-only experiment must not modify Story");
+  }
+  const runDir = join(outputRoot, "phase3", runId, "review-experiment");
+  await mkdir(runDir, { recursive: true });
+  const path = join(runDir, "result.json");
+  await writeFile(path, JSON.stringify({ schemaVersion: 1, runId, phase, baseSha, model, thinking: config.thinking,
+    studioRevision: git(repoRoot, "rev-parse", "HEAD"), skillsRevision: git(skillsDir, "rev-parse", "HEAD"),
+    objective: config.objective, arms }, null, 2) + "\n");
+  console.log(`[efficiency] controlled review comparison=${path}`);
+  assert.ok(arms.every(arm => arm.passed), "Both review arms must submit complete valid verdicts");
+});

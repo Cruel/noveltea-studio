@@ -61,7 +61,7 @@ function leadTools(choose: (decision: LeadDecision) => void, hasDraft: boolean):
     createAskAuthorTool((prompt) => { choose({ kind: "ask_author", prompt }); }),
     control("dispatch_units", "Propose an ordered plan and dispatch its first Work unit. " +
       "Give each Work unit a concise title for its Git checkpoint and a detailed objective. " +
-      "For a Milestone-scoped Work unit, specify its Milestone ID and native readiness stage. " +
+      "For a Milestone-scoped Work unit, specify the ID of an actual Milestone record and its native readiness stage. Omit milestone for a Foundation-only Work unit; never invent a synthetic Milestone ID for a phase. Omit milestone for a focused edit that does not aim to complete the entire Milestone. " +
       "Use review: trivial only for mechanical edits such as a minor typo fix. Substantive work defaults to Editorial review. " +
       "Use review: final for the final holistic Work unit when completing a full Story. Set reviewOnly: true when no edits are needed and no draft is staged; supply skills for any repairs requested by reviewers. " +
       "The remaining units can be revised at the next checkpoint.",
@@ -153,7 +153,7 @@ export function createTurnNodes(
         ...leadTools((decision) => { decisions.push(decision); }, Boolean(state.draftSha)),
       ],
       prompt: prompt + steeringContext +
-        `\nReadiness: ${readiness.output}\nFor pacing, duration or content footprint, call noveltea_narrative metrics --summary (or full metrics when route details are needed).`,
+        `\nReadiness: ${readiness.output}\nOnce a Creative Direction exists, for pacing, duration or content footprint, call noveltea_narrative metrics --summary (or full metrics when route details are needed).`,
     });
     if (!completed) return;
     const decision = decisions[0];

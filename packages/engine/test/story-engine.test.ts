@@ -1402,6 +1402,8 @@ test("ask_author pauses durably at await_author with a Question set and resumes 
     assert.match(ask.description, /independently answerable/);
     assert.match(ask.description, /dedicated Foundation approval card/);
     assert.match(ask.description, /Decide for me and Delegate remaining questions/);
+    assert.match(ask.description, /Recommend one/);
+    assert.match(ask.description, /concrete recommendation/);
     assert.match(JSON.stringify(ask.parameters), /Short, distinct option label/);
     assert.match(JSON.stringify(ask.parameters), /Brief reasoning for the recommendation/);
     await tool(request, "ask_author", { summary: "Clarify harbor details", questions });
@@ -1628,6 +1630,9 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
     assert.match(request.prompt, /Story has Foundation: false/);
     assert.deepEqual(request.skills.map(skill => skill.name), ["nt-catalog", "nt-story-discovery", "nt-story-orchestrate"]);
     assert.match(request.prompt, /Foundation approval required: true/);
+    assert.match(request.plannerBoundary?.systemAddendum ?? "", /Do not request metrics before a Creative Direction exists/);
+    const dispatchTool = request.tools.find(candidate => candidate.name === "dispatch_units")!;
+    assert.match(dispatchTool.description, /Omit milestone for a Foundation-only Work unit/);
     await tool(request, "ask_author", {
       summary: "Establish the Story foundation",
       questions: [

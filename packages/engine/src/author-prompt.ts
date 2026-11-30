@@ -250,7 +250,7 @@ export function createAskAuthorTool(
     name: "ask_author",
     label: "ask_author",
     description:
-      "Ask the author a bounded Question set. Each item is one concise, independently answerable Author question with short option labels/descriptions and brief recommendations. Never put aggregate Foundation approval proposals in ask_author; Studio presents its dedicated Foundation approval card. Never add manual delegation options duplicating Studio’s built-in Decide for me and Delegate remaining questions controls.",
+      "Ask the author a bounded Question set. Each item is one concise, independently answerable Author question with short option labels/descriptions and brief recommendations. Never put aggregate Foundation approval proposals in ask_author; Studio presents its dedicated Foundation approval card. Never add manual delegation options duplicating Studio’s built-in Decide for me and Delegate remaining questions controls. Do not offer placeholder options such as Recommend one or Recommend a fit; give a concrete recommendation using recommendedOptionId and recommendation, and let Studio handle delegation.",
     parameters: z.toJSONSchema(askAuthorToolSchema) as unknown as ToolDefinition["parameters"],
     async execute(_id, args) {
       const prompt = parseAskAuthorPrompt(args);
