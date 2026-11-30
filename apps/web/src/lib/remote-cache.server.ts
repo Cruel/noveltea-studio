@@ -25,9 +25,10 @@ export async function diskBytes(path: string): Promise<number> {
   return total
 }
 type Git = (cwd: string, ...args: string[]) => Promise<string>
+type GitStream = (cwd: string, ...args: string[]) => AsyncIterable<Buffer>
 export class RemoteCache {
   private tail: Promise<unknown> = Promise.resolve()
-  constructor(private readonly root: string, private readonly store: StudioStore, readonly limits: CacheLimits, private readonly git: Git) {}
+  constructor(private readonly root: string, private readonly store: StudioStore, readonly limits: CacheLimits, private readonly git: Git, private readonly gitStream: GitStream) {}
   serialize<T>(operation: () => Promise<T>): Promise<T> {
     const next = this.tail.then(async () => {
       await mkdir(this.root, { recursive: true, mode: 0o700 })
@@ -81,20 +82,28 @@ export class RemoteCache {
     // Non-cone sparse checkouts use a full index, even for entries whose
     // blobs are not hydrated. Only read tree names at the pinned revision;
     // never query the sizes of unrelated blobs or build a trial index.
-    const raw = await this.git(path, 'ls-tree', '-r', '-t', '-z', '--full-tree', '--name-only', commit)
-      .catch((error: { code?: string }) => {
-        if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
-          throw authError(413, 'Repository index metadata exceeds inspection limit.')
-        throw authError(409, 'Repository index size cannot be verified.')
-      })
-    if (raw && !raw.endsWith('\0')) throw authError(409, 'Repository index size cannot be verified.')
     let bytes = 128
-    for (const name of raw.split('\0').filter(Boolean)) {
-      // Bound an uncompressed SHA-256 index entry (stat, object ID, flags,
-      // pathname, padding) plus extension overhead. Including directory
-      // names also bounds cache-tree records, even though directories are
-      // not themselves file entries in a non-cone index.
-      bytes += 128 + Buffer.byteLength(name)
+    let pendingBytes = 0
+    try {
+      for await (const chunk of this.gitStream(path, 'ls-tree', '-r', '-t', '-z', '--full-tree', '--name-only', commit)) {
+        let offset = 0
+        for (let end = chunk.indexOf(0, offset); end !== -1; end = chunk.indexOf(0, offset)) {
+          pendingBytes += end - offset
+          if (!pendingBytes) throw new Error('Empty Git tree path.')
+          // Bound an uncompressed SHA-256 index entry (stat, object ID,
+          // flags, pathname, padding) plus extension overhead. Directory
+          // names also bound cache-tree records.
+          bytes += 128 + pendingBytes
+          pendingBytes = 0
+          offset = end + 1
+        }
+        // A name may span chunks. Count bytes, not decoded characters,
+        // without keeping even a single pathname in memory.
+        pendingBytes += chunk.length - offset
+      }
+      if (pendingBytes || !Number.isSafeInteger(bytes)) throw new Error('Incomplete Git tree listing.')
+    } catch {
+      throw authError(409, 'Repository index size cannot be verified.')
     }
     // Git replaces the index atomically via index.lock; reserve space for
     // both allocated copies during checkout, not only the final index.

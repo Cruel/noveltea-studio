@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, realpath, rm, rmdir, writeFile, readFile, readdir, copyFile, rename, open } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -18,12 +18,33 @@ import { assertNonoverlap, type StudioStore, type StoryInput, type ThreadInput, 
 
 type Stories = RuntimeStory
 const exec = promisify(execFile)
-async function gitOutput(cwd: string, ...args: string[]) {
+function gitEnv() {
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1' }
   for (const name of [...Object.keys(env).filter(key => /^GIT_(CONFIG|TRACE)/.test(key) && !['GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL'].includes(key)), 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_PREFIX', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) {
     delete (env as NodeJS.ProcessEnv)[name]
   }
-  return (await exec('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env, maxBuffer: 32 * 1024 * 1024 })).stdout
+  return env
+}
+
+async function gitOutput(cwd: string, ...args: string[]) {
+  return (await exec('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env: gitEnv(), maxBuffer: 32 * 1024 * 1024 })).stdout
+}
+
+// Stream raw Git output under the same offline, sanitized environment as
+// buffered repository commands. Reap the subprocess even if iteration stops.
+async function* gitStream(cwd: string, ...args: string[]): AsyncGenerator<Buffer> {
+  const child = spawn('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env: gitEnv(), stdio: ['ignore', 'pipe', 'ignore'] })
+  const closed = new Promise<boolean>(resolve => {
+    child.once('error', () => resolve(false))
+    child.once('close', code => resolve(code === 0))
+  })
+  try {
+    for await (const chunk of child.stdout) yield chunk as Buffer
+    if (!await closed) throw new Error('Git streaming command failed.')
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill()
+    await closed
+  }
 }
 
 async function git(cwd: string, ...args: string[]) {
@@ -68,7 +89,7 @@ export class StoryRepoManager {
     options: { workspaceDir?: string; sandbox?: boolean; limits?: CacheLimits } = {}) {
     this.legacyDataDir = resolve(dataDir)
     this.dataDir = resolve(options.workspaceDir ?? dataDir)
-    this.cache = new RemoteCache(this.dataDir, store, options.limits ?? cacheLimits(), git)
+    this.cache = new RemoteCache(this.dataDir, store, options.limits ?? cacheLimits(), git, gitStream)
     this.sandbox = options.sandbox ?? process.env.NT_REQUIRE_SANDBOX_TOOLS === '1'
     if (process.env.NT_REQUIRE_SANDBOX_TOOLS === '1')
       this.sandboxClient = new SandboxClient(process.env.NT_SANDBOX_SOCKET ?? '', process.env.NT_SANDBOX_TOKEN_FILE ?? '')

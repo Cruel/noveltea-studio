@@ -334,6 +334,53 @@ test('remote fork reserves the full pinned non-cone index before git worktree ad
   }
 })
 
+test('remote admission streams monorepo index metadata beyond the buffered Git output limit', async () => {
+  const f = await fixture(true)
+  try {
+    // Reuse one large subtree at many paths. This creates a real revision
+    // with >32 MiB of recursive path output without writing 131k source files.
+    const gitWithInput = async (input: string, ...args: string[]) => {
+      const command = promisify(execFile)('git', args, { cwd: f.source })
+      command.child.stdin!.end(input)
+      return (await command).stdout.trim()
+    }
+    const unrelated = await gitWithInput('unrelated content', 'hash-object', '-w', '--stdin')
+    const names = Array.from({ length: 512 }, (_, i) => 'file-' + i.toString().padStart(4, '0') + '-' + 'x'.repeat(190) + 'é')
+    const dirs = Array.from({ length: 256 }, (_, i) => 'vendor-' + i.toString().padStart(3, '0') + '-' + 'y'.repeat(140))
+    const subtree = await gitWithInput(names.map(name => '100644 blob ' + unrelated + '\t' + name + '\0').join(''), 'mktree', '-z')
+    const storyTree = await git(f.source, 'rev-parse', 'HEAD:story')
+    const tree = await gitWithInput(['040000 tree ' + storyTree + '\tstory\0',
+      ...dirs.map(dir => '040000 tree ' + subtree + '\t' + dir + '\0')].join(''), 'mktree', '-z')
+    const pinned = await git(f.source, '-c', 'user.name=Test', '-c', 'user.email=test@local.invalid',
+      'commit-tree', tree, '-p', f.firstSha, '-m', 'Large monorepo')
+    await git(f.source, 'push', f.bare, pinned + ':refs/heads/main')
+    const listingBytes = dirs.reduce((sum, dir) => sum + Buffer.byteLength(dir) + 1 +
+      names.reduce((total, name) => total + Buffer.byteLength(dir + '/' + name) + 1, 0), 0)
+    assert.ok(listingBytes > 32 * 1024 ** 2)
+    const limits = { ownerBytes: 256 * 1024 ** 2, globalBytes: 256 * 1024 ** 2, storyBytes: 1024, storyBlobs: 10 }
+    const manager = new StoryRepoManager(f.store, f.dir, 'oauth', f.hosting, { workspaceDir: f.workspace, sandbox: true, limits })
+    const story = await manager.createStory('alice', { sourceKind: 'github', title: 'Tiny Story', remoteRepoId: '10', storySubdir: 'story' })
+    const [thread] = await f.store.listThreads('alice', story.id)
+    assert.equal(thread!.baseSha, pinned)
+    assert.equal(await readFile(join(thread!.worktreePath, 'story/record.md'), 'utf8'), 'initial')
+    await assert.rejects(stat(join(thread!.worktreePath, dirs[0]!)), { code: 'ENOENT' })
+    const index = await git(thread!.worktreePath, 'rev-parse', '--path-format=absolute', '--git-path', 'index')
+    assert.ok(await diskBytes(index) > 32 * 1024 ** 2)
+    assert.ok(await diskBytes(join(f.workspace, 'remotes')) < limits.globalBytes)
+    const requestsBefore = f.requests.length
+    f.denyGit()
+    await manager.serializeAttachments(() => manager.admitFork('alice', story.id, { commitSha: pinned, draftSha: null }, 'before'))
+    const ownerBytes = await diskBytes(join(f.workspace, 'remotes', 'alice'))
+    const constrained = new StoryRepoManager(f.store, f.dir, 'oauth', f.hosting, { workspaceDir: f.workspace, sandbox: true,
+      limits: { ...limits, ownerBytes: ownerBytes + 32 * 1024 ** 2 } })
+    await assert.rejects(constrained.serializeAttachments(() => constrained.admitFork('alice', story.id, { commitSha: pinned, draftSha: null }, 'before')), status(413))
+    const objects = await git(story.repoPath, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)')
+    assert.ok(!objects.split('\n').includes(unrelated))
+    assert.equal(f.requests.length, requestsBefore)
+  } catch (error) { if (error instanceof Response) throw new Error(await error.text()); throw error }
+  finally { await f.close() }
+})
+
 test('an unsafe or over-size remote refresh leaves the previous default branch and Thread intact', async () => {
   const f = await fixture()
   try {
