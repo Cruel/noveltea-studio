@@ -56,7 +56,7 @@ test('Worker authenticates requests, scopes every resource, forwards SSE without
   assert.equal((await fetch(worker.url + '/health')).status, 401)
   assert.equal((await fetch(worker.url + '/health', { headers: { authorization: 'Bearer ' + worker.token } })).status, 200)
   for (const authorization of [undefined, 'Bearer wrong', 'Bearer ' + worker.token.slice(1)]) {
-    for (const path of ['createStory', 'events', 'piCredentials']) {
+    for (const path of ['createStory', 'events', 'dashboard', 'dashboardEvents', 'piCredentials']) {
       const reply = await fetch(worker.url + '/rpc/' + path, { method: 'POST',
         headers: authorization ? { authorization } : {}, body: '{}' })
       assert.equal(reply.status, 401)
@@ -71,6 +71,28 @@ test('Worker authenticates requests, scopes every resource, forwards SSE without
   const [thread] = await store.listThreads('alice', story.id)
   assert.ok(thread)
   const key = { ownerId: 'alice', threadId: thread.id }
+  const aliceDashboard = await worker.turns.dashboard('alice', false)
+  assert.deepEqual(aliceDashboard.stories.map(s => s.id), [story.id])
+  assert.deepEqual(aliceDashboard.recent.map(t => t.id), [thread.id])
+  assert.deepEqual((await worker.turns.dashboard('bob', false)).stories, [])
+  // Invalidation stream has no transcript or owner identity in its frames.
+  const dashboardAbort = new AbortController()
+  const otherAbort = new AbortController()
+  const dashboardReader = (await worker.turns.dashboardEvents('alice', dashboardAbort.signal)).body!.getReader()
+  const otherReader = (await worker.turns.dashboardEvents('bob', otherAbort.signal)).body!.getReader()
+  try {
+    const decoder = new TextDecoder()
+    assert.match(decoder.decode((await dashboardReader.read()).value), /event: ready/)
+    assert.match(decoder.decode((await otherReader.read()).value), /event: ready/)
+    const otherNext = otherReader.read()
+    await turns.withIdleThread(key, async () => {})
+    const changed = decoder.decode((await dashboardReader.read()).value)
+    assert.match(changed, /^event: changed\ndata: null/)
+    assert.equal(await Promise.race([otherNext.then(() => 'leaked'), delay(100).then(() => 'quiet')]), 'quiet')
+  } finally {
+    dashboardAbort.abort(); otherAbort.abort()
+    await Promise.allSettled([dashboardReader.cancel(), otherReader.cancel()])
+  }
   await assert.rejects(worker.turns.inspectThread({ ...key, ownerId: 'bob' }), error => error instanceof Response && error.status === 404)
   const forbidden = await worker.turns.eventResponse({ ...key, ownerId: 'bob' }, new AbortController().signal)
   assert.equal(forbidden.status, 404)

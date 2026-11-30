@@ -11,6 +11,7 @@ import { isBudgetIncrease } from './budget-increase'
 import { summarizeAuthorResponse } from './author-response-summary'
 import { StudioClientError } from './session.server'
 import { newTrace, projectTrace, settleTrace, interruptedTrace, readTrace, type TurnTrace } from './turn-trace'
+import { dashboardEventResponse } from './dashboard-http.server'
 import type { ForkRequest, ResumeRequest, ServiceEvent, StartRequest, TurnService } from './turn-service'
 
 const keyOf = (key: ThreadKey) => JSON.stringify([key.ownerId, key.threadId])
@@ -27,6 +28,7 @@ export class EmbeddedTurnService implements TurnService {
   private readonly running = new Set<string>()
   private readonly lifecycle = new Set<string>()
   private readonly listeners = new Map<string, Set<(event: ServiceEvent) => void>>()
+  private readonly dashboardListeners = new Map<string, Set<() => void>>()
 
   constructor(private readonly store: StudioStore, private readonly repos: StoryRepoManager,
     private readonly settingsService: Pick<SettingsService, 'resolve'>,
@@ -57,9 +59,51 @@ export class EmbeddedTurnService implements TurnService {
     const sequence = (this.versions.get(id) ?? 0) + 1
     this.versions.set(id, sequence)
     event = { ...event, activeTrace: this.traces.get(id) ?? null, traceVersion: { epoch: this.epoch, sequence } }
+    if (['turn_started', 'thread_changed', 'author_prompt_ready', 'turn_settled'].includes(event.type)) this.dashboardChanged(event.ownerId)
     for (const listener of this.listeners.get(id) ?? []) {
       try { listener(event) } catch { /* Disconnecting clients never interrupt a Turn. */ }
     }
+  }
+
+  private dashboardChanged(ownerId: string) {
+    for (const listener of this.dashboardListeners.get(ownerId) ?? []) {
+      try { listener() } catch { /* A disconnected Dashboard never interrupts a Turn. */ }
+    }
+  }
+
+  subscribeDashboard(ownerId: string, listener: () => void) {
+    const listeners = this.dashboardListeners.get(ownerId) ?? new Set()
+    listeners.add(listener)
+    this.dashboardListeners.set(ownerId, listeners)
+    return () => {
+      listeners.delete(listener)
+      if (!listeners.size) this.dashboardListeners.delete(ownerId)
+    }
+  }
+
+  dashboardEvents(ownerId: string, signal: AbortSignal) {
+    return dashboardEventResponse(listener => this.subscribeDashboard(ownerId, listener), signal)
+  }
+
+  async dashboard(ownerId: string, allowLocal: boolean) {
+    const { candidates, ...catalog } = await this.store.dashboard.read(ownerId, allowLocal)
+    // Candidate selection is bounded in SQL; even in private-worker mode
+    // this is one RPC, with at most four concurrent current-state reads.
+    const attention = []
+    for (let i = 0; i < candidates.length; i += 4) {
+      const batch = await Promise.all(candidates.slice(i, i + 4).map(async thread => {
+        try {
+          const view = await this.engine.inspectThreadStatus({ ownerId, threadId: thread.id })
+          if (!view || !['active', 'paused', 'interrupted'].includes(view.status)) return null
+          return { ...thread, ...view }
+        } catch {
+          // A single damaged checkpoint must not hide the other Stories.
+          return { ...thread, status: 'unavailable' as const, promptKind: null }
+        }
+      }))
+      attention.push(...batch.flatMap(row => row ? [row] : []))
+    }
+    return { ...catalog, attention }
   }
 
   private changed(key: ThreadKey) { this.emit({ ...key, type: 'thread_changed' }) }
@@ -342,6 +386,7 @@ export class EmbeddedTurnService implements TurnService {
     await this.store.createThread(input.ownerId, { ...target, parentThreadId: source.id,
       baseSha: source.baseSha, publicationTargetBranch: source.publicationTargetBranch, publicationTargetState: source.publicationTargetState, forkedFromCheckpointId: result.sourceCheckpointId, forkedFromCommitSha: result.commitSha,
       defaultMode: source.defaultMode, roleOverridesJson: source.roleOverridesJson, budgetOverridesJson: source.budgetOverridesJson })
+    this.dashboardChanged(input.ownerId)
     return { threadId: target.id }
   }
 }

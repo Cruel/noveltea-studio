@@ -52,6 +52,7 @@ function operations(s: WorkerServices, ownerId: string, providerFor = defaultGit
   const op = <T extends z.ZodType, R>(schema: T, fn: (args: z.output<T>) => R) =>
     (args: unknown) => fn(schema.parse(args))
   return {
+    dashboard: op(z.tuple([z.boolean()]), ([allowLocal]) => s.turns.dashboard(ownerId, allowLocal)),
     startTurn: op(z.tuple([thread, z.strictObject({ objective: text, mode: z.enum(['autonomous', 'collaborative']).optional(), budget: budgetSchema.optional() })]), ([id, input]) => s.turns.startTurn({ ...key(ownerId, id), ...input })),
     resumeTurn: op(z.tuple([thread, z.strictObject({ checkpointId: checkpoint.optional(), rewind: z.boolean().optional(), response: z.unknown().optional() })]), ([id, input]) => s.turns.resumeTurn({ ...key(ownerId, id), ...input } as Parameters<EmbeddedTurnService['resumeTurn']>[0])),
     queueSteering: op(z.tuple([thread, text]), ([id, message]) => s.turns.queueSteering({ ...key(ownerId, id), message })),
@@ -128,6 +129,9 @@ export function createAgentWorkerServer(services: WorkerServices, token: string,
       if (name === 'events') {
         const [id] = z.tuple([thread]).parse(args)
         await send(await threadEventResponse(services.turns, key(ownerId, id), abort.signal))
+      } else if (name === 'dashboardEvents') {
+        z.tuple([]).parse(args)
+        await send(services.turns.dashboardEvents(ownerId, abort.signal))
       } else if (name === 'piCredentials') {
         const [method, body] = z.tuple([z.enum(['GET', 'POST']), z.string().max(16384).nullable()]).parse(args)
         await send(await piCredentialsResponse(services.vault, ownerId, new Request('http://worker/credentials', {

@@ -155,7 +155,7 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     } }
     const settings = new SettingsService(store, async () => ({ models: ['first', 'override', 'second', 'author'].map(id => ({ provider: 'test', id, thinkingLevels: ['medium', 'high'] })), message: null }))
     const createService = () => new EmbeddedTurnService(store, repos, settings, { runtime, checkpointer: saver, skillsDir, steeringStore: new KyselySteeringStore(db.shared) })
-    let service: TurnService = createService()
+    let service: EmbeddedTurnService | Awaited<ReturnType<typeof workerFixture>>['turns'] = createService()
     const connect = async () => {
       const signal = new AbortController().signal
       const response = await (crashWorker ? crashWorker.turns.eventResponse(key, signal) : threadEventResponse(service, key, signal))
@@ -189,6 +189,7 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     assert.deepEqual(mid.view.messages.map(m => m.body), ['Fix the harbor typo'])
     await mid.reader.cancel()
     await plannerReady
+    assert.deepEqual((await service.dashboard(ownerId, true)).attention.map(t => [t.id, t.status, t.promptKind]), [[thread.id, 'active', null]])
     assert.equal((await control({ action: 'steer', message: 'Keep the harbor quiet' })).status, 202)
     const queued = await store.listSteering(ownerId, thread.id)
     assert.equal(queued.length, 1)
@@ -218,6 +219,7 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     store.appendSummary = appendSummary
     assert.equal(failedSummary, true)
     assert.equal(view.inspection?.status, 'completed', JSON.stringify(view.messages))
+    assert.deepEqual((await service.dashboard(ownerId, true)).attention, [])
     assert.equal(view.inspection?.mode, 'collaborative')
     assert.equal(view.inspection?.usage.tokens, 35)
     assert.deepEqual(view.messages.map(m => m.kind), ['author_prompt', 'steering', 'turn_summary'])
@@ -264,6 +266,7 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     do { await delay(10); view = await inspect() } while (view.busy)
     assert.equal(view.inspection?.status, 'paused')
     assert.equal(view.inspection?.pendingAuthorPrompt?.kind, 'question_set')
+    assert.deepEqual((await service.dashboard(ownerId, true)).attention.map(t => [t.id, t.status, t.promptKind]), [[thread.id, 'paused', 'question_set']])
     assert.equal(view.messages.at(-1)?.body, 'Turn paused')
     const paused = view
     const pausedTrace = readTrace(paused.messages.at(-1)!.payloadJson)
@@ -295,6 +298,7 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     service = createService()
     assert.deepEqual((await inspect()).messages, interrupted.messages)
     const recovered = await connect()
+    assert.deepEqual((await service.dashboard(ownerId, true)).attention.map(t => [t.id, t.status, t.promptKind]), [[thread.id, 'interrupted', null]])
     assert.equal(recovered.view.inspection?.status, 'interrupted')
     assert.equal(recovered.view.messages.filter(m => m.body === 'Continue after interruption').length, 1)
     await recovered.reader.cancel()

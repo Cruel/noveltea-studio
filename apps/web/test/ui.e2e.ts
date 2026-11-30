@@ -342,7 +342,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
       await page.emulateMedia({ colorScheme: 'dark' })
     }
     await page.goto(base)
-    await page.getByText('Select or create a Story', { exact: true }).waitFor()
+    await page.getByRole('heading', { name: 'Dashboard', exact: true }).waitFor()
     await capture('empty')
     await page.getByRole('button', { name: 'Account', exact: true }).click()
     await page.getByRole('menuitem', { name: 'Settings', exact: true }).waitFor()
@@ -381,7 +381,6 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     assert.ok(host.requests.some(request => mobile ? request.includes('/repository/tree?') && request.includes(pinned) : request.includes('/git/trees/')))
     assert.ok(!host.requests.some(request => /\/(blobs|contents|files)\//.test(request)), 'Discovery must not download file contents')
     await page.getByRole('link', { name: 'NovelTea Studio home' }).click()
-    if (mobile) await page.getByRole('button', { name: 'Open Stories and Threads' }).click()
     await page.getByRole('button', { name: 'New Story', exact: true }).click()
     await page.getByLabel('Title', { exact: true }).fill('Harbor')
     await page.getByRole('combobox', { name: 'Repository' }).click()
@@ -634,6 +633,17 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     )
     await send('Develop the harbor Story')
     await author.getByText('Question set', { exact: true }).waitFor()
+    const dashboard = await page.context().newPage()
+    try {
+      await dashboard.goto(base)
+      const attention = dashboard.getByRole('region', { name: 'Needs attention' })
+      const action = attention.getByRole('link', { name: /Answer Author questions/ })
+      await action.waitFor()
+      assert.equal(await action.getAttribute('href'), '/stories/' + managed.id + '/' + main!.id)
+      await dashboard.getByRole('region', { name: 'Recent Threads' }).getByText('Last opened', { exact: false }).first().waitFor()
+      await action.click()
+      await dashboard.getByText('Question set', { exact: true }).waitFor()
+    } finally { await dashboard.close() }
     const answer = author.getByRole('textbox', { name: /Where\?\s*Your answer/ })
     await answer.fill('Harbor')
     if (mobile) {
@@ -803,13 +813,13 @@ for (const mobile of [false, true]) {
         await page.emulateMedia({ colorScheme: 'dark' })
       }
       async function nav(name: string) {
-        if (mobile) await page.getByRole('button', { name: 'Open Stories and Threads' }).click()
+        if (mobile && await page.getByRole('button', { name: 'Open Stories and Threads' }).count()) await page.getByRole('button', { name: 'Open Stories and Threads' }).click()
         await page.getByRole(name === 'New Story' || name === 'New Thread' ? 'button' : 'link', { name, exact: true }).click()
       }
       const header = page.locator('.chat-header')
       const composer = page.getByLabel('Author prompt')
       await page.goto(base)
-      await page.getByText('Select or create a Story', { exact: true }).waitFor()
+      await page.getByRole('heading', { name: 'Dashboard', exact: true }).waitFor()
       await capture('empty')
       await nav('New Story')
       await page.getByLabel('Title', { exact: true }).fill('Managed Story')

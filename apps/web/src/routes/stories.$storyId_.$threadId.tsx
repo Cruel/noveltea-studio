@@ -4,7 +4,7 @@ import { getAuthStatus } from '../lib/auth.functions'
 import { enterThread, resolveWorkspace } from '../lib/workspace-navigation.functions'
 import { StudioShell } from '../components/studio-shell'
 import { StudioWorkspace } from '../components/studio-workspace'
-import { workspaceQuery } from './index'
+import { workspaceQuery } from '../lib/workspace-query'
 
 export const Route = createFileRoute('/stories/$storyId_/$threadId')({
   // Navigation writes must never be donated by a hover preload or background

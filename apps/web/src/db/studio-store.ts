@@ -6,6 +6,7 @@ import type { QueryExecutor, SharedDatabase, WriteGuard } from './kysely-connect
 import type { StudioDb, Stories, Repositories, Threads, Users, ThreadMessages, ThreadSteering, Publications } from './studio-db'
 import type { OwnerSettings as OwnerPreferences, ThreadSettings } from '../lib/settings'
 import { WorkspaceNavigation } from './workspace-navigation'
+import { DashboardStore } from './dashboard'
 import { storedStudioJson, studioTimestamp } from './kysely-values'
 
 const now = () => studioTimestamp(new Date())
@@ -39,6 +40,7 @@ export class StudioStore {
   constructor(private readonly db: SharedDatabase<StudioDb>) {}
 
   get navigation() { return new WorkspaceNavigation(this.db) }
+  get dashboard() { return new DashboardStore(this.db.read) }
 
   async ensureUser(input: Pick<Users, 'id' | 'email' | 'name' | 'role'>) {
     return this.db.withWriteTransaction([guard(input.id, 'owner', input.id)], async tx => {

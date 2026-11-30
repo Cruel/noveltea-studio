@@ -4,7 +4,7 @@ import { getAuthStatus } from '../lib/auth.functions'
 import { resolveWorkspace } from '../lib/workspace-navigation.functions'
 import { StudioShell } from '../components/studio-shell'
 import { StudioWorkspace } from '../components/studio-workspace'
-import { workspaceQuery } from './index'
+import { workspaceQuery } from '../lib/workspace-query'
 
 export const Route = createFileRoute('/stories/$storyId')({
   preload: false,

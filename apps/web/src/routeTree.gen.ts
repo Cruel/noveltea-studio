@@ -20,6 +20,7 @@ import { Route as ReposRepositoryIdRouteImport } from './routes/repos.$repositor
 import { Route as ReposAddRouteImport } from './routes/repos.add'
 import { Route as StoriesStoryIdRouteImport } from './routes/stories.$storyId'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
+import { Route as ApiDashboardStreamRouteImport } from './routes/api/dashboard/stream'
 import { Route as StoriesStoryIdThreadIdRouteImport } from './routes/stories.$storyId_.$threadId'
 import { Route as ApiGitAuthorizationCallbackProviderRouteImport } from './routes/api/git-authorization/callback/$provider'
 import { Route as ApiGithubInstallCallbackRouteImport } from './routes/api/github/install/callback'
@@ -82,6 +83,11 @@ const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   path: '/api/auth/$',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiDashboardStreamRoute = ApiDashboardStreamRouteImport.update({
+  id: '/api/dashboard/stream',
+  path: '/api/dashboard/stream',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const StoriesStoryIdThreadIdRoute = StoriesStoryIdThreadIdRouteImport.update({
   id: '/stories/$storyId_/$threadId',
   path: '/stories/$storyId/$threadId',
@@ -129,6 +135,7 @@ export interface FileRoutesByFullPath {
   '/stories/$storyId': typeof StoriesStoryIdRoute
   '/repos/': typeof ReposIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/dashboard/stream': typeof ApiDashboardStreamRoute
   '/stories/$storyId/$threadId': typeof StoriesStoryIdThreadIdRoute
   '/api/git-authorization/callback/$provider': typeof ApiGitAuthorizationCallbackProviderRoute
   '/api/github/install/callback': typeof ApiGithubInstallCallbackRoute
@@ -148,6 +155,7 @@ export interface FileRoutesByTo {
   '/stories/$storyId': typeof StoriesStoryIdRoute
   '/repos': typeof ReposIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/dashboard/stream': typeof ApiDashboardStreamRoute
   '/stories/$storyId/$threadId': typeof StoriesStoryIdThreadIdRoute
   '/api/git-authorization/callback/$provider': typeof ApiGitAuthorizationCallbackProviderRoute
   '/api/github/install/callback': typeof ApiGithubInstallCallbackRoute
@@ -168,6 +176,7 @@ export interface FileRoutesById {
   '/stories/$storyId': typeof StoriesStoryIdRoute
   '/repos/': typeof ReposIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/dashboard/stream': typeof ApiDashboardStreamRoute
   '/stories/$storyId_/$threadId': typeof StoriesStoryIdThreadIdRoute
   '/api/git-authorization/callback/$provider': typeof ApiGitAuthorizationCallbackProviderRoute
   '/api/github/install/callback': typeof ApiGithubInstallCallbackRoute
@@ -189,6 +198,7 @@ export interface FileRouteTypes {
     | '/stories/$storyId'
     | '/repos/'
     | '/api/auth/$'
+    | '/api/dashboard/stream'
     | '/stories/$storyId/$threadId'
     | '/api/git-authorization/callback/$provider'
     | '/api/github/install/callback'
@@ -208,6 +218,7 @@ export interface FileRouteTypes {
     | '/stories/$storyId'
     | '/repos'
     | '/api/auth/$'
+    | '/api/dashboard/stream'
     | '/stories/$storyId/$threadId'
     | '/api/git-authorization/callback/$provider'
     | '/api/github/install/callback'
@@ -227,6 +238,7 @@ export interface FileRouteTypes {
     | '/stories/$storyId'
     | '/repos/'
     | '/api/auth/$'
+    | '/api/dashboard/stream'
     | '/stories/$storyId_/$threadId'
     | '/api/git-authorization/callback/$provider'
     | '/api/github/install/callback'
@@ -247,6 +259,7 @@ export interface RootRouteChildren {
   StoriesStoryIdRoute: typeof StoriesStoryIdRoute
   ReposIndexRoute: typeof ReposIndexRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
+  ApiDashboardStreamRoute: typeof ApiDashboardStreamRoute
   StoriesStoryIdThreadIdRoute: typeof StoriesStoryIdThreadIdRoute
   ApiGithubInstallCallbackRoute: typeof ApiGithubInstallCallbackRoute
   ApiThreadsThreadIdEventsRoute: typeof ApiThreadsThreadIdEventsRoute
@@ -333,6 +346,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAuthSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/dashboard/stream': {
+      id: '/api/dashboard/stream'
+      path: '/api/dashboard/stream'
+      fullPath: '/api/dashboard/stream'
+      preLoaderRoute: typeof ApiDashboardStreamRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/stories/$storyId_/$threadId': {
       id: '/stories/$storyId_/$threadId'
       path: '/stories/$storyId/$threadId'
@@ -402,6 +422,7 @@ const rootRouteChildren: RootRouteChildren = {
   StoriesStoryIdRoute: StoriesStoryIdRoute,
   ReposIndexRoute: ReposIndexRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
+  ApiDashboardStreamRoute: ApiDashboardStreamRoute,
   StoriesStoryIdThreadIdRoute: StoriesStoryIdThreadIdRoute,
   ApiGithubInstallCallbackRoute: ApiGithubInstallCallbackRoute,
   ApiThreadsThreadIdEventsRoute: ApiThreadsThreadIdEventsRoute,

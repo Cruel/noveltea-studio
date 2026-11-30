@@ -17,7 +17,7 @@ export class AgentRpcClient {
     if (!response.ok) throw authError(503, 'Agent worker not ready.')
     return (await response.json()).generation
   }
-  async response(name: WorkerOperation | 'events' | 'piCredentials', ownerId: string, args: unknown[], signal?: AbortSignal) {
+  async response(name: WorkerOperation | 'events' | 'dashboardEvents' | 'piCredentials', ownerId: string, args: unknown[], signal?: AbortSignal) {
     try {
       const response = await fetch(this.config.url + '/rpc/' + name, {
         method: 'POST', redirect: 'error', signal: signal ?? AbortSignal.timeout(180_000),
@@ -58,15 +58,21 @@ export class RemoteTurnService implements TurnService {
   deleteThread(key: ThreadKey) { return this.rpc.call('deleteThread', key.ownerId, key.threadId) }
   forkThread(input: ForkRequest) { return this.rpc.call('forkThread', input.ownerId, input.threadId, input.title, input.checkpointId ?? null) }
 
+  dashboard(ownerId: string, allowLocal: boolean) { return this.rpc.call('dashboard', ownerId, allowLocal) }
+  dashboardEvents(ownerId: string, signal: AbortSignal) { return this.proxyEvents('dashboardEvents', ownerId, [], signal) }
+
   /** The browser route proxies the worker's exact snapshot/progress boundary.
    * No second inspection or polling loop is introduced on web. */
-  async eventResponse(key: ThreadKey, signal: AbortSignal) {
+  eventResponse(key: ThreadKey, signal: AbortSignal) {
+    return this.proxyEvents('events', key.ownerId, [key.threadId], signal)
+  }
+  private async proxyEvents(name: 'events' | 'dashboardEvents', ownerId: string, args: string[], signal: AbortSignal) {
     const controller = new AbortController()
     const abort = () => controller.abort()
     signal.addEventListener('abort', abort, { once: true })
     if (signal.aborted) abort()
     let upstream: Response
-    try { upstream = await this.rpc.response('events', key.ownerId, [key.threadId], controller.signal) }
+    try { upstream = await this.rpc.response(name, ownerId, args, controller.signal) }
     catch (error) { signal.removeEventListener('abort', abort); throw error }
     if (!upstream.ok || !upstream.body) { signal.removeEventListener('abort', abort); return upstream }
     const reader = upstream.body.getReader()

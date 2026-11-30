@@ -573,6 +573,22 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
     await this.#settleSteering(id, key);
   }
 
+  /** Lightweight current-state inspection for catalog views. No history,
+   * transcript, steering, worktree or model access is needed. */
+  async inspectThreadStatus(input: ThreadKey): Promise<{
+    status: ThreadStatus;
+    promptKind: (AuthorPrompt | TurnPausePrompt)["kind"] | null;
+  } | null> {
+    const parsed = threadKeySchema.parse(input);
+    const key = threadCheckpointKey(parsed.ownerId, parsed.threadId);
+    const latest = await this.graph.getState({ configurable: { thread_id: key } });
+    const active = this.#running.has(key) || this.#activities.has(key);
+    if (!active && !latest.values?.commitSha && !(latest.next.length && latest.values?.turn)) return null;
+    const prompt = latest.values?.pendingAuthorPrompt as AuthorPrompt | TurnPausePrompt | null | undefined;
+    const status = resolveThreadStatus(active, latest.next, prompt, Boolean(latest.values?.cancelled));
+    return { status, promptKind: status === "paused" ? prompt?.kind ?? null : null };
+  }
+
   async inspectThread(input: InspectThreadInput): Promise<ThreadInspection | null> {
     const parsed = threadKeySchema.extend({
       historyLimit: z.int().positive().optional(),
