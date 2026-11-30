@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const configOnly = process.argv.includes('--config-only')
+const runtimeOnly = process.argv.includes('--runtime-only')
 if (!configOnly && process.env.NT_DOCKER_TEST !== '1') throw new Error('Set NT_DOCKER_TEST=1 to run real Compose certification.')
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const dir = mkdtempSync(join(tmpdir(), 'studio-compose-cert-'))
@@ -128,12 +129,15 @@ const privilegeProbe = `
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
   try {
     assert.equal((await pool.query('select current_user')).rows[0].current_user, 'studio_controller');
-    for (const table of ['threads', 'stories']) await pool.query('select * from ' + table + ' limit 1');
-    for (const table of ['pi_credentials', 'users', 'accounts', 'sessions', 'verifications', 'owner_settings', 'publications', 'rate_limits', 'thread_messages', 'thread_steering', 'kysely_migration', 'kysely_migration_lock', 'studio_checkpoints.checkpoints'])
+    await pool.query('select owner_id, id, story_id, worktree_path, archived_at from threads limit 1');
+    await pool.query('select owner_id, id, repository_id, story_subdir, archived_at from stories limit 1');
+    await pool.query('select owner_id, id, source_kind, archived_at from repositories limit 1');
+    await pool.query('select singleton, generation_id, manifest_sha256, schema_version, created_at from studio_storage_generation limit 1');
+    for (const table of ['threads', 'stories', 'repositories', 'git_connections', 'repository_bootstrap_intents', 'pi_credentials', 'users', 'accounts', 'sessions', 'verifications', 'owner_settings', 'publications', 'rate_limits', 'thread_messages', 'thread_steering', 'kysely_migration', 'kysely_migration_lock', 'studio_checkpoints.checkpoints'])
       await assert.rejects(pool.query('select * from ' + table + ' limit 0'), error => error.code === '42501');
     await assert.rejects(pool.query('delete from threads where false'), error => error.code === '42501');
     await assert.rejects(pool.query('create table public.forbidden (id integer)'), error => error.code === '42501');
-    console.log('PostgreSQL controller table grants and write denial verified.');
+    console.log('PostgreSQL controller column-scoped grants and write denial verified.');
   } finally { await pool.end(); }
 `
 function checkRunning(pg) {
@@ -172,14 +176,21 @@ try {
   run(true, ['up', '--no-build', '-d', '--wait', '--wait-timeout', '120'])
   checkRunning(true)
   const address = capture(true, ['port', 'postgres', '5432'])
-  const url = 'postgres://studio_app:' + fixture.STUDIO_POSTGRES_PASSWORD + '@' + address + '/studio'
-  const testEnv = { ...env, DATABASE_URL: url, NT_TEST_PG_URL: url, NT_DOCKER_TEST: '1', NT_SANDBOX_TEST_IMAGE: sandboxImage,
-    NOVELTEA_SKILLS_DIR: fixture.NOVELTEA_SKILLS_DIR, PATH: fixture.NOVELTEA_CLI_DIR + ':' + env.PATH }
-  // sandbox-controller.test.ts checks actual mount destinations, sibling
-  // repos, traversal, egress, concurrent lenses and writer teardown.
-  for (const args of [['check'], ['--filter', '@noveltea/studio', 'typegen:check'], ['--filter', '@noveltea/studio', 'schema:parity']])
-    execFileSync('pnpm', args, { cwd: root, env: testEnv, stdio: 'inherit' })
-  console.log('SQLite and PostgreSQL Compose + full rootless Docker certification passed.')
+  if (runtimeOnly) {
+    console.log('SQLite and PostgreSQL Compose runtime probes passed; host tests must be certified separately.')
+  } else {
+    // Maintenance tests create and restore whole disposable databases and test
+    // roles. Use the isolated fixture administrator, never the deployed app's
+    // least-privilege credentials or an externally configured database.
+    const url = 'postgres://postgres:' + fixture.POSTGRES_PASSWORD + '@' + address + '/postgres'
+    const testEnv = { ...env, DATABASE_URL: url, NT_CERT_PG_URL: url, NT_TEST_PG_URL: url, NT_TEST_PG_ROLE_GRANTS: '1', NT_DOCKER_TEST: '1', NT_SANDBOX_TEST_IMAGE: sandboxImage,
+      NOVELTEA_SKILLS_DIR: fixture.NOVELTEA_SKILLS_DIR, PATH: fixture.NOVELTEA_CLI_DIR + ':' + env.PATH }
+    // sandbox-controller.test.ts checks actual mount destinations, sibling
+    // repos, traversal, egress, concurrent lenses and writer teardown.
+    for (const args of [['check'], ['--filter', '@noveltea/studio', 'typegen:check'], ['--filter', '@noveltea/studio', 'schema:parity']])
+      execFileSync('pnpm', args, { cwd: root, env: testEnv, stdio: 'inherit' })
+    console.log('SQLite and PostgreSQL Compose + full rootless Docker certification passed.')
+  }
 } finally {
   try { if (started) run(pg, ['down', '--volumes', '--remove-orphans']) }
   finally {

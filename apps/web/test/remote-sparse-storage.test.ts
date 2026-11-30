@@ -16,7 +16,7 @@ import { diskBytes } from '../src/lib/remote-cache.server'
 const git = async (cwd: string, ...args: string[]) => (await promisify(execFile)('git', args, { cwd, env: { ...process.env, GIT_ALLOW_PROTOCOL: '' } })).stdout.trim()
 const missing = (path: string) => assert.rejects(lstat(path), { code: 'ENOENT' })
 
-test('smart HTTP acquisition retains Story objects without downloading unrelated monorepo blobs', async () => {
+test('smart HTTP acquisition retains Story objects without downloading unrelated monorepo blobs', async t => {
   const f = await gitHostFixture(true)
   const db = await openMigratedDatabase({ backend: 'sqlite', path: ':memory:' })
   try {
@@ -48,7 +48,11 @@ test('smart HTTP acquisition retains Story objects without downloading unrelated
     assert.ok(objects.split('\n').includes(selectedOid))
     assert.ok(!objects.split('\n').includes(unrelatedOid))
     assert.equal(await git(story.repoPath, 'rev-parse', '--is-shallow-repository'), 'true')
-    assert.ok(await diskBytes(story.repoPath) < unrelated.length)
+    const initialDiskBytes = await diskBytes(story.repoPath)
+    const uploadBytes = () => f.transfers.filter(x => x.service === 'git-upload-pack').reduce((sum, x) => sum + x.bytes, 0)
+    const initialTransferBytes = uploadBytes()
+    assert.ok(initialDiskBytes < unrelated.length)
+    assert.ok(initialTransferBytes > 0 && initialTransferBytes < unrelated.length, 'Initial smart HTTP response bytes must exclude the unrelated incompressible blob')
     await missing(join(thread!.worktreePath, 'unrelated-submodule'))
     await git(f.source, '-c', 'user.name=Test', '-c', 'user.email=test@local.invalid', 'commit', '--allow-empty', '-m', 'Intermediate')
     await writeFile(join(f.source, 'nested', 'story[1]', 'record.md'), 'updated')
@@ -63,6 +67,8 @@ test('smart HTTP acquisition retains Story objects without downloading unrelated
     const refreshedObjects = await git(story.repoPath, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)')
     assert.ok(refreshedObjects.split('\n').includes(selectedOid))
     assert.ok(!refreshedObjects.split('\n').includes(unrelatedOid))
+    const refreshedTransferBytes = uploadBytes()
+    assert.ok(refreshedTransferBytes >= initialTransferBytes && refreshedTransferBytes < unrelated.length)
     f.denyGit()
     const forkRoot = join(f.workspace, 'fork')
     const wt = await openThreadWorktree(join(thread!.worktreePath, 'nested', 'story[1]'))
@@ -72,6 +78,8 @@ test('smart HTTP acquisition retains Story objects without downloading unrelated
       await missing(join(forkRoot, 'large.bin'))
       await missing(join(forkRoot, 'nested', 'story1'))
     } finally { await fork.rollback() }
+    assert.equal(uploadBytes(), refreshedTransferBytes, 'Offline fork must not request any more object data')
+    t.diagnostic(JSON.stringify({ unrelatedBlobBytes: unrelated.length, initialDiskBytes, initialTransferBytes, refreshedTransferBytes, offlineForkTransferBytes: uploadBytes() - refreshedTransferBytes }))
   } catch (e) { if (e instanceof Response) throw new Error(await e.text()); throw e } finally { await db.shared.close(); await f.close() }
 })
 

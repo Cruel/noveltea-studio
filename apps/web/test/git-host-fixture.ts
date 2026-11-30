@@ -37,6 +37,8 @@ export async function gitHostFixture(httpGit = false, storyFiles?: Record<string
   const token = 'sensitive-token-test'
   const requests: string[] = []
   const gitAuth: string[] = []
+  // Count response bodies at the smart-HTTP boundary, not filesystem sizes.
+  const transfers: { service: string; bytes: number }[] = []
   let denyGit = false
   let pushFault: "lost" | "refused" | "race" | undefined
   let fullName = 'org/repo'
@@ -81,7 +83,9 @@ export async function gitHostFixture(httpGit = false, storyFiles?: Record<string
             if (key.toLowerCase() === 'status') res.statusCode = Number(value.split(' ')[0])
             else res.setHeader(key, value)
           }
-          res.end(bytes.subarray(split + 4))
+          const body = bytes.subarray(split + 4)
+          if (req.method === 'POST') transfers.push({ service: url.pathname.split('/').at(-1)!, bytes: body.length })
+          res.end(body)
         })
       }
       if (fault === 'race') void git(bare, 'update-ref', 'refs/heads/main', firstSha).then(start, () => { res.writeHead(500); res.end() })
@@ -187,7 +191,7 @@ export async function gitHostFixture(httpGit = false, storyFiles?: Record<string
   const gitURL = httpGit ? apiURL + '/git' : pathToFileURL(origin).href
   const providers = { github: new GitHubHostingProvider({ apiURL, gitURL, ...(localReviewURL ? { reviewURL: gitURL } : {}) }),
     gitlab: new GitLabHostingProvider({ apiURL: apiURL + '/api/v4', gitURL, ...(localReviewURL ? { reviewURL: gitURL } : {}) }) }
-  return { dir, source, bare, workspace, token, apiURL, gitURL, providers, firstSha, requests, gitAuth, reviews, get createCount() { return createCount }, loseCreateResponse() { loseCreateResponse = true },
+  return { dir, source, bare, workspace, token, apiURL, gitURL, providers, firstSha, requests, gitAuth, transfers, reviews, get createCount() { return createCount }, loseCreateResponse() { loseCreateResponse = true },
     setDefaultBranch(branch: string) { defaultBranch = branch }, renameRepository(name: string) { fullName = name },
     holdReviewLookup() {
       let started!: () => void, release!: () => void

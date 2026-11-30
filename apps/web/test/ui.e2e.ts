@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { spawn, execFileSync } from 'node:child_process'
-import { createHmac } from 'node:crypto'
+import { createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile, symlink } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -22,6 +22,7 @@ import { EmbeddedTurnService } from '../src/lib/embedded-turn-service.server'
 import { PiVault } from '../src/lib/pi-credentials.server'
 import { PublicationService } from '../src/lib/publication.server'
 import { GitHosting } from '../src/lib/git-hosting.server'
+import { GitConnectionService } from '../src/lib/git-connections.server'
 import { workerFixture } from './worker-fixture'
 import { gitHostFixture } from './git-host-fixture'
 import { localModelFixture } from './local-model-fixture'
@@ -228,7 +229,7 @@ const provider = mobile ? 'gitlab' : 'github'
 const viewport = mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 }
 const device = mobile ? 'mobile' : 'desktop'
 const review = mobile ? 'Merge Request' : 'Pull Request'
-test('offline production split Web (' + device + ', ' + provider + '): real worker Trace survives reload and publishes a verified Draft review', { timeout: 120_000 }, async t => {
+test('offline production split Web (' + device + ', ' + provider + '): real worker Trace survives reload and publishes a verified Draft review', { timeout: 180_000 }, async t => {
   assertOffline()
   await auditLegacyStyles()
   const host = await gitHostFixture(true, {
@@ -253,6 +254,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
   const session = await ctx.internalAdapter.createSession(user.id, false)
   assert.ok(session)
   const cookie = encodeURIComponent(session.token + '.' + createHmac('sha256', config.secret).update(session.token).digest('base64'))
+  const gitKey = randomBytes(32)
   const loginAccount = await ctx.internalAdapter.createAccount({ userId: user.id, providerId: provider, accountId: 'fixture-' + provider,
     accessToken: await symmetricEncrypt({ key: ctx.secretConfig, data: host.token }) })
   await db.db.insertInto('gitConnections').values({ id: 'fixture-connection', ownerId: user.id, provider, providerAccountId: 'fixture-' + provider,
@@ -299,6 +301,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     STUDIO_AUTH_MODE: 'oauth', BETTER_AUTH_URL: base, BETTER_AUTH_SECRET: config.secret,
     [provider.toUpperCase() + '_CLIENT_ID']: 'fixture', [provider.toUpperCase() + '_CLIENT_SECRET']: 'fixture',
     [provider.toUpperCase() + '_API_URL']: host.apiURL + (mobile ? '/api/v4' : ''), [provider.toUpperCase() + '_GIT_URL']: host.gitURL,
+    NT_GIT_CREDENTIAL_KEY: gitKey.toString('base64'),
     NT_AGENT_RPC_URL: worker.url, NT_AGENT_RPC_TOKEN: worker.token,
     GITHUB_APP_SLUG: 'noveltea-fixture',
   }, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -387,6 +390,8 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     assert.ok(story)
     const [thread] = await store.listThreads(user.id, story.id)
     assert.ok(thread)
+    const canonical = base + '/stories/' + story.id + '/' + thread.id
+    await page.waitForURL(canonical)
     const catalog = await catalogEndpoint()
     await page.getByLabel('Author prompt').fill('Fix the harbor typo')
     await page.getByRole('button', { name: 'Send', exact: true }).click()
@@ -482,7 +487,11 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await author.getByRole('button', { name: 'Approve Protected canon changes' }).click()
     await completed(2)
     assert.match(execFileSync('git', ['-C', thread.worktreePath, 'show', 'HEAD:story/creative-direction/harbor.md'], { encoding: 'utf8' }), /Set in the mountains/)
+    // A new provider default must not redirect an existing Thread's Publication.
+    execFileSync('git', ['-C', host.bare, 'update-ref', 'refs/heads/release', pinned])
+    host.setDefaultBranch('release')
     await page.getByRole('button', { name: 'Publish', exact: true }).click()
+    await page.getByText('Target: main', { exact: true }).waitFor()
     const confirm = page.getByRole('checkbox', { name: /explicitly confirm these Protected canon changes/ })
     await confirm.waitFor()
     assert.equal(await page.getByRole('button', { name: 'Create Draft ' + review }).isEnabled(), false)
@@ -494,6 +503,8 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     const remote = execFileSync('git', ['-C', host.bare, 'rev-parse', 'refs/heads/' + thread.branchName], { encoding: 'utf8' }).trim()
     assert.equal(remote, execFileSync('git', ['-C', thread.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim())
     assert.equal(host.createCount, 1)
+    assert.equal(host.reviews.get(provider + ':' + thread.branchName)?.target, 'main')
+    host.setDefaultBranch('main')
     await capture('publish')
     await page.keyboard.press('Escape')
     await page.getByRole('dialog').waitFor({ state: 'hidden' })
@@ -607,6 +618,22 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await cancellation.getByRole('button', { name: 'Confirm Cancel' }).click()
     await page.getByRole('region', { name: 'Settled Trace' }).getByRole('button', { name: /Turn cancelled/ }).waitFor()
     assert.equal(execFileSync('git', ['-C', thread.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), beforeCancel)
+    if (!mobile) {
+      // Existing conversation and Inspector content must remain independently
+      // scrollable under a short desktop viewport, without page scrolling.
+      await page.setViewportSize({ width: viewport.width, height: 420 })
+      await inspectorTab('Timeline')
+      for (const selector of ['.transcript', '.inspector-content:not([hidden])']) {
+        const pane = page.locator(selector)
+        await page.waitForFunction(selector => {
+          const el = document.querySelector(selector)
+          return !!el && el.scrollHeight > el.clientHeight && /auto|scroll/.test(getComputedStyle(el).overflowY)
+        }, selector)
+        assert.ok(await pane.evaluate(el => { el.scrollTop = el.scrollHeight; return el.scrollTop }) > 0, selector + ' must scroll')
+      }
+      assert.equal(await page.evaluate(() => document.documentElement.scrollTop), 0)
+      await page.setViewportSize(viewport)
+    }
     // Managed Story: real discovery, selective Foundation protection and historical rewind/fork.
     async function navigation(name: string) {
       if (mobile) await page.getByRole('button', { name: 'Open Stories and Threads' }).click()
@@ -677,6 +704,10 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await fork.waitFor({ state: 'hidden' })
     await chatTab()
     await page.locator('.chat-header').getByText('Alternate Foundation', { exact: true }).waitFor()
+    const forkUrl = new URL(page.url())
+    assert.match(forkUrl.pathname, /^\/stories\/[0-9a-f-]{36}\/[0-9a-f-]{36}$/)
+    const [forkStoryId, forkThreadId] = forkUrl.pathname.split('/').slice(2)
+    assert.equal((await store.getThread(user.id, forkThreadId!)).storyId, forkStoryId)
     await inspectorTab('Timeline')
     await page.getByText('Fork ancestry', { exact: true }).waitFor()
     await capture('timeline')
@@ -692,6 +723,33 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await page.locator('.chat-header').getByText('Main', { exact: true }).waitFor()
     await navigation('Scratch')
     await page.locator('.chat-header').getByText('Scratch', { exact: true }).waitFor()
+    const scratchURL = page.url()
+    assert.notEqual(scratchURL, canonical)
+    await page.goBack()
+    await page.waitForURL(canonical)
+    await page.locator('.chat-header').getByText('Main', { exact: true }).waitFor()
+    await page.goForward()
+    await page.waitForURL(scratchURL)
+    await page.locator('.chat-header').getByText('Scratch', { exact: true }).waitFor()
+    // A separate browser context with its own session and no local storage must
+    // resolve the Story-only bookmark from the persisted last-access timestamp.
+    const secondDevice = await browser.newContext({ viewport })
+    try {
+      const other = await secondDevice.newPage()
+      await other.goto(scratchURL)
+      await other.waitForURL(url => url.pathname === '/login' && url.searchParams.get('returnTo') === new URL(scratchURL).pathname)
+      const secondSession = await ctx.internalAdapter.createSession(user.id, false)
+      assert.ok(secondSession)
+      const secondCookie = encodeURIComponent(secondSession.token + '.' + createHmac('sha256', config.secret).update(secondSession.token).digest('base64'))
+      await secondDevice.addCookies([{ name: ctx.authCookies.sessionToken.name, value: secondCookie, url: base }])
+      await other.reload()
+      await other.waitForURL(scratchURL)
+      await other.goto(base + '/stories/' + story.id)
+      await other.waitForURL(scratchURL)
+      await other.locator('.chat-header').getByText('Scratch', { exact: true }).waitFor()
+      await other.goto(base + '/stories/' + story.id + '/' + randomUUID())
+      await other.getByText('Thread not found or inaccessible in this Story.', { exact: false }).waitFor()
+    } finally { await secondDevice.close() }
     await page.getByRole('button', { name: 'Rename Thread' }).click()
     await page.getByLabel('Title', { exact: true }).fill('Temporary')
     await page.getByRole('button', { name: 'Save', exact: true }).click()
@@ -714,6 +772,95 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await page.locator('.chat-header').getByText('Archive me', { exact: true }).waitFor()
     await page.getByRole('button', { name: 'Archive Thread' }).click()
     await page.locator('.chat-header').getByText('Main', { exact: true }).waitFor()
+    // Publish a new, structurally safe but narratively invalid candidate into
+    // the fixture remote. Discovery must still inspect only tree metadata.
+    const gitSource = (...args: string[]) => execFileSync('git', ['-C', host.source, ...args], { encoding: 'utf8' }).trim()
+    const gitRemote = (...args: string[]) => execFileSync('git', ['-C', host.bare, ...args], { encoding: 'utf8' }).trim()
+    await mkdir(join(host.source, 'nested/broken/characters'), { recursive: true })
+    await writeFile(join(host.source, 'nested/broken/characters/broken.md'), '---\ninvalid: [\n---\n')
+    await mkdir(join(host.source, 'occupied'), { recursive: true })
+    await writeFile(join(host.source, 'occupied/readme.txt'), 'Unrelated file')
+    gitSource('add', 'nested', 'occupied')
+    gitSource('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'Nested invalid Story')
+    gitSource('push', host.bare, 'main')
+    const nextTip = gitRemote('rev-parse', 'refs/heads/main')
+    const gitRequestsBeforeDiscovery = host.gitAuth.length
+    const repositoryURL = base + '/repos/' + story.repositoryId
+    await page.goto(repositoryURL)
+    await page.getByText('nested/broken', { exact: true }).waitFor()
+    assert.equal(host.gitAuth.length, gitRequestsBeforeDiscovery)
+    await page.getByRole('button', { name: 'Import', exact: true }).click()
+    await page.getByText('Story imported. Review native validation diagnostics and repair the Story in its Main Thread.', { exact: true }).waitFor()
+    await page.getByRole('link', { name: 'Open imported Story' }).click()
+    const imported = (await store.listStories(user.id)).find(s => s.storySubdir === 'nested/broken')
+    assert.ok(imported)
+    await page.waitForURL(url => url.pathname.startsWith('/stories/' + imported.id + '/'))
+    await page.getByText('Live', { exact: true }).waitFor()
+    await page.goto(repositoryURL)
+    await page.getByRole('button', { name: 'New Story', exact: true }).click()
+    const createStoryDialog = page.getByRole('dialog', { name: 'New Story' })
+    await createStoryDialog.getByLabel('Title').fill('Fresh Story')
+    await createStoryDialog.getByLabel('Story subdirectory').fill('occupied')
+    await createStoryDialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await createStoryDialog.getByText(/contains unrelated files/).waitFor()
+    assert.equal(gitRemote('rev-parse', 'refs/heads/main'), nextTip)
+    await createStoryDialog.getByLabel('Story subdirectory').fill('nested/fresh')
+    await createStoryDialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await page.locator('.chat-header').getByText('Fresh Story', { exact: true }).waitFor()
+    const fresh = (await store.listStories(user.id)).find(s => s.storySubdir === 'nested/fresh')
+    assert.ok(fresh?.initializationSha)
+    assert.equal(gitRemote('rev-parse', 'refs/heads/main'), nextTip)
+    // Seed a second independently authorized identity at the approved service
+    // seam; all rebinding and disconnection actions below use the real UI/API.
+    const gitConnections = new GitConnectionService(db.shared, gitKey, async () => { throw new Error('Unexpected token refresh') })
+    const independent = await gitConnections.authorizeIndependent(user.id, provider, { id: 'fixture-work', name: 'Work identity' }, {
+      accessToken: host.token, refreshToken: null, tokenType: 'bearer', scope: null, accessExpiresAt: null, refreshExpiresAt: null,
+    })
+    await page.goto(repositoryURL)
+    await page.getByLabel('Git identity').selectOption(independent.id)
+    await page.getByRole('button', { name: 'Rebind', exact: true }).click()
+    await page.getByRole('button', { name: 'Rebind', exact: true }).waitFor()
+    await page.waitForFunction(() => Array.from(document.querySelectorAll('button')).some(b => b.textContent === 'Refresh metadata' && !b.disabled) && Array.from(document.querySelectorAll('button')).some(b => b.textContent === 'Rebind' && b.disabled))
+    assert.equal((await store.getRepository(user.id, story.repositoryId))?.connectionId, independent.id)
+    await page.getByRole('link', { name: 'Git connections', exact: true }).click()
+    await page.getByText('Work identity (fixture-work)', { exact: false }).first().waitFor()
+    const workIdentity = page.locator('div.border-b').filter({ has: page.getByText('Work identity (fixture-work)', { exact: false }) }).filter({ has: page.getByRole('button', { name: 'Disconnect Git' }) })
+    await workIdentity.getByRole('button', { name: 'Disconnect Git' }).click()
+    await page.getByText('Disconnected', { exact: true }).waitFor()
+    await page.getByRole('tab', { name: 'Login methods' }).click()
+    await page.getByText('At least one login method must remain.', { exact: true }).waitFor()
+    assert.equal(await page.getByRole('button', { name: 'Remove login' }).isEnabled(), false)
+    await page.goto(canonical)
+    await page.locator('.chat-header').getByText('Main', { exact: true }).waitFor()
+    await page.getByText('Live', { exact: true }).waitFor()
+    await page.goto(repositoryURL)
+    await page.getByText('Unavailable bound connection', { exact: true }).waitFor({ state: 'attached' })
+    await page.getByLabel('Git identity').selectOption('fixture-connection')
+    await page.getByRole('button', { name: 'Rebind', exact: true }).click()
+    await page.waitForFunction(() => Array.from(document.querySelectorAll('button')).some(b => b.textContent === 'Refresh metadata' && !b.disabled) && Array.from(document.querySelectorAll('button')).some(b => b.textContent === 'Rebind' && b.disabled))
+    assert.equal((await store.getRepository(user.id, story.repositoryId))?.connectionId, 'fixture-connection')
+    await page.getByRole('button', { name: 'Delete Repository', exact: true }).click()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete Repository' }).click()
+    await page.waitForURL(base + '/repos')
+    assert.equal(gitRemote('rev-parse', 'refs/heads/main'), nextTip, 'Catalog deletion must not mutate external Git')
+    // Reuse only the disposable host fixture as an empty remote. No live
+    // provider writes occur, and the deleted registration/cache is not reused.
+    for (const ref of gitRemote('for-each-ref', '--format=%(refname)').split('\n').filter(Boolean)) gitRemote('update-ref', '-d', ref)
+    await page.getByRole('link', { name: 'Add repository', exact: true }).click()
+    await page.getByRole('button', { name: 'Add', exact: true }).click()
+    await page.getByRole('heading', { name: 'org/repo', exact: true }).waitFor()
+    await page.getByRole('button', { name: 'New Story', exact: true }).click()
+    await createStoryDialog.getByLabel('Title').fill('Bootstrap Story')
+    await createStoryDialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await createStoryDialog.getByRole('alert').waitFor()
+    assert.equal(gitRemote('for-each-ref', '--format=%(refname)'), '')
+    await createStoryDialog.getByRole('checkbox', { name: /authorize one neutral initial commit/ }).check()
+    await createStoryDialog.getByRole('button', { name: 'Create', exact: true }).click()
+    await page.locator('.chat-header').getByText('Bootstrap Story', { exact: true }).waitFor()
+    assert.equal(gitRemote('ls-tree', '-r', 'refs/heads/main'), '')
+    const bootstrapped = (await store.listStories(user.id)).find(s => s.title === 'Bootstrap Story')
+    assert.ok(bootstrapped?.initializationSha)
+    assert.notEqual(bootstrapped.initializationSha, gitRemote('rev-parse', 'refs/heads/main'))
     await page.goto(base + '/accounts?error=access_denied')
     await page.getByRole('tab', { name: 'Git connections' }).waitFor()
     await page.getByRole('alert').waitFor()

@@ -76,8 +76,12 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
   await connection.shared.close()
   const server = spawn(process.execPath, ['.output/server/index.mjs'], { env: {
     PATH: process.env.PATH, HOME: dir, PORT: String(port), HOST: '127.0.0.1', STUDIO_DATA_DIR: dataDir,
+    DATABASE_URL: '', STUDIO_GIT_CACHE_DIR: dataDir + '-git',
     STUDIO_AUTH_MODE: 'oauth', PI_OFFLINE: '1', BETTER_AUTH_URL: base, BETTER_AUTH_SECRET: config.secret,
     GITHUB_CLIENT_ID: 'test-id', GITHUB_CLIENT_SECRET: 'test-secret', NT_PI_CREDENTIAL_KEY: Buffer.alloc(32, 1).toString('base64'),
+    // Embedded startup can fill absent values from the developer's repo .env.
+    // An explicitly disabled provider must stay disabled in this fixture.
+    GITLAB_CLIENT_ID: '', GITLAB_CLIENT_SECRET: '', GITLAB_GIT_OAUTH_CLIENT_ID: '', GITLAB_GIT_OAUTH_CLIENT_SECRET: '',
     GITHUB_GIT_OAUTH_CLIENT_ID: 'fixture-independent', GITHUB_GIT_OAUTH_CLIENT_SECRET: 'fixture-private-secret',
     NT_GIT_CREDENTIAL_KEY: Buffer.alloc(32, 2).toString('base64'),
   }, stdio: ['ignore', 'pipe', 'pipe'] })
