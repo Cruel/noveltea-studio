@@ -118,3 +118,82 @@ The headless engine accepts optional host adapters without importing application
 - Supply `onEvent(event)` for typed, ephemeral lifecycle notifications. Events carry the owner and Thread IDs; every start/resume/cancel invocation emits a start and settlement event, and node outcomes include interrupted or failed executions. Git snapshot and promotion events carry Story-relative changed paths (relative to the Work unit's committed baseline). Review lenses can complete in parallel. Usage events contain per-Pi-run deltas; wall time is not additive across parallel lenses. Listeners receive detached payloads and their failures do not interrupt the Turn. Events are not durable receipts; use `inspectThread` for authoritative catch-up after reconnecting.
 
 The injected saver integration test covers MemorySaver and SQLite offline, and PostgresSaver when `DATABASE_URL` points to a test database. The latter initializes LangGraph's schema and deletes its uniquely named test Threads after running.
+
+### Fixed-revision efficiency benchmarks (#42)
+
+These opt-in benchmarks use the public StoryEngine, real Pi credentials, Git,
+and the native CLI. They are separate from the full-Story live bake-off. Run
+only this test file (not the entire live suite) for each measurement gate:
+
+```sh
+NT_LIVE_TEST=1 NT_BENCHMARK_PHASE=phase1 \
+  pnpm --filter @noveltea/engine exec tsx --test test/live-efficiency.test.ts
+```
+
+Use `baseline`, `phase1`, `phase2`, or `phase3` for the corresponding
+Studio/skills/CLI revisions. For a clean baseline use Studio `7f97268`,
+skills `7202dc6`, and native CLI `ff3e92ef7` with this test harness copied
+into that checkout (no production changes from subsequent phases).
+The historical full-generation traces are useful context, not interchangeable
+with a new fixed-revision measurement.
+
+The harness runs six independent scenarios:
+
+- Focused collaborative conversation edit, Luna/high, from
+  `d6fb90d5424f325932923dc3cd6d23e0dc7e07e2`.
+- Isolated read-only final Editorial review and any necessary focused repair
+  of *The Missing Eleven*, Sol/medium, from
+  `c3157355b9d88de5164789661b5ab354e607323e`.
+- Initial Baseline discovery (stop at the first Question set) on a reproducible
+  empty Story, for Luna/high and Sol/medium in both Creative modes.
+
+The historical Git objects are not bundled with the Studio code. By default
+the harness searches the local Studio repository storage at
+`~/dev/noveltea-studio/apps/web/.local/studio-git`. On other machines, set
+`NT_BENCHMARK_FOCUSED_REPO` and `NT_BENCHMARK_REVIEW_REPO` to local repositories
+containing the exact commits, or set `NT_BENCHMARK_FIXTURE_ROOT` to a different
+Studio repository store. Missing commits fail explicitly; no substitute
+fixtures are generated. Each run clones the repository into a disposable
+checkout with a fresh branch, checkpoint database and Pi session directory.
+No source refs or working files are changed. The harness never authorizes
+Protected canon changes. For focused edits, it answers any Question sets with
+the same fixed creative direction and delegates the remaining creative details;
+other approval gates remain unapproved.
+
+Set `NOVELTEA_SKILLS_DIR` to the selected installed skills checkout's skills
+directory and `NOVELTEA_BINARY` to the corresponding native executable when
+not using the local defaults. `NT_LIVE_PROVIDER` defaults to `openai-codex`.
+A single scenario can be selected with Node's `--test-name-pattern` before
+the filename (e.g. `--test-name-pattern=discovery`).
+
+JSON scorecards are saved under `.local/efficiency/<phase>/<run-id>/`
+(or `NT_BENCHMARK_DIR`). Keep the same output directory across checkouts.
+Failed scenarios also produce a report. Compare one selected run per phase:
+
+```sh
+pnpm --filter @noveltea/engine exec tsx test/compare-benchmarks.ts \
+  /path/to/efficiency/baseline/RUN_ID \
+  /path/to/efficiency/phase1/RUN_ID \
+  /path/to/efficiency/phase2/RUN_ID \
+  /path/to/efficiency/phase3/RUN_ID
+```
+
+Deltas are against the matching baseline, grouped by scenario, model,
+Creative mode, exact initial commit, prompt and thinking level. Missing runs
+are shown as missing rather than zero. Inspect the passed flag and review
+and validation metadata before interpreting efficiency improvements.
+
+Metric definitions: uncached input includes cache writes (also broken out);
+cached input is cache reads; reasoning is a reported subset of output, with
+the number of calls reporting that breakdown. Peak context is the largest
+reported input context (including cached tokens). Pi transcript model calls
+are cross-checkable against runtime-reported calls; post-control calls are
+assistant responses after a successful control tool result and before the
+next host prompt. CLI errors count nonzero native exit codes and tool errors
+from agent-visible CLI results, with CLI_USAGE separately counted. Cost is
+the sum of Pi's catalog-priced usage components, not a subscription charge.
+Active wall time is the public engine invocation, excluding fixture setup and
+post-run validation. Final quality metadata includes committed diff,
+native validation/readiness, and Editorial verdicts; passing these checks
+does not establish literary quality independently. A final reviewer that
+finds no blocker does not force an unnecessary repair.
