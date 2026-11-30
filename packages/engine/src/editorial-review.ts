@@ -26,7 +26,7 @@ export function createSubmitReviewTool(onReview: (feedback: ReviewFeedback) => v
     parameters: z.toJSONSchema(reviewSchema) as unknown as ToolDefinition["parameters"],
     async execute(_id, args) {
       onReview(reviewSchema.parse(args));
-      return { content: [{ type: "text", text: "Editorial review recorded." }], details: undefined };
+      return { content: [{ type: "text", text: "Editorial review recorded." }], details: undefined, terminate: true };
     },
   };
 }

@@ -255,7 +255,7 @@ export function createAskAuthorTool(
     async execute(_id, args) {
       const prompt = parseAskAuthorPrompt(args);
       await onPrompt(prompt);
-      return { content: [{ type: "text", text: "Question set recorded." }], details: undefined };
+      return { content: [{ type: "text", text: "Question set recorded." }], details: undefined, terminate: true };
     },
   };
 }

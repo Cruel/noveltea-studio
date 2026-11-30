@@ -163,14 +163,14 @@ test("createPiRuntimeProvider reuses persisted writer sessions across revision r
   assert.match(await readFile(join(f.storyRoot, "characters/mara.md"), "utf8"), /snowbound harbor/);
   // Exact delta accounting: must NOT double-count round 1 writer tokens/cost when session is reopened.
   const expectedTokens =
-    (50 + 20) + (10 + 5) +
+    (50 + 20) +
     (100 + 25) + (60 + 15) +
-    (80 + 20) + (10 + 5) +
+    (80 + 20) +
     (120 + 30) + (70 + 10) +
-    (80 + 20) + (10 + 5) +
-    (40 + 10) + (10 + 5);
-  const expectedCost = 0.002 + 0.001 + 0.003 + 0.001 + 0.002 + 0.001 + 0.004 + 0.001 + 0.002 + 0.001 + 0.001 + 0.001;
-  assert.equal(state.usage.calls, 12);
+    (80 + 20) +
+    (40 + 10);
+  const expectedCost = 0.002 + 0.003 + 0.001 + 0.002 + 0.004 + 0.001 + 0.002 + 0.001;
+  assert.equal(state.usage.calls, 8);
   assert.equal(state.usage.tokens, expectedTokens);
   assert.ok(Math.abs(state.usage.costUsd - expectedCost) < 1e-9, `Expected ${expectedCost}, got ${state.usage.costUsd}`);
 });
@@ -251,20 +251,20 @@ test("createPiRuntimeProvider enforces remainingBudget mid-run, handles abort/ca
   });
   t.after(() => budgetEngine.close());
 
-  // Planner uses 2 calls; budget of 3 allows only 1 author call, forcing a mid-session budget pause.
+  // Planner uses 1 call; budget of 2 allows only 1 author call, forcing a mid-session budget pause.
   const paused = await budgetEngine.startTurn({
     ownerId: "tenant-alpha",
     threadId: "thread-budget",
     storyRoot: f.storyRoot,
     objective: "Fix harbor typo",
-    budget: { maxModelCalls: 3 },
+    budget: { maxModelCalls: 2 },
   });
   assert.equal(paused.pendingAuthorPrompt?.kind, "turn_pause");
   if (paused.pendingAuthorPrompt?.kind === "turn_pause") {
     assert.equal(paused.pendingAuthorPrompt.reason, "budget");
     assert.equal(paused.pendingAuthorPrompt.limit, "model_calls");
   }
-  assert.equal(paused.usage.calls, 3);
+  assert.equal(paused.usage.calls, 2);
   assert.ok(seenOwners.length >= 2 && seenOwners.every((id) => id === "tenant-alpha"));
 
   const resumed = await budgetEngine.resumeTurn({
@@ -370,7 +370,7 @@ test("createPiRuntimeProvider enforces remainingBudget mid-run, handles abort/ca
 });
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -390,6 +390,7 @@ import {
   ACTIVE_NOVELTEA_SKILLS,
   StoryEngine,
   createPiRuntimeProvider,
+  createLocalWorkspaceBackend,
   createMixedRoleConfigs,
   type PiRole,
   type PiRoleConfigs,
@@ -860,9 +861,9 @@ test("createPiRuntimeProvider executes a StoryEngine Turn with per-role models, 
   const authorCalls = fake.calls.filter((c) => roleFromTools(c.toolNames) === "author");
   const reviewerCalls = fake.calls.filter((c) => roleFromTools(c.toolNames) === "reviewer");
 
-  assert.ok(plannerCalls.length >= 2);
+  assert.equal(plannerCalls.length, 2);
   assert.equal(authorCalls.length, 3);
-  assert.ok(reviewerCalls.length >= 2);
+  assert.equal(reviewerCalls.length, 1);
 
   // Explicit and default thinking levels are model-independent.
   assert.equal(plannerCalls[0]!.model.id, "gpt-6.2-sol");
@@ -879,11 +880,32 @@ test("createPiRuntimeProvider executes a StoryEngine Turn with per-role models, 
   assert.match(authorCalls[0]!.systemPrompt, /nt-narrative-composition\/references\/guide\.md/);
   assert.match(reviewerCalls[0]!.systemPrompt, /nt-narrative-review\/SKILL\.md/);
 
-  // Usage accounting: 9 total model calls, including recoverable tool error.
-  assert.equal(state.usage.calls, 9);
-  assert.equal(state.usage.tokens, 250 + 50 + 360 + 120 + 140 + 260 + 95 + 180 + 50);
-  assert.ok(Math.abs(state.usage.costUsd - 0.021) < 1e-9, `Expected 0.02 USD, got ${state.usage.costUsd}`);
+  // Usage accounting: 6 total model calls, including recoverable tool error.
+  assert.equal(state.usage.calls, 6);
+  assert.equal(state.usage.tokens, 250 + 360 + 120 + 140 + 260 + 180);
+  assert.ok(Math.abs(state.usage.costUsd - 0.018) < 1e-9, `Expected 0.018 USD, got ${state.usage.costUsd}`);
   assert.ok(state.usage.elapsedMs > 0);
+  const checkpoint = await engine.inspectThread({ ownerId: "owner-1", threadId: "thread-1" });
+  assert.equal(checkpoint?.usage.calls, state.usage.calls);
+  assert.equal(checkpoint?.usage.tokens, state.usage.tokens);
+  assert.equal(checkpoint?.usage.costUsd, state.usage.costUsd);
+
+  // Verify the reviewer session itself ends on the accepted tool result.
+  const paths = (await readdir(f.sessionsDir, { recursive: true })).filter(path => path.endsWith(".jsonl"));
+  const sessions = await Promise.all(paths.map(async path =>
+    (await readFile(join(f.sessionsDir, path), "utf8")).trim().split("\n")
+      .map(line => JSON.parse(line)).filter(entry => entry.type === "message").map(entry => entry.message),
+  ));
+  const reviewMessages = sessions.find(messages =>
+    messages.some(message => message.role === "toolResult" && message.toolName === "submit_review"),
+  );
+  assert.ok(reviewMessages);
+  const reviewAssistants = reviewMessages.filter(message => message.role === "assistant");
+  assert.equal(reviewAssistants.length, 1);
+  assert.equal(reviewAssistants[0].stopReason, "toolUse");
+  assert.equal(reviewMessages.at(-1).role, "toolResult");
+  assert.equal(reviewMessages.at(-1).toolName, "submit_review");
+  assert.equal(reviewMessages.at(-1).isError, false);
 });
 
 test("createPiRuntimeProvider registers tracing extensions and reports unknown model or missing auth cleanly", async (t) => {
@@ -1149,4 +1171,108 @@ test("suppressed ambient Pi credentials permit explicitly supplied owner credent
   await assert.rejects(engine.startTurn({ ownerId: "owner-other", threadId: "thread-other", storyRoot: second.storyRoot, objective: "Check Story" }),
     /cannot be shared between owners/);
   assert.equal(fake.calls.length, before, "No provider call for a different owner");
+});
+
+test("planner retries invalid controls, retrieves metrics only on demand, and settles a mixed batch exactly once", async (t) => {
+  const f = await createFixture(t);
+  const model = makeModel("openai-codex", "gpt-6.2-sol");
+  const nativeCalls: string[] = [];
+  const question = { questions: [{ id: "setting", prompt: "Where should the Story take place?", options: [], allowFreeText: true, allowDelegation: true }], allowDelegateRemaining: true };
+  const fake = createFakeModelRuntime([model], (call, index): ScriptedTurn => {
+    assert.equal(roleFromTools(call.toolNames), "planner");
+    if (index === 0) {
+      assert.deepEqual(nativeCalls, ["validate --summary --readiness"]);
+      const prompt = JSON.stringify(call.context.messages.find(m => m.role === "user")?.content);
+      assert.match(prompt, /Readiness:/);
+      assert.doesNotMatch(prompt, /Metrics:|contentFootprint/);
+      assert.match(prompt, /metrics --summary/);
+      return { toolCalls: [{ name: "dispatch_units", arguments: { units: [] } }] };
+    }
+    if (index === 1) {
+      const rejected = call.context.messages.at(-1);
+      assert.equal(rejected?.role, "toolResult");
+      assert.equal(rejected.isError, true);
+      return { toolCalls: [{ name: "noveltea_narrative", arguments: { subcommand: "metrics", args: ["--summary"] } }] };
+    }
+    if (index === 2) {
+      const metrics = call.context.messages.at(-1);
+      assert.equal(metrics?.role, "toolResult");
+      assert.equal(metrics.isError, false);
+      assert.match(JSON.stringify(metrics.content), /contentFootprint/);
+      return { toolCalls: [
+        { name: "read", arguments: { path: "characters/mara.md" } },
+        { name: "ask_author", arguments: question },
+        { name: "complete_turn", arguments: {} },
+        { name: "read", arguments: { path: "missing.md" } },
+        { name: "read", arguments: {} },
+      ] };
+    }
+    assert.fail("Accepted mixed control batch must not trigger a follow-up model call");
+  });
+  const engine = new StoryEngine({
+    ...f,
+    runtime: createPiRuntimeProvider({ modelRuntime: fake.runtime, sessionsDir: f.sessionsDir }),
+    roles: { planner: { model: model.provider + "/" + model.id } },
+    tracing: { enabled: false },
+    workspaceBackendFactory: async context => {
+      const backend = await createLocalWorkspaceBackend(context);
+      return { ...backend, async novelteaNarrative(request, options) {
+        nativeCalls.push([request.subcommand, ...request.args ?? []].join(" "));
+        return backend.novelteaNarrative(request, options);
+      } };
+    },
+  });
+  t.after(() => engine.close());
+  const key = { ownerId: "owner-mixed-control", threadId: "thread-mixed-control" };
+  const state = await engine.startTurn({ ...key, storyRoot: f.storyRoot, objective: "Clarify setting" });
+  assert.equal(state.pendingAuthorPrompt?.kind, "question_set");
+  assert.equal(state.usage.calls, 3);
+  assert.equal(state.usage.tokens, 375);
+  assert.equal(state.usage.costUsd, 0.006);
+  assert.deepEqual(nativeCalls, ["validate --summary --readiness", "metrics --summary"]);
+  const checkpoint = await engine.inspectThread(key);
+  assert.deepEqual(checkpoint?.pendingAuthorPrompt, state.pendingAuthorPrompt);
+  assert.equal(checkpoint?.usage.calls, 3);
+
+  const paths = (await readdir(f.sessionsDir, { recursive: true })).filter(path => path.endsWith(".jsonl"));
+  assert.equal(paths.length, 1);
+  const entries = (await readFile(join(f.sessionsDir, paths[0]!), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  const messages = entries.filter(entry => entry.type === "message").map(entry => entry.message);
+  assert.equal(messages.filter(message => message.role === "assistant").length, 3);
+  assert.equal(messages.filter(message => message.role === "assistant").at(-1).stopReason, "toolUse");
+  const results = messages.filter(message => message.role === "toolResult").slice(-5);
+  assert.deepEqual(results.map(result => [result.toolName, result.isError]), [
+    ["read", false], ["ask_author", false], ["complete_turn", true], ["read", true], ["read", true],
+  ]);
+  assert.match(JSON.stringify(results[0].content), /Mara watches the harbr/);
+  assert.match(JSON.stringify(results[2].content), /already been recorded/);
+});
+
+test("an accepted author question prevents later same-batch Story mutations", async t => {
+  const f = await createFixture(t);
+  const model = makeModel("openai-codex", "gpt-6.2-sol");
+  const fake = createFakeModelRuntime([model], (call, index): ScriptedTurn => {
+    if (index === 0) return { toolCalls: [{ name: "dispatch_units", arguments: {
+      units: [{ objective: "Clarify setting", skills: ["nt-catalog"], review: "trivial" }],
+    } }] };
+    assert.equal(index, 1, "No post-control inference");
+    assert.equal(roleFromTools(call.toolNames), "author");
+    return { toolCalls: [
+      { name: "ask_author", arguments: { questions: [{ id: "setting", prompt: "Where should this take place?", options: [], allowFreeText: true, allowDelegation: true }], allowDelegateRemaining: true } },
+      { name: "edit", arguments: { path: "characters/mara.md", oldText: "harbr", newText: "harbor" } },
+    ] };
+  });
+  const engine = new StoryEngine({
+    ...f,
+    runtime: createPiRuntimeProvider({ modelRuntime: fake.runtime, sessionsDir: f.sessionsDir }),
+    roles: { planner: { model: model.provider + "/" + model.id }, author: { model: model.provider + "/" + model.id } },
+    tracing: { enabled: false },
+  });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({ ownerId: "owner-author-batch", threadId: "thread-author-batch", storyRoot: f.storyRoot, objective: "Clarify setting" });
+  assert.equal(state.pendingAuthorPrompt?.kind, "question_set");
+  assert.equal(state.usage.calls, 2);
+  assert.equal(state.draftSha, null);
+  assert.match(await readFile(join(f.storyRoot, "characters/mara.md"), "utf8"), /harbr/);
+  assert.equal(f.git("status", "--porcelain"), "");
 });

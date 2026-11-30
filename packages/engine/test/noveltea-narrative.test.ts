@@ -202,7 +202,7 @@ test("runNovelteaNarrative truncates oversized full JSON responses with a compac
     assert.equal(res.exitCode, 0);
     assert.equal(res.truncated, true);
     assert.match(res.stdout, /--summary/);
-    assert.match(res.stdout, /--position/);
+    assert.doesNotMatch(res.stdout, /--position/);
     assert.ok(Buffer.byteLength(res.stdout, "utf8") <= 1024);
     assert.ok(Buffer.byteLength(res.output, "utf8") <= 1024);
   });
@@ -248,5 +248,27 @@ test("native validation ignores inherited Git repository overrides", async () =>
       // Restore before the fixture cleanup and before another test starts.
       for (const [name, value] of previous) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
     }
+  });
+});
+
+test("truncated narrative output suggests only flags supported by the invoked subcommand", async () => {
+  await withTempStoryRepo(async ({ storyRoot }) => {
+    for (const [subcommand, args, expected, forbidden] of [
+      ["validate", [], /--summary/, /--position/],
+      ["readiness", [], /--summary/, /--position/],
+      ["context", ["--kind", "review"], /--id.*--position/, /--summary/],
+      ["metrics", [], /--summary/, /--position/],
+      ["help", [], /output truncated/, /re-run with --summary|re-run with --position/],
+    ] as const) {
+      const res = await runNovelteaNarrative({ subcommand, args }, { storyRoot, maxOutputBytes: 512 });
+      assert.equal(res.exitCode, 0, res.output);
+      assert.equal(res.truncated, true, subcommand);
+      const notice = res.output.slice(res.output.lastIndexOf("... [output truncated"));
+      assert.match(notice, expected);
+      assert.doesNotMatch(notice, forbidden);
+    }
+    const compact = await runNovelteaNarrative({ subcommand: "metrics", args: ["--summary"] }, { storyRoot });
+    assert.equal(compact.exitCode, 0, compact.output);
+    assert.equal(JSON.parse(compact.stdout).success, true);
   });
 });

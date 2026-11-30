@@ -1,7 +1,7 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 import { formatGitStatusEntries } from "./git-status-format.js";
-import { NOVELTEA_NARRATIVE_SUBCOMMANDS } from "./noveltea-narrative.js";
+import { NARRATIVE_FLAG_GUIDE, NOVELTEA_NARRATIVE_SUBCOMMANDS } from "./noveltea-narrative.js";
 import type { WorkspaceToolBackend } from "./workspace-backend.js";
 
 export type PiWorkspaceToolProfile = "writer" | "read-only";
@@ -333,7 +333,9 @@ function createNovelteaNarrativeTool(backend: WorkspaceToolBackend): ToolDefinit
     name: "noveltea_narrative",
     label: "NovelTea Narrative CLI",
     description:
-      "Run the native `noveltea narrative` CLI against the host-pinned Story root (`validate`, `readiness`, `context`, `metrics`, or `help`) with flexible CLI flags.",
+      "Run the native `noveltea narrative` CLI against the host-pinned Story root. Supported arguments by subcommand: " +
+      Object.entries(NARRATIVE_FLAG_GUIDE).map(([name, flags]) => `${name}: ${flags}`).join("; ") +
+      ". Use --help (-h) for native subcommand help. Host supplies --json and --no-daemon; --project, --test-report and coverage are unavailable.",
     parameters: objectSchema(
       {
         subcommand: {
@@ -345,7 +347,7 @@ function createNovelteaNarrativeTool(backend: WorkspaceToolBackend): ToolDefinit
           type: "array",
           items: { type: "string" },
           description:
-            "Optional CLI flags (e.g., ['--summary', '--readiness', '--milestone', 'milestone.foo']). Host pins <catalog-root> automatically.",
+            "Arguments for the selected subcommand only (see tool description). Host pins <catalog-root> automatically.",
         },
       },
       ["subcommand"],

@@ -52,7 +52,7 @@ function leadTools(choose: (decision: LeadDecision) => void, hasDraft: boolean):
       parameters: z.toJSONSchema(schema) as unknown as ToolDefinition["parameters"],
       async execute(_id, args) {
         choose(toDecision(schema.parse(args)));
-        return { content: [{ type: "text", text: "Decision recorded." }], details: undefined };
+        return { content: [{ type: "text", text: "Decision recorded." }], details: undefined, terminate: true };
       },
     };
   }
@@ -100,10 +100,7 @@ export function createTurnNodes(
     steering: readonly string[], steeringAccess: SteeringAccess): Promise<Partial<TurnState> | undefined> {
     const { worktree } = await openReconciledWorktree(state, state.draftSha ?? state.commitSha, context);
     const { workspace, inventory } = await piWorkspace(state, "planner");
-    const [readiness, metrics] = await Promise.all([
-      narrative(workspace, context, { subcommand: "validate", args: ["--summary", "--readiness"] }),
-      narrative(workspace, context, { subcommand: "metrics" }),
-    ]);
+    const readiness = await narrative(workspace, context, { subcommand: "validate", args: ["--summary", "--readiness"] });
     const storyHasFoundation = state.storyHasFoundation ||
       (!state.draftSha && inspectValidationSummary(readiness.stdout).hasCreativeDirection);
     const skills = (["nt-story-orchestrate", "nt-story-discovery", "nt-catalog"] as const)
@@ -124,7 +121,7 @@ export function createTurnNodes(
         `Objective: ${state.objective}\nMode: ${state.mode}\nStory has Foundation: ${storyHasFoundation}\nFoundation approval required: ${!storyHasFoundation && state.requireFoundationApproval}\n` +
         `Plan: ${JSON.stringify(state.plan)}${stagedContext}${lastValidation}${formatAuthorContext(state.authorResponses)}` +
         (steering.length ? `\nSteering for the remaining Work units: ${JSON.stringify(steering)}` : "") +
-        `\nReadiness: ${readiness.output}\nMetrics: ${metrics.output}`,
+        `\nReadiness: ${readiness.output}\nFor pacing, duration or content footprint, call noveltea_narrative metrics --summary (or full metrics when route details are needed).`,
     });
     if (!completed) return;
     const decision = decisions[0];

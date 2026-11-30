@@ -128,12 +128,11 @@ function buildRoleSystemAddendum(
 
   if (role === "planner") {
     lines.push(
-      "Role: Lead Story planner (read-only). Inspect current Story readiness/metrics and call exactly ONE control tool: ask_author, dispatch_units, or complete_turn.",
+      "Role: Lead Story planner (read-only). Inspect current Story readiness, retrieve metrics on demand when relevant, and call exactly ONE control tool: ask_author, dispatch_units, or complete_turn.",
       "Prefer one cohesive Work unit for focused edits on an existing Story; split only when the scope or dependencies justify it. For full-Story development, dispatch bounded Milestone-sized Work units, adapting the plan to readiness and dependencies.",
       "Keep each dispatched Work unit cohesive and bounded. For final holistic review when no edits are needed and no draft is staged, dispatch review: final with reviewOnly: true; the host will run three read-only lenses and invoke a writer only if they find blockers. Include skills appropriate for potential repairs.",
       "When Mode is autonomous and Foundation approval required is false, do NOT call ask_author unless genuinely blocked; make creative decisions yourself and dispatch bounded Work units directly.",
       "Note that noveltea CLI always reports wholeStoryMinima.design.review as 'unverified' because Editorial review is performed by the host's independent_review node; once a Work unit with review: 'final' has status: 'committed' in Plan and no new Steering arrived, call complete_turn immediately instead of dispatching another final review unit.",
-      "After calling ask_author, dispatch_units, or complete_turn once and receiving confirmation, stop immediately and reply briefly without calling any other control tools.",
     );
   } else if (role === "author") {
     lines.push(
@@ -145,7 +144,7 @@ function buildRoleSystemAddendum(
   } else {
     lines.push(
       "Role: Independent reviewer (read-only). Follow the review criteria in the request and record one successful submission using the provided reporting tool specified there.",
-      "If the tool rejects the submission, correct the arguments and retry. After the tool confirms submission, stop immediately and reply briefly.",
+      "If the tool rejects the submission, correct the arguments and retry.",
     );
   }
 
@@ -508,7 +507,25 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
       });
       await loader.reload();
 
-      const customTools = [...request.tools];
+      // A control decision is authoritative only after the tool and its host guard
+      // succeed. Serialize mixed batches so the first accepted decision wins and
+      // no Story mutation can run after an accepted author question.
+      let acceptedControl = false;
+      const controlNames = new Set(["ask_author", "dispatch_units", "complete_turn", "submit_review"]);
+      const mutationNames = new Set(["write", "edit", "move", "delete"]);
+      const customTools = request.tools.map((tool) => {
+        if (!controlNames.has(tool.name)) return tool;
+        return {
+          ...tool,
+          executionMode: "sequential" as const,
+          async execute(...args: Parameters<typeof tool.execute>) {
+            if (acceptedControl) throw new Error("A control decision has already been recorded.");
+            const result = await tool.execute(...args);
+            if (result.terminate === true && !result.isError) acceptedControl = true;
+            return result;
+          },
+        };
+      });
       const { session } = await createAgentSession({
         modelRuntime: wrappedRuntime,
         model,
@@ -522,6 +539,25 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
         tools: customTools.map((tool) => tool.name),
         customTools,
       });
+
+      const beforeToolCall = session.agent.beforeToolCall;
+      session.agent.beforeToolCall = async (call, signal) => {
+        const blocked = await beforeToolCall?.(call, signal);
+        if (blocked?.block) return blocked;
+        if (acceptedControl && (controlNames.has(call.toolCall.name) || mutationNames.has(call.toolCall.name))) {
+          return { block: true, reason: "A control decision has already been recorded." };
+        }
+        return blocked;
+      };
+
+      // Pi's terminate flag stops only batches where every result opts in.
+      // Finish a mixed batch after all results (including errors) are persisted,
+      // preserving the SDK's session bookkeeping and boundary extensions.
+      const finishTurn = session.agent.finishTurn;
+      session.agent.finishTurn = async (turn, signal) => {
+        const decision = await finishTurn?.(turn, signal);
+        return acceptedControl ? { action: "end" } : decision ?? undefined;
+      };
 
       // Apply explicit model & thinking level even when reopening a persisted session.
       if (session.model?.provider !== model.provider || session.model?.id !== model.id) {

@@ -184,6 +184,19 @@ test("Pi writer and read-only tools execute file, git, skill-read, attachedSourc
     });
     assert.match(narrativeText, /"success":true/);
 
+    const narrativeDescription = readOnlyTools.find(tool => tool.name === "noveltea_narrative")!.description;
+    assert.match(narrativeDescription, /validate:.*--base.*--summary.*--position.*--readiness/);
+    assert.match(narrativeDescription, /readiness:.*--stage.*--view.*--milestone.*--summary\]; context:/);
+    const contextFlags = narrativeDescription.split("; context:")[1]!.split("; metrics:")[0]!;
+    assert.match(contextFlags, /--kind.*--id.*--position.*--scope/);
+    assert.doesNotMatch(contextFlags, /--summary/);
+    assert.match(narrativeDescription, /metrics: \[--summary\]/);
+    const metricsText = await executeTool(readOnlyTools, "noveltea_narrative", {
+      subcommand: "metrics",
+      args: ["--summary"],
+    });
+    assert.equal(JSON.parse(metricsText).success, true);
+
     // Oversized stderr from noveltea_narrative is bounded in the Pi tool output too
     const noisyBinary = join(storyRoot, "..", "noisy-cli.mjs");
     await writeFile(
