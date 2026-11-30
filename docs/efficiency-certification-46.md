@@ -78,7 +78,6 @@ All historical replays completed. Additional scorecards (same columns as above, 
 
 | Phase / Studio | Scenario | Model / mode | Result | Uncached | Cached | Output | Reasoning | Calls | Post-control | CLI errors | Peak context | Active s | Est. USD |
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-
 | baseline | final-review | gpt-6.2-sol / autonomous | pass | 187,000 | 619,008 | 10,196 | 1,746 | 29 | 5 | 0 | 44,914 | 109.4 | 0.537861 |
 | baseline | focused | gpt-6-luna / collaborative | pass | 367,127 | 1,066,880 | 27,170 | 13,393 | 100 | 13 | 3 | 47,397 | 835.2 | 0.060966 |
 | baseline | discovery | gpt-6-luna / autonomous | pass | 4,626 | 3,968 | 491 | 65 | 2 | 1 | 0 | 4,540 | 10.3 | 0.000748 |
