@@ -35,6 +35,22 @@ export const unitSchema = z.object({
     stage: z.enum(["foundation", "architecture", "interactive", "composition", "review"]),
   }).optional(),
 });
+/** Cursor of the last planner decision acknowledged by LangGraph. */
+export interface PlannerContext {
+  fingerprint: string;
+  boundaryId: string;
+  authorResponseCount: number;
+  committedCount: number;
+  commitSha: string;
+  draftSha: string | null;
+  feedbackFingerprint: string;
+}
+
+export const plannerReset = {
+  plannerSessionId: null,
+  plannerContext: null,
+};
+
 export const workUnitReset = {
   writerSessionId: null,
   validationRetryCount: 0,
@@ -76,6 +92,8 @@ export const Turn = Annotation.Root({
   pendingAuthorPrompt: Annotation<AuthorPrompt | TurnPausePrompt | null>(),
   authorResponses: Annotation<AuthorExchange[]>(),
   reviewerFeedback: Annotation<ReviewFeedback[]>(),
+  plannerSessionId: Annotation<string | null>(),
+  plannerContext: Annotation<PlannerContext | null>(),
   writerSessionId: Annotation<string | null>(),
   validationRetryCount: Annotation<number>(),
   validationFeedback: Annotation<ValidationFeedback | null>(),

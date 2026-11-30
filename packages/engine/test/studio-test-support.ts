@@ -87,6 +87,8 @@ export async function forkStudioCheckpoint(input: {
         branchRef: forked.branchRef,
         draftRefs: forked.draftRefs,
         writerSessionId: null,
+        plannerSessionId: null,
+        plannerContext: null,
         rescueRef: null,
       },
       resume: input.resume,

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename } from "node:fs/promises";
-import { join, relative, resolve, sep } from "node:path";
+import { mkdir, readdir, rename } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import {
   createAssistantMessageEventStream,
   type Api,
@@ -20,8 +20,8 @@ import {
   SettingsManager,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
-import type { PiRole, PiRunRequest, PiRunResult, PiRuntimeProvider } from "./pi-runtime.js";
-import type { InstalledSkill } from "./skills.js";
+import type { PiRunRequest, PiRunResult, PiRuntimeProvider } from "./pi-runtime.js";
+import { buildRoleSystemAddendum } from "./pi-methodology.js";
 import { exhaustedLimit, remainingBudget, type BudgetLimit, type TurnUsage } from "./turn-budget.js";
 
 export type PiThinkingLevel = ThinkingLevel | "off";
@@ -81,56 +81,6 @@ function safePathSegment(value: string): string {
   const clean = value.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48) || "default";
   const hash = createHash("sha256").update(value).digest("hex").slice(0, 12);
   return `${clean}-${hash}`;
-}
-
-async function buildRoleSystemAddendum(
-  role: PiRole,
-  skills: readonly InstalledSkill[],
-): Promise<string> {
-  const lines: string[] = [
-    "You are operating inside NovelTea Studio's confined authoring workspace.",
-    "Use ONLY the provided typed workspace tools, noveltea_narrative, and control tools. There is no shell or bash tool.",
-    "All Story paths are relative to /story (do not prefix paths with /story/ when calling file tools).",
-  ];
-
-  if (role === "planner") {
-    lines.push(
-      "Role: Lead Story planner (read-only). Inspect current Story readiness, retrieve metrics on demand when relevant, and call exactly ONE control tool: ask_author, dispatch_units, or complete_turn.",
-      "Prefer one cohesive Work unit for focused edits on an existing Story; split only when the scope or dependencies justify it. For full-Story development, dispatch bounded Milestone-sized Work units, adapting the plan to readiness and dependencies.",
-      "Keep each dispatched Work unit cohesive and bounded. For final holistic review when no edits are needed and no draft is staged, dispatch review: final with reviewOnly: true; the host will run three read-only lenses and invoke a writer only if they find blockers. Include skills appropriate for potential repairs.",
-      "In either Creative mode, for an underspecified new Story, use Baseline discovery to ask concise questions unless the author explicitly delegated those creative decisions. Autonomous mode governs subsequent execution, not consent. If the Story already has Foundation or the author explicitly delegated discovery, autonomous mode should ask only when genuinely blocked; otherwise dispatch bounded Work units directly.",
-      "Note that noveltea CLI always reports wholeStoryMinima.design.review as 'unverified' because Editorial review is performed by the host's independent_review node; once a Work unit with review: 'final' has status: 'committed' in Plan and no new Steering arrived, call complete_turn immediately instead of dispatching another final review unit.",
-    );
-  } else if (role === "author") {
-    lines.push(
-      "Role: Story author. Author canonical Markdown records directly inside /story using write/edit/move/delete and validate with noveltea_narrative before finishing.",
-      "You may freely create or edit unapproved draft records across domains to keep the Story coherent, but never silently alter authority: user-protected decisions unless the author explicitly approved them.",
-      "Story file paths passed to read/write/edit/move/delete are relative to /story (e.g. 'creative-direction/main.md', 'characters/ada.md'). Always validate your staged edits with noveltea_narrative validate --summary --readiness before ending your turn.",
-      "Tool contract: ONLY call ask_author if you have made ZERO file writes/edits in this turn and are genuinely blocked on author direction. NEVER call ask_author after creating, editing, moving, or deleting any file—finish your turn cleanly so the host's validation and approval gates (Foundation approval, Protected canon approval) inspect your staged draft automatically.",
-    );
-  } else {
-    lines.push(
-      "Role: Independent reviewer (read-only). Follow the review criteria in the request and record one successful submission using the provided reporting tool specified there.",
-      "If the tool rejects the submission, correct the arguments and retry.",
-    );
-  }
-
-  const selected = [...new Map(skills.map(skill => [skill.name, skill])).values()]
-    .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
-  if (selected.length > 0) {
-    lines.push("", "Task-selected skill methodology (already loaded; do not re-read the primary skill files).");
-    for (const skill of selected) {
-      lines.push("", `--- BEGIN ${skill.name} ---`, await readFile(skill.skillFile, "utf8"), `--- END ${skill.name} ---`);
-    }
-    lines.push("", "On-demand skill references (use the exact logical paths with read; relative references in a skill are relative to that skill):");
-    for (const skill of selected) {
-      for (const refPath of [...skill.referenceFiles].sort()) {
-        lines.push(`- skill://${skill.name}/${relative(skill.rootDir, refPath).split(sep).join("/")}`);
-      }
-    }
-  }
-
-  return lines.join("\n");
 }
 
 function emptyUsageRecord() {
@@ -399,7 +349,7 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
       );
       await mkdir(threadSessionDir, { recursive: true });
 
-      const systemAddendum = await buildRoleSystemAddendum(request.role, request.skills);
+      const systemAddendum = request.plannerBoundary?.systemAddendum ?? await buildRoleSystemAddendum(request.role, request.skills);
       const fingerprint = createHash("sha256").update(systemAddendum).digest("hex");
       const fingerprintType = "noveltea-skill-fingerprint";
       const logicalSessionDir = join(threadSessionDir, safePathSegment(request.sessionId));
@@ -410,6 +360,20 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
       let sessionManager = existingSessionPath
         ? SessionManager.open(existingSessionPath, threadSessionDir, logicalSessionDir)
         : undefined;
+      const plannerAnchor = request.plannerBoundary?.previousId;
+      const boundaryType = "noveltea-planner-boundary";
+      if (plannerAnchor) {
+        // A crash may have appended an unacknowledged planning attempt. Only
+        // the branch ending at the graph's last acknowledged decision is safe.
+        const anchor = sessionManager?.getEntries().find(entry =>
+          entry.type === "custom" && entry.customType === boundaryType && entry.data === plannerAnchor);
+        if (!anchor || !sessionManager) throw new Error("Checkpointed planner transcript anchor is missing.");
+        sessionManager.branch(anchor.id);
+        if (!sessionManager.getBranch().some(entry =>
+          entry.type === "custom" && entry.customType === fingerprintType && entry.data === fingerprint)) {
+          throw new Error("Checkpointed planner transcript methodology does not match.");
+        }
+      }
       if (sessionManager && !sessionManager.getEntries().some(entry =>
         entry.type === "custom" && entry.customType === fingerprintType && entry.data === fingerprint)) {
         // Archive the original JSONL so benchmark and diagnostic readers still see its usage.
@@ -608,6 +572,9 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
         );
       }
 
+      if (request.plannerBoundary && acceptedControl) {
+        sessionManager.appendCustomEntry(boundaryType, request.plannerBoundary.id);
+      }
       return resultUsage;
     },
   };

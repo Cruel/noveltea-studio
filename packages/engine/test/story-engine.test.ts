@@ -944,7 +944,7 @@ test("one focused Work unit can add a draft Character, Event, and Authored Conte
   }
 });
 
-test("successive Work units replan against their checkpoints and receive fresh Pi sessions", async (t) => {
+test("successive Work units replan against their checkpoints and receive fresh writer sessions", async (t) => {
   const f = await fixture(t);
   const writerSessions: string[] = [];
   const runtime = scripted(async (request) => {
@@ -2034,6 +2034,7 @@ test("requestPause during writing stages the draft and resumes at the next node 
   const resumed = await reopened.resumeTurn(turn);
   assert.equal(resumed.pendingAuthorPrompt, null);
   assert.equal(resumed.commitSha, paused.draftSha);
+  assert.equal(resumed.plannerSessionId, paused.plannerSessionId);
   assert.equal(resumed.draftSha, null);
   assert.equal(f.git("status", "--porcelain"), "");
 });
@@ -2373,6 +2374,7 @@ test("rewinding to an earlier mid-review checkpoint reconciles HEAD and worktree
 
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
   assert.notEqual(rewoundState.commitSha, completed.commitSha);
+  assert.notEqual(rewoundState.plannerSessionId, completed.plannerSessionId);
   assert.match(f.git("show", `${rewoundState.commitSha}:characters/mara.md`), /western pier/);
   assert.match(rewoundState.rescueRef ?? "", new RegExp(`^refs/noveltea/rescue/${turn.threadId}/`));
   assert.equal(f.git("rev-parse", `${rewoundState.rescueRef}^`), completed.commitSha);
@@ -2705,6 +2707,7 @@ test("resumeTurn rewinds cleanly to a superseded await_author checkpoint with an
     complete,
     async (request) => {
       assert.equal(request.role, "planner");
+      assert.match(request.prompt, /Objective: Fix the harbor typo/);
       assert.match(request.prompt, /foghorn/);
       assert.doesNotMatch(request.prompt, /lantern/);
       await dispatch("Edit with foghorn", undefined, "trivial")(request);
@@ -2741,6 +2744,7 @@ test("resumeTurn rewinds cleanly to a superseded await_author checkpoint with an
   });
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
   assert.notEqual(rewound.commitSha, firstCompleted.commitSha);
+  assert.notEqual(rewound.plannerSessionId, firstCompleted.plannerSessionId);
   const finalMara = f.git("show", `${rewound.commitSha}:characters/mara.md`);
   assert.match(finalMara, /harbor by foghorn/);
   assert.doesNotMatch(finalMara, /lantern/);
@@ -3123,12 +3127,17 @@ test("custom async Steering store requeues a failed planner and delivers across 
   await writeFile(path, "[]");
   const { store, read: readEntries } = fileSteeringStore(path, turn);
   const message = "Keep the harbor quiet.";
+  let plannerId = "";
   const engine: StoryEngine<typeof store> = new StoryEngine({ ...f, roles, steeringStore: store,
-    runtime: scripted(dispatch(turn.objective), async (request) => {
+    runtime: scripted(async request => {
+      plannerId = request.sessionId;
+      await dispatch(turn.objective)(request);
+    }, async (request) => {
       const entry = await engine.queueSteering({ ...turn, message });
       assert.equal(entry.status, "pending");
       await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
     }, async (request) => {
+      assert.equal(request.sessionId, plannerId);
       assert.match(request.prompt, /Keep the harbor quiet/);
       assert.equal((await readEntries())[0]?.status, "delivered");
       throw new Error("Planner interrupted");
@@ -3140,6 +3149,7 @@ test("custom async Steering store requeues a failed planner and delivers across 
   } finally { engine.close(); }
   const reopened = new StoryEngine({ ...f, roles, steeringStore: fileSteeringStore(path, turn).store,
     runtime: scripted(async (request) => {
+      assert.equal(request.sessionId, plannerId);
       assert.match(request.prompt, /Keep the harbor quiet/);
       await complete(request);
     }),
@@ -3381,3 +3391,183 @@ for (const outcome of ["success", "error", "abort"] as const) {
     if (outcome === "success") assert.match(f.git("show", "HEAD:characters/mara.md"), /harbor/);
   });
 }
+
+test("planner retains one session across Work units, delivering only new author exchanges and progress", async (t) => {
+  const f = await fixture(t);
+  let plannerId = "";
+  const runtime = scripted(
+    async request => {
+      plannerId = request.sessionId;
+      assert.match(request.prompt, /Objective: Fix the harbor typo/);
+      await tool(request, "ask_author", { questions: [{ id: "q", prompt: "Which name?", allowFreeText: true }] });
+    },
+    async request => {
+      assert.equal(request.sessionId, plannerId);
+      assert.match(request.prompt, /Galewatch/);
+      await tool(request, "dispatch_units", { units: [
+        { objective: "Correct spelling", skills: ["nt-catalog"], review: "trivial" },
+        { objective: "Unchanged future plan sentinel", skills: ["nt-catalog"], review: "trivial" },
+      ] });
+    },
+    async request => {
+      assert.notEqual(request.sessionId, plannerId);
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
+    },
+    async request => {
+      assert.equal(request.sessionId, plannerId);
+      assert.match(request.prompt, /Correct spelling/);
+      assert.match(request.prompt, /characters\/mara\.md/);
+      assert.doesNotMatch(request.prompt, /Galewatch|Unchanged future plan sentinel|Objective: Fix the harbor typo/);
+      await dispatch("Finish the name")(request);
+    },
+    async request => {
+      await tool(request, "edit", { path: "characters/mara.md", oldText: "harbor", newText: "Galewatch" });
+    },
+    async request => {
+      assert.equal(request.sessionId, plannerId);
+      assert.match(request.prompt, /Finish the name/);
+      assert.doesNotMatch(request.prompt, /Correct spelling|Galewatch/);
+      await complete(request);
+    },
+  );
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(paused.plannerSessionId, plannerId);
+  engine.close();
+  const reopened = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => reopened.close());
+  const done = await reopened.resumeTurn({ ...turn, response: { kind: "question_set", answers: [{ kind: "free_text", questionId: "q", text: "Galewatch" }] } });
+  assert.equal(done.plannerSessionId, plannerId);
+  assert.equal(done.plan.length, 2);
+});
+
+test("Thread forks and new Turns start a fresh planner with full context, leaving the source session intact", async (t) => {
+  const f = await fixture(t);
+  let sourceSession = "";
+  let forkSession = "";
+  const runtime = scripted(
+    async request => {
+      sourceSession = request.sessionId;
+      await tool(request, "ask_author", { questions: [{ id: "name", prompt: "Which name?", allowFreeText: true }] });
+    },
+    async request => {
+      assert.notEqual(request.sessionId, sourceSession);
+      forkSession = request.sessionId;
+      assert.match(request.prompt, /Objective: Fix the harbor typo/);
+      assert.match(request.prompt, /Fork name/);
+      await complete(request);
+    },
+    async request => {
+      assert.equal(request.sessionId, sourceSession);
+      assert.match(request.prompt, /Source name/);
+      assert.doesNotMatch(request.prompt, /Fork name|Objective: Fix the harbor typo/);
+      await complete(request);
+    },
+    async request => {
+      assert.notEqual(request.sessionId, sourceSession);
+      assert.notEqual(request.sessionId, forkSession);
+      assert.match(request.prompt, /Objective: New Turn objective/);
+      assert.doesNotMatch(request.prompt, /Source name|Fork name/);
+      await complete(request);
+    },
+  );
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  const fork = await engine.forkThread({
+    ownerId: turn.ownerId, sourceThreadId: turn.threadId, targetThreadId: "planner-fork",
+    targetStoryRoot: join(dirname(f.storyRoot), "planner-fork"),
+  });
+  const forkState = await engine.graph.getState({ configurable: { thread_id: JSON.stringify([turn.ownerId, fork.threadId]) } });
+  assert.equal(forkState.values.plannerSessionId, null);
+  assert.equal(forkState.values.plannerContext, null);
+  const answer = (text: string): QuestionSetResponseInput => ({
+    kind: "question_set", answers: [{ kind: "free_text", questionId: "name", text }],
+  });
+  const forkDone = await engine.resumeTurn({ ownerId: turn.ownerId, threadId: fork.threadId, response: answer("Fork name") });
+  assert.equal(forkDone.plannerSessionId, forkSession);
+  const sourceDone = await engine.resumeTurn({ ...turn, response: answer("Source name") });
+  assert.equal(sourceDone.plannerSessionId, paused.plannerSessionId);
+  const next = await engine.startTurn({ ...turn, objective: "New Turn objective", storyRoot: f.storyRoot });
+  assert.notEqual(next.plannerSessionId, paused.plannerSessionId);
+});
+
+test("changing selected planner methodology invalidates the warm session and reconstructs the full Turn context", async (t) => {
+  const f = await fixture(t);
+  const ask = (id: string) => (request: PiRunRequest) => tool(request, "ask_author", {
+    questions: [{ id, prompt: "What should happen?", allowFreeText: true }],
+  });
+  const answer = (id: string, text: string): QuestionSetResponseInput => ({
+    kind: "question_set", answers: [{ kind: "free_text", questionId: id, text }],
+  });
+  let initialSession = "";
+  const runtime = scripted(
+    async request => { initialSession = request.sessionId; await ask("first")(request); },
+    async request => {
+      assert.equal(request.sessionId, initialSession);
+      assert.match(request.prompt, /First answer/);
+      await ask("second")(request);
+    },
+    async request => {
+      assert.notEqual(request.sessionId, initialSession);
+      assert.match(request.prompt, /Objective: Fix the harbor typo/);
+      assert.match(request.prompt, /First answer/);
+      assert.match(request.prompt, /Second answer/);
+      assert.match(request.plannerBoundary?.systemAddendum ?? "", /Revised methodology/);
+      assert.equal(request.plannerBoundary?.previousId, null);
+      await complete(request);
+    },
+  );
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  const first = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  // An unselected skill revision does not invalidate the planner.
+  await writeFile(join(f.skillsDir, "nt-event-design", "SKILL.md"), "# Unselected revision");
+  const second = await engine.resumeTurn({ ...turn, response: answer("first", "First answer") });
+  assert.equal(second.plannerSessionId, first.plannerSessionId);
+  engine.close();
+  await writeFile(join(f.skillsDir, "nt-catalog", "SKILL.md"), "# Revised methodology");
+  const reopened = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => reopened.close());
+  const done = await reopened.resumeTurn({ ...turn, response: answer("second", "Second answer") });
+  assert.notEqual(done.plannerSessionId, first.plannerSessionId);
+  assert.notEqual(done.plannerContext?.fingerprint, first.plannerContext?.fingerprint);
+});
+
+test("a budget pause during a methodology reset cannot revive the invalidated planner", async (t) => {
+  const f = await fixture(t);
+  const skillPath = join(f.skillsDir, "nt-catalog", "SKILL.md");
+  const original = await readFile(skillPath, "utf8");
+  let initialSession = "";
+  const runtime = scripted(async request => {
+    initialSession = request.sessionId;
+    await tool(request, "ask_author", {
+      questions: [{ id: "first", prompt: "What should happen?", allowFreeText: true }],
+    });
+  }, async request => {
+    assert.notEqual(request.sessionId, initialSession);
+    assert.equal(request.plannerBoundary?.previousId, null);
+    return { tokens: 7, costUsd: 1, stoppedForBudget: "model_calls" };
+  }, async request => {
+    assert.notEqual(request.sessionId, initialSession);
+    assert.equal(request.plannerBoundary?.previousId, null);
+    assert.match(request.prompt, /Objective: Fix the harbor typo/);
+    assert.match(request.prompt, /First answer/);
+    await complete(request);
+  });
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  await engine.startTurn({ ...turn, storyRoot: f.storyRoot, budget: { maxModelCalls: 2 } });
+  await writeFile(skillPath, "# Revised methodology");
+  const paused = await engine.resumeTurn({ ...turn, response: {
+    kind: "question_set", answers: [{ kind: "free_text", questionId: "first", text: "First answer" }],
+  } });
+  assert.equal(paused.plannerSessionId, null);
+  assert.equal(paused.plannerContext, null);
+  assert.equal(paused.pendingAuthorPrompt?.kind, "turn_pause");
+  await writeFile(skillPath, original);
+  const completed = await engine.resumeTurn({
+    ...turn, response: { kind: "continue", budget: { maxModelCalls: 5 } },
+  });
+  assert.equal(completed.pendingAuthorPrompt, null);
+  assert.notEqual(completed.plannerSessionId, initialSession);
+});

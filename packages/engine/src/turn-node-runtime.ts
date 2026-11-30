@@ -13,7 +13,7 @@ import { openThreadWorktree } from "./thread-worktree.js";
 import { exhaustedLimit, remainingBudget, type BudgetLimit, type TurnUsage } from "./turn-budget.js";
 import type { TurnActivity, TurnPausePrompt } from "./turn-controls.js";
 import {
-  emptyUsage, startTurnSchema, workUnitReset, type GraphState, type StartTurnInput, type TurnState, type WorkNode,
+  emptyUsage, startTurnSchema, plannerReset, workUnitReset, type GraphState, type StartTurnInput, type TurnState, type WorkNode,
 } from "./turn-state.js";
 import { emitTurnEvent, type TurnEventPayload } from "./turn-events.js";
 import { tracePiRun } from "./tracing.js";
@@ -34,6 +34,7 @@ export interface NodeContext {
   usage: TurnUsage;
   stoppedForBudget?: BudgetLimit;
   replanRequested?: boolean;
+  plannerInvalidated?: boolean;
   rescueRef?: string | null;
 }
 
@@ -74,7 +75,7 @@ async function initialTurnState(input: StartTurnInput, rescueOnReplay = false): 
     ...parsed, storyRoot, ...head, turnBaseSha: head.commitSha,
     draftSha: null, draftRefs: [], storyHasFoundation: false, plan: [], activeUnits: [],
     pendingAuthorPrompt: null, authorResponses: [],
-    ...workUnitReset, reviewerFeedback: [], validationFeedback: null,
+    ...plannerReset, ...workUnitReset, reviewerFeedback: [], validationFeedback: null,
     usage: emptyUsage,
     cancelled: false, rescueRef,
   };
@@ -183,6 +184,7 @@ export function createTurnRuntime(
       const { context, deadline } = createNodeContext(activity, started, state.usage);
       const boundaryUpdate = () => ({
         ...initial,
+        ...(context.plannerInvalidated ? plannerReset : {}),
         ...(context.rescueRef ? { rescueRef: context.rescueRef } : {}),
         usage: usageAtBoundary(context),
       });
@@ -222,7 +224,7 @@ export function createTurnRuntime(
         budget: state.budget ?? {},
         cancelled: state.cancelled ?? false,
         rescueRef: result?.rescueRef ?? context.rescueRef ?? state.rescueRef ?? null,
-        ...initial, ...result, usage: usageAtBoundary(context),
+        ...initial, ...(context.plannerInvalidated ? plannerReset : {}), ...result, usage: usageAtBoundary(context),
       };
       const updated = { ...state, ...update };
       if (activity) {

@@ -34,6 +34,13 @@ export interface PiRunRequest {
   readonly roleScope?: RoleScope;
   readonly sessionId: string;
   readonly prompt: string;
+  /** Planner transcript anchor from the previous acknowledged boundary, and
+   * the identity of this attempt. The immutable addendum matches the graph's fingerprint. */
+  readonly plannerBoundary?: {
+    readonly previousId: string | null;
+    readonly id: string;
+    readonly systemAddendum: string;
+  };
   readonly skills: readonly InstalledSkill[];
   readonly tools: readonly ToolDefinition[];
   readonly extensions: readonly ExtensionFactory[];
@@ -55,6 +62,7 @@ export interface PiRunResult {
 
 /**
  * The host owns Pi session storage and credentials. Only expose the supplied tools and register the supplied extensions.
+ * For plannerBoundary, restore only the previous acknowledged transcript branch and mark the new boundary after a successful control decision.
  * Check remainingBudget before starting additional model calls within a run.
  * On abort, return any known usage when available.
  */

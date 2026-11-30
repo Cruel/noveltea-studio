@@ -729,7 +729,7 @@ test("createPiRuntimeProvider executes a StoryEngine Turn with per-role models, 
   const fake = createFakeModelRuntime([solModel, lunaModel], (call) => {
     const role = roleFromTools(call.toolNames);
     if (role === "planner") {
-      const hasToolResult = call.context.messages.some((m) => m.role === "toolResult");
+      const hasToolResult = call.context.messages.at(-1)?.role === "toolResult";
       if (hasToolResult) {
         return { text: "Planned.", inputTokens: 40, outputTokens: 10, costUsd: 0.001 };
       }
@@ -1325,4 +1325,50 @@ test("Pi session resets on selected methodology revisions or selection changes, 
   const headers = await Promise.all(paths.map(async path => JSON.parse((await readFile(join(f.sessionsDir, path), "utf8")).split("\n")[0]!)));
   assert.equal(headers.length, 4);
   assert.equal(new Set(headers.map(header => header.id)).size, 4);
+});
+
+test("a recovered warm planner branches from the acknowledged decision, not an uncheckpointed Pi transcript tail", async (t) => {
+  const f = await createFixture(t);
+  const model = makeModel("openai-codex", "gpt-6.2-sol");
+  const fake = createFakeModelRuntime([model], (call, index) => {
+    const messages = JSON.stringify(call.context.messages);
+    if (index === 0) return { toolCalls: [{ name: "ask_author", arguments: {
+      questions: [{ id: "q1", prompt: "Which signal?", options: [], allowFreeText: true, allowDelegation: true }], allowDelegateRemaining: true,
+    } }] };
+    assert.match(messages, /Which signal/);
+    assert.equal(messages.split("Foghorn answer").length - 1, 1);
+    if (index === 1) return { toolCalls: [{ name: "ask_author", arguments: {
+      questions: [{ id: "abandoned", prompt: "Uncheckpointed question sentinel", options: [], allowFreeText: true, allowDelegation: true }], allowDelegateRemaining: true,
+    } }] };
+    assert.doesNotMatch(messages, /Uncheckpointed question sentinel/);
+    return { toolCalls: [{ name: "complete_turn", arguments: {} }] };
+  });
+  const options = {
+    ...f, roles: { planner: { model: "openai-codex/gpt-6.2-sol" } }, tracing: { enabled: false },
+  } as const;
+  const provider = () => createPiRuntimeProvider({ modelRuntime: fake.runtime, sessionsDir: f.sessionsDir });
+  let runCount = 0;
+  const original = provider();
+  const engine = new StoryEngine({
+    ...options, runtime: { async run(request) {
+      const result = await original.run(request);
+      if (++runCount === 2) throw new Error("Crash after Pi persisted its decision");
+      return result;
+    } },
+  });
+  const key = { ownerId: "planner-crash", threadId: "thread" };
+  const paused = await engine.startTurn({ ...key, storyRoot: f.storyRoot, objective: "Choose the signal" });
+  assert.ok(paused.plannerSessionId);
+  await assert.rejects(engine.resumeTurn({ ...key, response: {
+    kind: "question_set", answers: [{ kind: "free_text", questionId: "q1", text: "Foghorn answer" }],
+  } }), /Crash after Pi persisted/);
+  engine.close();
+  const reopened = new StoryEngine({ ...options, runtime: provider() });
+  t.after(() => reopened.close());
+  const done = await reopened.resumeTurn(key);
+  assert.equal(done.plannerSessionId, paused.plannerSessionId);
+  assert.equal(done.pendingAuthorPrompt, null);
+  assert.equal(fake.calls.length, 3);
+  const paths = (await readdir(f.sessionsDir, { recursive: true })).filter(path => path.endsWith(".jsonl"));
+  assert.equal(paths.length, 1, "Recovery retains the same SDK transcript");
 });

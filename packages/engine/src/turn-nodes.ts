@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Command, END, interrupt, type LangGraphRunnableConfig } from "@langchain/langgraph";
 import { z } from "zod";
@@ -8,6 +8,7 @@ import {
 } from "./author-prompt.js";
 import { readDraftValidation, type ValidationFeedback } from "./draft-validation.js";
 import { inspectFoundationRecord, inspectValidationSummary, stageApprovedFoundation } from "./foundation.js";
+import { buildRoleSystemAddendum } from "./pi-methodology.js";
 import { createPiWorkspaceTools } from "./pi-tools.js";
 import type { NovelTeaSkillName } from "./skills.js";
 import type { StudioGraphOptions } from "./story-engine.js";
@@ -106,32 +107,67 @@ export function createTurnNodes(
     const plannerSkills: NovelTeaSkillName[] = ["nt-catalog", "nt-story-orchestrate"];
     if (!storyHasFoundation) plannerSkills.push("nt-story-discovery");
     const skills = plannerSkills.sort().map(name => inventory.get(name));
+    const systemAddendum = await buildRoleSystemAddendum("planner", skills);
+    const fingerprint = createHash("sha256").update(systemAddendum).digest("hex");
+    const previous = state.plannerSessionId && state.plannerContext?.fingerprint === fingerprint
+      ? state.plannerContext : null;
+    if (state.plannerSessionId && !previous) context.plannerInvalidated = true;
+    const plannerSessionId = previous ? state.plannerSessionId! : randomUUID();
+    const boundaryId = randomUUID();
+    const committed = state.plan.filter(unit => unit.status === "committed");
+    const feedback = { validation: state.validationFeedback, editorial: state.reviewerFeedback };
+    const feedbackFingerprint = createHash("sha256").update(JSON.stringify(feedback)).digest("hex");
     const decisions: LeadDecision[] = [];
     const stagedContext = state.draftSha ? `\nStaged draftSha: ${state.draftSha}` : "";
     const lastValidation = state.validationFeedback &&
       (state.validationFeedback.diagnostics.length || state.validationFeedback.protectionUnverified || state.validationFeedback.milestoneReadiness)
       ? `\nLast Work unit validation: ${JSON.stringify(state.validationFeedback)}`
       : "";
+    const editorial = state.reviewerFeedback.length
+      ? `\nLast Work unit Editorial review: ${JSON.stringify(state.reviewerFeedback)}` : "";
+    const foundationContext = `Story has Foundation: ${storyHasFoundation}\nFoundation approval required: ${!storyHasFoundation && state.requireFoundationApproval}\n`;
+    const action = "Reassess any pending Work units against the current Story. Dispatch the next bounded Work unit with an updated plan, ask the author a Question set, or finish the Turn. Use exactly one control tool.\n";
+    const steeringContext = steering.length ? `\nSteering for the remaining Work units: ${JSON.stringify(steering)}` : "";
+    let prompt: string;
+    if (previous) {
+      const newlyCommitted = committed.slice(previous.committedCount);
+      const changedPaths = previous.commitSha !== state.commitSha
+        ? await worktree.changedPaths(previous.commitSha, state.commitSha) : [];
+      const progress = newlyCommitted.length
+        ? `\nNewly committed Work units: ${JSON.stringify(newlyCommitted)}\nAuthoritative committed revision: ${state.commitSha}\nChanged records: ${JSON.stringify(changedPaths)}` : "";
+      const draftUpdate = previous.draftSha !== state.draftSha
+        ? `\nStaged draftSha: ${state.draftSha ?? "none"}` : "";
+      prompt = action + "Planning boundary update (retain the prior objective and pending plan from this session).\n" +
+        foundationContext + progress + draftUpdate +
+        (previous.feedbackFingerprint !== feedbackFingerprint ? (lastValidation + editorial || "\nPrevious validation and Editorial feedback cleared.") : "") +
+        formatAuthorContext(state.authorResponses.slice(previous.authorResponseCount));
+    } else {
+      prompt = action + `Objective: ${state.objective}\nMode: ${state.mode}\n` + foundationContext +
+        `Plan: ${JSON.stringify(state.plan)}${stagedContext}${lastValidation}${editorial}${formatAuthorContext(state.authorResponses)}`;
+    }
     const completed = await runPi(state, context, {
-      role: "planner", sessionId: randomUUID(), skills,
+      role: "planner", sessionId: plannerSessionId, skills,
+      plannerBoundary: { id: boundaryId, previousId: previous?.boundaryId ?? null, systemAddendum },
       tools: [
         ...createPiWorkspaceTools(workspace, { profile: "read-only" }),
         ...leadTools((decision) => { decisions.push(decision); }, Boolean(state.draftSha)),
       ],
-      prompt: `Reassess any pending Work units against the current Story. Dispatch the next bounded Work unit with an updated plan, ask the author a Question set, or finish the Turn. Use exactly one control tool.\n` +
-        `Objective: ${state.objective}\nMode: ${state.mode}\nStory has Foundation: ${storyHasFoundation}\nFoundation approval required: ${!storyHasFoundation && state.requireFoundationApproval}\n` +
-        `Plan: ${JSON.stringify(state.plan)}${stagedContext}${lastValidation}${formatAuthorContext(state.authorResponses)}` +
-        (steering.length ? `\nSteering for the remaining Work units: ${JSON.stringify(steering)}` : "") +
+      prompt: prompt + steeringContext +
         `\nReadiness: ${readiness.output}\nFor pacing, duration or content footprint, call noveltea_narrative metrics --summary (or full metrics when route details are needed).`,
     });
     if (!completed) return;
     const decision = decisions[0];
     if (!decision || decisions.length !== 1) throw new Error("Planner must emit exactly one control decision.");
-    const update = { storyHasFoundation };
+    const update = {
+      storyHasFoundation, plannerSessionId,
+      plannerContext: {
+        fingerprint, boundaryId, commitSha: state.commitSha, draftSha: state.draftSha,
+        authorResponseCount: state.authorResponses.length, committedCount: committed.length, feedbackFingerprint,
+      },
+    };
     if (decision.kind === "ask_author") {
       return { ...update, activeUnits: [], pendingAuthorPrompt: decision.prompt };
     }
-    const committed = state.plan.filter((unit) => unit.status === "committed");
     if (decision.kind === "complete_turn") {
       const { activity } = context;
       if (activity) activity.accepting = false;

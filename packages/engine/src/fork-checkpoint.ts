@@ -1,5 +1,6 @@
 import { Send, type StateSnapshot } from "@langchain/langgraph";
 import type { BaseCheckpointSaver, CheckpointTuple } from "@langchain/langgraph";
+import { plannerReset } from "./turn-state.js";
 
 // LangGraph 1.7.5 compatibility boundary. Public updateState cannot transfer
 // a historical checkpoint and its pending tasks to a different Thread ID.
@@ -15,6 +16,7 @@ function buildForkChannelValues(
     storyRoot: forked.storyRoot,
     branchRef: forked.branchRef,
     draftRefs: forked.draftRefs,
+    ...plannerReset,
     writerSessionId: null,
     rescueRef: null,
   };

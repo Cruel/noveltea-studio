@@ -27,7 +27,7 @@ import type { Destination, LensJob } from "./turn-node-runtime.js";
 import { needsEditorialReview } from "./turn-review-node.js";
 import {
   continueTurnSchema, emptyUsage, GraphState, startTurnSchema, threadIdSchema, threadKeySchema, Turn, TurnInput,
-  workUnitReset, type StartTurnInput, type PlanUnit, type TurnState, type UnitDispatch,
+  plannerReset, workUnitReset, type StartTurnInput, type PlanUnit, type TurnState, type UnitDispatch,
 } from "./turn-state.js";
 
 export type { StartTurnInput, PlanUnit, TurnState, UnitDispatch, LensResult } from "./turn-state.js";
@@ -502,7 +502,8 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
           if (latest.config?.configurable?.checkpoint_id !== checkpointId) {
             // Forking a superseded await_author checkpoint clears prior __resume__ pending writes.
             await this.#settleSteering(key, { ownerId, threadId });
-            const forked = await this.graph.updateState(snapshot.config, null);
+            const forked = await this.graph.updateState(snapshot.config,
+              new Command({ update: { ...plannerReset, writerSessionId: null }, goto: "await_author" }), "intake_and_plan");
             resumeCheckpointId = forked.configurable?.checkpoint_id ?? checkpointId;
           }
         }
@@ -510,6 +511,14 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
       }
       if (input.response !== undefined) {
         throw new Error("Thread is not waiting for an author response.");
+      }
+      if (checkpointId) {
+        const latest = await this.graph.getState({ configurable: { thread_id: key } });
+        if (latest.config?.configurable?.checkpoint_id !== checkpointId) {
+          // Historical non-interrupt checkpoints can also be resumed. Apply the
+          // reset as graph input before executing their preserved pending tasks.
+          return this.#invoke(key, new Command({ update: plannerReset }), traceMeta, false, checkpointId);
+        }
       }
       return this.#invoke(key, null, traceMeta, false, checkpointId);
     });
@@ -596,7 +605,7 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
         activeUnits: [],
         pendingAuthorPrompt: null,
         authorResponses: [],
-        ...workUnitReset,
+        ...plannerReset, ...workUnitReset,
         reviewerFeedback: [],
         validationFeedback: null,
         usage: emptyUsage,

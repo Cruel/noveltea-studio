@@ -60,6 +60,7 @@ async function createStudioFixture(t: TestContext) {
   const configPath = join(root, "studio-config.mjs");
   const runtimeSource = `
 const skillsDir = ${JSON.stringify(skillsDir)};
+const plannerAnswers = new Map();
 
 async function callTool(tools, name, args) {
   const tool = tools.find((candidate) => candidate.name === name);
@@ -82,7 +83,8 @@ export default {
   runtime: {
     async run(request) {
       if (request.role === "planner") {
-        const answer = parseAnswer(request.prompt);
+        const answer = parseAnswer(request.prompt) ?? plannerAnswers.get(request.sessionId);
+        if (answer) plannerAnswers.set(request.sessionId, answer);
         if (!answer) {
           await callTool(request.tools, "ask_author", {
             summary: "Choose Mara's signal on the quay.",
@@ -367,6 +369,7 @@ test("langgraphjs dev serves the production 6-node Story graph with pause, resum
     assistant_id: assistantId,
     checkpoint: forked.checkpoint,
     command: {
+      update: { plannerSessionId: null, plannerContext: null, writerSessionId: null },
       resume: {
         kind: "question_set",
         answers: [{ kind: "free_text", questionId: "q1", text: "foghorn" }],
