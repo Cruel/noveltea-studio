@@ -1,6 +1,6 @@
-# Efficiency certification — #46 (partial)
+# Efficiency certification — #46 (complete)
 
-Parent: #38. Live measurements on 2026-11-29/30. This report is evidence, not a release certification.
+Parent: #38. Live measurements on 2026-11-29/30. This report records completion of #46, not a general release or engine-playability certification.
 
 ## Revisions and method
 
@@ -69,8 +69,8 @@ Commit `07be3eb` adds response replays, controlled review experiment, strict pha
 - [x] Full four-phase fixed-revision matrix recorded; historical CLI attribution remains limited by use of the current binary.
 - [x] Both models/modes pass discovery response, question presentation and Foundation approval checks with zero post-control and native errors (final guidance retests below).
 - [x] Controlled holistic/three-lens experiment executed and documented.
-- [ ] End-to-end Story plus focused edit complete with zero native errors, intact Protected canon and independent narrative/branch quality evidence.
-- [x] Parent summary publication (partial findings; not a completion claim).
+- [x] End-to-end Story plus focused edit complete with zero native errors, intact Protected canon and independent narrative/branch quality evidence.
+- [x] Parent summary publication (initial and final findings).
 
 ## Follow-up certification — 2026-11-30
 
@@ -128,3 +128,33 @@ Studio 6305a9c (no engine changes since 2192056). Same empty baseline and concre
 | discovery-response | gpt-6-luna / collaborative | pass | 66,589 | 49,152 | 3,868 | 1,351 | 10 | 0 | 0 | 16,166 | 94.4 | 0.009084 |
 
 Initial Sol Collaborative returned no control decision, and initial Luna Collaborative made one premature native call before Foundation existed despite producing a clean approved Foundation. Both passed on retry. These remain failed attempts, not silently discarded data. Successful question sets contained 5–10 questions, with no observed redundant delegation options. Engine typecheck passed. The four clean runs establish the tested behaviors, not a statistical reliability guarantee.
+
+
+## Completed full-Story resume certification — 2026-11-30
+
+The preserved Sol autonomous Turn, *The Last Deposition*, resumed at the saved checkpoint (1f1ec832-b8ae-65b0-800b-de5aa468c261) after the subscription quota refreshed. No fresh Story or reset of the existing commits was required. Studio 6305a9c has the same engine implementation as 2192056. Final clean Story revision: `06abe4800eb35a39d62f9cdd52b36ec6b527e280`. Original Foundation and architecture commits survived; four subsequent authoring commits completed interactive design and composition. The Turn finished without an author prompt or cancellation. All three final Editorial lenses passed. The independent rubric passed, including two distinct endings with verified route and authored passage evidence.
+
+| Cumulative generation metric | Resumed Sol run |
+|---|---:|
+| Uncached input | 856,543 |
+| Cached input | 2,830,848 |
+| Output | 58,415 |
+| Reasoning | 6,293 |
+| Recorded model calls | 139 |
+| Post-control calls | 0 |
+| Native calls / errors | 68 / 0 |
+| Other tool errors | 2 |
+| Peak context | 64,109 |
+| API-equivalent cost | $2.580321 |
+| Engine-accounted active time | 1,197.95 s |
+| Engine-accounted model calls | 131 |
+| Resume generation wall time | 935.37 s |
+| Independent rubric | 5 calls; $0.131348; 61.82 s |
+
+Transcript and engine accounting differ because interrupted/uncommitted work remains in the transcript. The cumulative scorecard includes recorded work before the quota interruption; elapsed active time excludes the quota waiting period and must not be read as uninterrupted latency. Independent rubric usage is separate. Prior successful first-run Story and all failed attempts remain in the report.
+
+Native validation exited 0 with zero diagnostics; 59 records, 12 authored-content records, four bounded-complete supported routes with no truncation, two materially distinct endings, and design minima passed through composition. The independent rubric scored prose 3/3, mystery 2/3, branch continuity 3/3, endings 3/3, no failures. The mystery could use a stronger competing inference; the reviewers also recommend runtime playtesting of route-local text, clue recall and manifest closure. These are not blockers under the rubric threshold. Duration (6.7–10.5 declared minutes) is a planning estimate, not measured runtime. Approved readiness and engine playability remain unverified; this is a draft Story certification.
+
+The empty-baseline comparison necessarily checked zero pre-existing decisions. A supplemental native validation against the actual committed Foundation `f28777020675ec93b02064dc75c3cd041aaea6f3` checked four Protected decisions, complete with zero findings and exit 0. The focused edit also checked an existing Protected decision with no findings. Together these establish the targeted preservation checks, not verification of human authorization.
+
+Evidence: `.local/efficiency/phase3-full-retest/stories/2026-11-30T05-54-51-331Z-autonomous-gpt-6.2-sol/resume-certification.json` and adjacent `protected-foundation-validation.json`. Final recommendation: retain the existing three-lens policy and adaptive orchestration; prioritize diverse repeated reviewer-quality measurements before any automatic lens removal, thresholds or compaction change. The historical phase comparison shows improvement in matched focused edit calls/cost and elimination of sampled post-control calls, not a universal latency or reviewer-quality guarantee. All five #46 acceptance items are satisfied by the recorded benchmarks, with the historical-binary, stochastic-retry, and runtime-playability limitations explicitly retained.
