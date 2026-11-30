@@ -1,3 +1,4 @@
+import { notFound } from '@tanstack/react-router'
 import { createServerFn } from '@tanstack/react-start'
 import { z } from 'zod'
 import { getRequest } from '@tanstack/react-start/server'
@@ -12,13 +13,16 @@ const selection = target.partial({ threadId: true })
 export const resolveWorkspace = createServerFn({ method: 'GET' }).middleware([ownerBoundary])
   .validator(selection).handler(async ({ data }) => {
     const { user, config, store } = await studioContext()
-    return store.navigation.resolve(user.id, data.storyId, data.threadId, config.mode === 'local')
+    const selected = await store.navigation.resolve(user.id, data.storyId, data.threadId, config.mode === 'local')
+    if (!selected) throw notFound()
+    return selected
   })
 
 export const enterThread = createServerFn({ method: 'POST' }).middleware([ownerBoundary])
   .validator(target).handler(async ({ data }) => {
     const { user, config, store } = await studioContext()
-    return store.navigation.recordAccess(user.id, data.storyId, data.threadId, config.mode === 'local', undefined, getRequest().signal)
+    if (!await store.navigation.recordAccess(user.id, data.storyId, data.threadId, config.mode === 'local', undefined, getRequest().signal)) throw notFound()
+    return true
   })
 
 export const restoreWorkspaceThread = createServerFn({ method: 'POST' }).middleware([ownerBoundary])

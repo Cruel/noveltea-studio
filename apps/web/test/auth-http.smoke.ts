@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { createHmac } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -96,6 +96,14 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
     }
     assert.equal((await request('/')).headers.get('location'), '/login')
     assert.equal((await request('/accounts')).headers.get('location'), '/login')
+    const storyPath = '/stories/' + story.id
+    const threadPath = storyPath + '/' + thread.id
+    const loginRedirect = new URL((await request(threadPath)).headers.get('location')!, base)
+    assert.equal(loginRedirect.pathname, '/login')
+    assert.equal(loginRedirect.searchParams.get('returnTo'), threadPath)
+    assert.equal((await request(threadPath, b.cookie)).status, 404)
+    assert.equal((await request('/stories/' + randomUUID() + '/' + thread.id, a.cookie)).status, 404)
+    assert.equal((await request(threadPath, a.cookie)).status, 200)
     for (const path of ['/api/auth/get-access-token', '/api/auth/refresh-token']) {
       assert.equal((await request(path, a.cookie, { method: 'POST',
         headers: { origin: base, 'content-type': 'application/json' }, body: '{}' })).status, 404)
@@ -182,19 +190,21 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
     const page = await context.newPage()
     const rpc: BrowserRequest[] = []
     page.on('request', req => { if (new URL(req.url()).pathname.startsWith('/_serverFn/')) rpc.push(req) })
-    await page.goto(base)
-    await page.getByRole('button', { name: 'Private Story A' }).waitFor()
+    await page.goto(base + '/login?returnTo=' + encodeURIComponent(threadPath))
+    await page.waitForURL(base + threadPath)
+    await page.getByRole('link', { name: 'Private Story A' }).waitFor()
+    await page.waitForURL(base + threadPath)
     await page.getByRole('button', { name: 'Thread settings', exact: true }).click()
     await page.getByRole('button', { name: 'Save Thread settings' }).waitFor()
     await page.getByRole('button', { name: 'Save Thread settings' }).click()
     await page.getByRole('button', { name: 'Rename Thread' }).click()
     await page.getByLabel('Title', { exact: true }).fill('Renamed Thread')
     await page.getByRole('button', { name: 'Save', exact: true }).click()
-    await page.getByRole('button', { name: 'Renamed Thread' }).waitFor()
+    await page.getByRole('link', { name: 'Renamed Thread' }).waitFor()
     await page.getByRole('button', { name: 'New Thread', exact: true }).click()
     await page.getByLabel('Title', { exact: true }).fill('Second Thread')
     await page.getByRole('button', { name: 'Create', exact: true }).click()
-    await page.getByRole('button', { name: 'Second Thread', exact: true }).waitFor()
+    await page.getByRole('link', { name: 'Second Thread', exact: true }).waitFor()
     const threadCalls = rpc.filter(req => decodeURIComponent(req.url()).includes(thread.id) || req.postData()?.includes(thread.id))
     assert.ok(threadCalls.some(req => req.method() === 'GET'), 'Expected real Thread read RPC')
     assert.ok(threadCalls.some(req => req.method() === 'POST'), 'Expected real Thread mutation RPC')
@@ -247,7 +257,7 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
     await page.getByRole('main', { name: 'Settings', exact: true }).waitFor()
     await page.getByRole('link', { name: 'NovelTea Studio home' }).click()
     await page.waitForURL(base + '/')
-    await page.getByRole('button', { name: 'Private Story A' }).waitFor()
+    await page.getByRole('link', { name: 'Private Story A' }).waitFor()
     await page.getByRole('button', { name: 'Account', exact: true }).click()
     await page.getByRole('menuitem', { name: 'Sign out' }).click()
     await page.waitForURL(base + '/login')
@@ -261,13 +271,13 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
     await bPage.goto(base)
     await bPage.getByText('Create or connect a Story to begin.').waitFor()
     await bPage.getByRole('button', { name: 'Account', exact: true }).getByText('A', { exact: true }).waitFor()
-    assert.equal(await bPage.getByRole('button', { name: 'Private Story A' }).count(), 0)
+    assert.equal(await bPage.getByRole('link', { name: 'Private Story A' }).count(), 0)
     await bPage.getByRole('button', { name: 'New Story', exact: true }).click()
     assert.equal(await bPage.getByRole('radio', { name: 'Connect local Git repository' }).count(), 0)
     assert.equal(await bPage.getByRole('radio', { name: 'GitHub', exact: true }).count(), 0)
     await bPage.getByLabel('Title', { exact: true }).fill('Private Story B')
     await bPage.getByRole('button', { name: 'Create', exact: true }).click()
-    await bPage.getByRole('button', { name: 'Private Story B' }).waitFor()
+    await bPage.getByRole('link', { name: 'Private Story B' }).waitFor()
   } catch (error) { throw new Error('OAuth HTTP smoke failed: ' + String(error) + '\nServer logs:\n' + logs, { cause: error }) }
   finally {
     await browser?.close()
