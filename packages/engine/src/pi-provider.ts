@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
-import { mkdir } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, rename } from "node:fs/promises";
+import { join, relative, resolve, sep } from "node:path";
 import {
   createAssistantMessageEventStream,
   type Api,
@@ -15,12 +15,10 @@ import {
   createAgentSession,
   DefaultResourceLoader,
   getAgentDir,
-  loadSkillsFromDir,
   ModelRuntime,
   SessionManager,
   SettingsManager,
   type ExtensionFactory,
-  type Skill,
 } from "@earendil-works/pi-coding-agent";
 import type { PiRole, PiRunRequest, PiRunResult, PiRuntimeProvider } from "./pi-runtime.js";
 import type { InstalledSkill } from "./skills.js";
@@ -85,41 +83,10 @@ function safePathSegment(value: string): string {
   return `${clean}-${hash}`;
 }
 
-function buildSkillDescriptors(installedSkills: readonly InstalledSkill[]): Skill[] {
-  const skills: Skill[] = [];
-  for (const installed of installedSkills) {
-    const loaded = loadSkillsFromDir({ dir: installed.rootDir, source: "path" });
-    const match = loaded.skills.find((s) => s.filePath === installed.skillFile) ?? loaded.skills[0];
-    if (match) {
-      skills.push({
-        ...match,
-        // Host explicitly selected this skill for the role; ensure it stays visible to the model.
-        disableModelInvocation: false,
-      });
-    } else {
-      skills.push({
-        name: installed.name,
-        description: `Installed NovelTea skill ${installed.name}.`,
-        filePath: installed.skillFile,
-        baseDir: installed.rootDir,
-        sourceInfo: {
-          path: installed.skillFile,
-          source: "path",
-          scope: "temporary",
-          origin: "top-level",
-          baseDir: installed.rootDir,
-        },
-        disableModelInvocation: false,
-      });
-    }
-  }
-  return skills;
-}
-
-function buildRoleSystemAddendum(
+async function buildRoleSystemAddendum(
   role: PiRole,
   skills: readonly InstalledSkill[],
-): string {
+): Promise<string> {
   const lines: string[] = [
     "You are operating inside NovelTea Studio's confined authoring workspace.",
     "Use ONLY the provided typed workspace tools, noveltea_narrative, and control tools. There is no shell or bash tool.",
@@ -148,12 +115,17 @@ function buildRoleSystemAddendum(
     );
   }
 
-  if (skills.length > 0) {
-    lines.push("", "Host-resolved skill files (pass these exact absolute paths to the read tool):");
-    for (const skill of skills) {
-      lines.push(`- ${skill.name}: ${skill.skillFile}`);
-      for (const refPath of skill.referenceFiles) {
-        lines.push(`  - reference: ${refPath}`);
+  const selected = [...new Map(skills.map(skill => [skill.name, skill])).values()]
+    .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  if (selected.length > 0) {
+    lines.push("", "Task-selected skill methodology (already loaded; do not re-read the primary skill files).");
+    for (const skill of selected) {
+      lines.push("", `--- BEGIN ${skill.name} ---`, await readFile(skill.skillFile, "utf8"), `--- END ${skill.name} ---`);
+    }
+    lines.push("", "On-demand skill references (use the exact logical paths with read; relative references in a skill are relative to that skill):");
+    for (const skill of selected) {
+      for (const refPath of [...skill.referenceFiles].sort()) {
+        lines.push(`- skill://${skill.name}/${relative(skill.rootDir, refPath).split(sep).join("/")}`);
       }
     }
   }
@@ -427,10 +399,31 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
       );
       await mkdir(threadSessionDir, { recursive: true });
 
-      const existingSessionPath = SessionManager.findById(threadSessionDir, request.sessionId, threadSessionDir);
-      const sessionManager = existingSessionPath
-        ? SessionManager.open(existingSessionPath, threadSessionDir, threadSessionDir)
-        : SessionManager.create(threadSessionDir, threadSessionDir, { id: request.sessionId });
+      const systemAddendum = await buildRoleSystemAddendum(request.role, request.skills);
+      const fingerprint = createHash("sha256").update(systemAddendum).digest("hex");
+      const fingerprintType = "noveltea-skill-fingerprint";
+      const logicalSessionDir = join(threadSessionDir, safePathSegment(request.sessionId));
+      await mkdir(logicalSessionDir, { recursive: true });
+      const activeFiles = (await readdir(logicalSessionDir)).filter(name => name.endsWith(".jsonl"));
+      if (activeFiles.length > 1) throw new Error("Multiple active Pi transcripts for one logical session.");
+      const existingSessionPath = activeFiles[0] ? join(logicalSessionDir, activeFiles[0]) : undefined;
+      let sessionManager = existingSessionPath
+        ? SessionManager.open(existingSessionPath, threadSessionDir, logicalSessionDir)
+        : undefined;
+      if (sessionManager && !sessionManager.getEntries().some(entry =>
+        entry.type === "custom" && entry.customType === fingerprintType && entry.data === fingerprint)) {
+        // Archive the original JSONL so benchmark and diagnostic readers still see its usage.
+        const archive = join(logicalSessionDir, "invalidated");
+        await mkdir(archive, { recursive: true });
+        await rename(existingSessionPath!, join(archive, activeFiles[0]!));
+        sessionManager = undefined;
+      }
+      if (!sessionManager) {
+        // A logical writer session survives graph checkpoints, but a methodology revision
+        // starts a genuinely new SDK session and cache identity.
+        sessionManager = SessionManager.create(threadSessionDir, logicalSessionDir, { id: randomUUID() });
+        sessionManager.appendCustomEntry(fingerprintType, fingerprint);
+      }
       const startEntryCount = sessionManager.getEntries().length;
 
       const runStarted = performance.now();
@@ -486,8 +479,6 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
         cacheWarming: "off",
         retry: { enabled: retryEnabled, maxRetries: 3, baseDelayMs: 2000 },
       });
-      const skillDescriptors = buildSkillDescriptors(request.skills);
-      const systemAddendum = buildRoleSystemAddendum(request.role, request.skills);
 
       const loader = new DefaultResourceLoader({
         cwd: threadSessionDir,
@@ -497,7 +488,7 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
         disabledBuiltinExtensions: ["mcp"],
         extensionFactories: [...request.extensions, guardExtension],
         noSkills: true,
-        skillsOverride: () => ({ skills: skillDescriptors, diagnostics: [] }),
+        skillsOverride: () => ({ skills: [], diagnostics: [] }),
         noPromptTemplates: true,
         noThemes: true,
         noContextFiles: true,

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -36,6 +36,8 @@ test("resolveInstalledSkills returns exact read-only paths for nt-catalog and al
     await writeFile(join(skillsDir, "setup-noveltea", "SKILL.md"), "# setup\n", "utf8");
     await writeFile(join(tempRoot, "secret.txt"), "top-secret\n", "utf8");
 
+    await writeFile(join(skillsDir, "nt-catalog", "references", "sources.md"), "provenance");
+    await writeFile(join(skillsDir, "nt-catalog", "references", "compatibility.md"), "compatibility");
     const inventory = await resolveInstalledSkills({ skillsDir });
 
     assert.equal(inventory.list().length, 11);
@@ -48,6 +50,11 @@ test("resolveInstalledSkills returns exact read-only paths for nt-catalog and al
     assert.equal(catalog.skillFile, resolve(skillsDir, "nt-catalog", "SKILL.md"));
     assert.ok(catalog.referenceFiles.includes(resolve(skillsDir, "nt-catalog", "references", "guide.md")));
 
+    assert.deepEqual(catalog.referenceFiles, [join(catalog.rootDir, "references/guide.md")]);
+    assert.equal(inventory.resolveAllowedReadPath("skill://nt-catalog/references/guide.md"), join(catalog.rootDir, "references/guide.md"));
+    for (const path of ["skill://unknown/SKILL.md", "skill://nt-catalog/../nt-event-design/SKILL.md", "skill://nt-catalog/references/../SKILL.md", catalog.rootDir + "/references/../SKILL.md"]) {
+      assert.equal(inventory.resolveAllowedReadPath(path), null);
+    }
     assert.equal(
       inventory.resolveAllowedReadPath(catalog.skillFile),
       catalog.skillFile,
@@ -115,4 +122,19 @@ test("resolveInstalledSkills resolves the real installed noveltea-skills checkou
   assert.ok(inventory.get("nt-catalog").referenceFiles.some((p) => p.endsWith("authority-and-validation.md")));
   assert.ok(inventory.get("nt-event-design").referenceFiles.some((p) => p.endsWith("choice-example.md")));
   assert.ok(inventory.get("nt-narrative-review").skillFile.endsWith("nt-narrative-review/SKILL.md"));
+});
+
+test("skill inventory rejects a file replaced by an escaping symlink after resolution", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "nt-skills-replaced-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const skillsDir = join(root, "skills");
+  await createFakeSkillInventory(skillsDir);
+  const inventory = await resolveInstalledSkills({ skillsDir });
+  const guide = join(inventory.get("nt-catalog").rootDir, "references/guide.md");
+  const secret = join(root, "secret.md");
+  await writeFile(secret, "private");
+  await unlink(guide);
+  await symlink(secret, guide);
+  assert.equal(inventory.resolveAllowedReadPath(guide), null);
+  assert.equal(inventory.resolveAllowedReadPath("skill://nt-catalog/references/guide.md"), null);
 });

@@ -1326,6 +1326,7 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
   const discoveryRuntime = scripted(async (request) => {
     assert.equal(request.role, "planner");
     assert.match(request.prompt, /Story has Foundation: false/);
+    assert.deepEqual(request.skills.map(skill => skill.name), ["nt-catalog", "nt-story-discovery", "nt-story-orchestrate"]);
     assert.match(request.prompt, /Foundation approval required: true/);
     await tool(request, "ask_author", {
       summary: "Establish the Story foundation",

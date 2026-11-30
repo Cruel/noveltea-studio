@@ -42,7 +42,7 @@ export function createReviewNode({
       .map(({ title, objective }) => ({ title, objective }));
     const completed = await runPi(state, context, {
       role: "reviewer", sessionId: randomUUID(),
-      skills: [inventory.get("nt-narrative-review"), inventory.get("nt-catalog")],
+      skills: [inventory.get("nt-catalog"), inventory.get("nt-narrative-review")],
       tools: [
         ...createPiWorkspaceTools(workspace, {
           profile: "read-only", gitDiffRange: { baseSha, targetSha },

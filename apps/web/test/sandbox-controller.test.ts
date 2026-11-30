@@ -330,6 +330,14 @@ for (const real of [false, true]) {
     assert.equal((await writer.ls({ path: 'scratch' })).entries[0]?.name, 'b.md')
     const skill = f.inventory.get('nt-catalog').skillFile
     assert.match((await writer.read({ path: skill })).content, /nt-catalog/)
+    const logicalSkill = 'skill://nt-catalog/SKILL.md'
+    assert.equal((await writer.read({ path: logicalSkill })).content, (await writer.read({ path: skill })).content)
+    await assert.rejects(writer.read({ path: 'skill://unknown/SKILL.md' }))
+    await assert.rejects(writer.read({ path: 'skill://nt-catalog/../nt-event-design/SKILL.md' }))
+    await assert.rejects(writer.write({ path: logicalSkill, content: 'no' }))
+    await assert.rejects(writer.edit({ path: logicalSkill, oldText: 'nt-catalog', newText: 'no' }))
+    await assert.rejects(writer.delete({ path: logicalSkill }))
+    await assert.rejects(writer.move({ from: logicalSkill, to: 'scratch/skill.md' }))
     for (const path of ['../PRIVATE.md', '/etc/passwd', '.git', '/story/../PRIVATE.md', '../../../../../../other/sibling-secret.md', '/story/sibling-secret.md']) await assert.rejects(writer.read({ path }))
     await assert.rejects(writer.read({ path: 'PRIVATE.md', scope: 'attachedSources' }))
     if (real) {

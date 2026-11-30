@@ -247,6 +247,18 @@ test("LocalWorkspaceToolBackend isolates read-only attachedSources and allows ho
     const skillPath = installedSkills.get("nt-catalog").skillFile;
     const skillRead = await backend.read({ path: skillPath });
     assert.match(skillRead.content, /nt-catalog/);
+    const logical = "skill://nt-catalog/SKILL.md";
+    assert.equal((await backend.read({ path: logical })).content, skillRead.content);
+    for (const path of ["skill://unknown/SKILL.md", "skill://nt-catalog/../nt-worldbuilding/SKILL.md",
+      "skill://nt-catalog/references/../SKILL.md", installedSkills.get("nt-catalog").rootDir + "/references/../SKILL.md"]) {
+      await assert.rejects(() => backend.read({ path }));
+    }
+    await assert.rejects(() => backend.read({ path: logical, scope: "attachedSources" }));
+    await assert.rejects(() => backend.write({ path: logical, content: "overwrite" }));
+    await assert.rejects(() => backend.edit({ path: logical, oldText: "nt-catalog", newText: "changed" }));
+    await assert.rejects(() => backend.delete({ path: logical }));
+    await assert.rejects(() => backend.move({ from: logical, to: "scratch.md" }));
+    await assert.rejects(() => backend.move({ from: "characters/ada.md", to: logical }));
 
     // Writing to an installed skill path is rejected
     await assert.rejects(() => backend.write({ path: skillPath, content: "overwrite" }));

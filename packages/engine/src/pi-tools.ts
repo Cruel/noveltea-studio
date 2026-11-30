@@ -96,10 +96,10 @@ function createReadTool(backend: WorkspaceToolBackend): ToolDefinition {
     name: "read",
     label: "Read File",
     description:
-      "Read a UTF-8 file inside the confined Story directory (or attachedSources when configured, or an exact host-resolved installed skill file path).",
+      "Read a UTF-8 file inside the confined Story directory (or attachedSources when configured, or a logical skill:// or exact host-resolved installed skill file path).",
     parameters: objectSchema(
       {
-        path: { type: "string", description: "Story-relative file path (or exact installed skill path)." },
+        path: { type: "string", description: "Story-relative file path (or skill://<skill-name>/<relative-path> or exact installed skill path)." },
         offset: { type: "number", description: "1-based starting line number." },
         limit: { type: "number", description: "Maximum number of lines to return." },
         scope: scopeJsonSchema,

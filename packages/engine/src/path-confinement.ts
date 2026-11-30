@@ -34,6 +34,7 @@ function parseRelativeSegments(
     throw new Error(`Invalid workspace path: ${String(rawPath)}`);
   }
 
+  if (rawPath.startsWith("skill://")) throw new Error("Skill paths are read-only and must resolve in the installed skill inventory.");
   let candidate = rawPath;
   if (allowStoryPrefix) {
     if (candidate === "/story" || candidate === "/story/") {

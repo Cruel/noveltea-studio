@@ -392,6 +392,7 @@ import {
   createPiRuntimeProvider,
   createLocalWorkspaceBackend,
   createMixedRoleConfigs,
+  resolveInstalledSkills,
   type PiRole,
   type PiRoleConfigs,
 } from "../src/index.js";
@@ -648,6 +649,8 @@ async function createFixture(t: TestContext) {
       `---\nname: ${name}\ndescription: Skill guide for ${name}.\n${disableLine}---\n# ${name}\nRead references/guide.md.\n`,
     );
     await writeFile(join(skillsDir, name, "references/guide.md"), `# ${name} reference\n`);
+    await writeFile(join(skillsDir, name, "references/sources.md"), "Provenance");
+    await writeFile(join(skillsDir, name, "references/compatibility.md"), "Compatibility");
   }
 
   const git = (...args: string[]) => execFileSync("git", args, { cwd: storyRoot, encoding: "utf8" }).trim();
@@ -873,12 +876,16 @@ test("createPiRuntimeProvider executes a StoryEngine Turn with per-role models, 
   assert.equal(reviewerCalls[0]!.model.id, "gpt-6-luna");
   assert.equal(reviewerCalls[0]!.options?.reasoning, "medium");
 
-  // Host-resolved skill paths (including nt-story-orchestrate despite disable-model-invocation: true).
-  assert.match(plannerCalls[0]!.systemPrompt, /nt-story-orchestrate/);
-  assert.match(plannerCalls[0]!.systemPrompt, /nt-story-orchestrate\/SKILL\.md/);
-  assert.match(authorCalls[0]!.systemPrompt, /nt-narrative-composition\/SKILL\.md/);
-  assert.match(authorCalls[0]!.systemPrompt, /nt-narrative-composition\/references\/guide\.md/);
-  assert.match(reviewerCalls[0]!.systemPrompt, /nt-narrative-review\/SKILL\.md/);
+  // Task-selected primary methodology is already present; only references are listed for reading.
+  const assertSkills = (prompt: string, names: string[]) => {
+    assert.deepEqual([...prompt.matchAll(/^# (nt-[a-z-]+)$/gm)].map(match => match[1]), names);
+    assert.doesNotMatch(prompt, /\/SKILL\.md/);
+    assert.doesNotMatch(prompt, /sources\.md|compatibility\.md/);
+    for (const name of names) assert.ok(prompt.includes(`skill://${name}/references/guide.md`));
+  };
+  assertSkills(plannerCalls[0]!.systemPrompt, ["nt-catalog", "nt-story-orchestrate"]);
+  assertSkills(authorCalls[0]!.systemPrompt, ["nt-catalog", "nt-narrative-composition"]);
+  assertSkills(reviewerCalls[0]!.systemPrompt, ["nt-catalog", "nt-narrative-review"]);
 
   // Usage accounting: 6 total model calls, including recoverable tool error.
   assert.equal(state.usage.calls, 6);
@@ -1275,4 +1282,47 @@ test("an accepted author question prevents later same-batch Story mutations", as
   assert.equal(state.draftSha, null);
   assert.match(await readFile(join(f.storyRoot, "characters/mara.md"), "utf8"), /harbr/);
   assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("Pi session resets on selected methodology revisions or selection changes, including after reopening the provider", async (t) => {
+  const f = await createFixture(t);
+  const model = makeModel("openai-codex", "gpt-6.2-sol");
+  const fake = createFakeModelRuntime([model], (_, index) => ({ text: `Assistant marker ${index}` }));
+  const newProvider = () => createPiRuntimeProvider({ modelRuntime: fake.runtime, sessionsDir: f.sessionsDir });
+  const run = async (names: (typeof ACTIVE_NOVELTEA_SKILLS)[number][], prompt: string) => {
+    const inventory = await resolveInstalledSkills({ skillsDir: f.skillsDir });
+    return newProvider().run({
+      ownerId: "skill-revision", threadId: "thread", sessionId: "writer-session", role: "author",
+      roleConfig: { model: "openai-codex/gpt-6.2-sol" }, prompt, skills: names.map(name => inventory.get(name)),
+      tools: [], extensions: [], signal: new AbortController().signal, remainingBudget: {},
+    });
+  };
+  const catalog = join(f.skillsDir, "nt-catalog/SKILL.md");
+  const original = await readFile(catalog, "utf8");
+  await run(["nt-worldbuilding", "nt-catalog"], "first");
+  // Unselected skill changes and ordering differences must not reset a session.
+  await writeFile(join(f.skillsDir, "nt-event-design/SKILL.md"), "# Unselected revision");
+  await run(["nt-catalog", "nt-worldbuilding"], "second");
+  assert.equal(fake.calls[1]!.systemPrompt, fake.calls[0]!.systemPrompt);
+  assert.match(JSON.stringify(fake.calls[1]!.context.messages), /Assistant marker 0/);
+
+  await writeFile(catalog, original + "\nNew methodology revision.\n");
+  await run(["nt-worldbuilding", "nt-catalog"], "third");
+  assert.match(fake.calls[2]!.systemPrompt, /New methodology revision/);
+  assert.doesNotMatch(JSON.stringify(fake.calls[2]!.context.messages), /Assistant marker [01]/);
+  await run(["nt-catalog", "nt-worldbuilding"], "fourth");
+  assert.match(JSON.stringify(fake.calls[3]!.context.messages), /Assistant marker 2/);
+
+  // Reverting the bytes must not resurrect the invalidated first transcript.
+  await writeFile(catalog, original);
+  await run(["nt-catalog", "nt-worldbuilding"], "fifth");
+  assert.doesNotMatch(JSON.stringify(fake.calls[4]!.context.messages), /Assistant marker [0-3]/);
+  await run(["nt-catalog"], "sixth");
+  assert.doesNotMatch(fake.calls[5]!.systemPrompt, /# nt-worldbuilding/);
+  assert.doesNotMatch(JSON.stringify(fake.calls[5]!.context.messages), /Assistant marker [0-4]/);
+  // Old JSONL transcripts remain available to the efficiency benchmark, with independent SDK IDs.
+  const paths = (await readdir(f.sessionsDir, { recursive: true })).filter(path => path.endsWith(".jsonl"));
+  const headers = await Promise.all(paths.map(async path => JSON.parse((await readFile(join(f.sessionsDir, path), "utf8")).split("\n")[0]!)));
+  assert.equal(headers.length, 4);
+  assert.equal(new Set(headers.map(header => header.id)).size, 4);
 });

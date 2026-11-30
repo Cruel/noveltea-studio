@@ -103,8 +103,9 @@ export function createTurnNodes(
     const readiness = await narrative(workspace, context, { subcommand: "validate", args: ["--summary", "--readiness"] });
     const storyHasFoundation = state.storyHasFoundation ||
       (!state.draftSha && inspectValidationSummary(readiness.stdout).hasCreativeDirection);
-    const skills = (["nt-story-orchestrate", "nt-story-discovery", "nt-catalog"] as const)
-      .map((name) => inventory.get(name));
+    const plannerSkills: NovelTeaSkillName[] = ["nt-catalog", "nt-story-orchestrate"];
+    if (!storyHasFoundation) plannerSkills.push("nt-story-discovery");
+    const skills = plannerSkills.sort().map(name => inventory.get(name));
     const decisions: LeadDecision[] = [];
     const stagedContext = state.draftSha ? `\nStaged draftSha: ${state.draftSha}` : "";
     const lastValidation = state.validationFeedback &&
@@ -350,7 +351,7 @@ export function createTurnNodes(
         : `Work unit: ${unit.objective}`;
       completed = await runPi(state, context, {
         role: "author", sessionId: writerSessionId,
-        skills: [...skillNames].map((name) => inventory.get(name)),
+        skills: [...skillNames].sort().map((name) => inventory.get(name)),
         tools: [
           ...createPiWorkspaceTools(workspace, { profile: "writer" }),
           createAskAuthorTool(async (prompt) => {

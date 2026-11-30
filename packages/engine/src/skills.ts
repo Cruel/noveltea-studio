@@ -1,6 +1,7 @@
+import { realpathSync } from "node:fs";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, resolve, sep } from "node:path";
 import { isInsideRoot } from "./fs-utils.js";
 
 /**
@@ -137,7 +138,8 @@ export async function resolveInstalledSkills(
     const files: string[] = [];
     await collectSkillFiles(rootDir, rootDir, files);
     const referencesPrefix = join(rootDir, "references") + sep;
-    const referenceFiles = files.filter((filePath) => filePath.startsWith(referencesPrefix));
+    const referenceFiles = files.filter((filePath) => filePath.startsWith(referencesPrefix) &&
+      !["sources.md", "compatibility.md"].includes(basename(filePath))).sort();
 
     for (const filePath of files) {
       allowedReadPaths.add(filePath);
@@ -167,9 +169,23 @@ export async function resolveInstalledSkills(
     list: () => orderedList,
     get: (name: NovelTeaSkillName) => skills[name],
     resolveAllowedReadPath(requestedPath: string): string | null {
-      if (!requestedPath || requestedPath.includes("\0")) return null;
-      const normalized = resolve(requestedPath);
-      return allowedReadPaths.has(normalized) ? normalized : null;
+      if (!requestedPath || requestedPath.includes("\0") || requestedPath.includes("\\")) return null;
+      let candidate = requestedPath;
+      if (requestedPath.startsWith("skill://")) {
+        const [name, ...parts] = requestedPath.slice("skill://".length).split("/");
+        if (!name || !entries.has(name as NovelTeaSkillName) || !parts.length ||
+            parts.some(part => !part || part.startsWith("."))) return null;
+        candidate = join(entries.get(name as NovelTeaSkillName)!.rootDir, ...parts);
+      } else if (!isAbsolute(candidate) || candidate.split(sep).some(part => part === "." || part === "..")) {
+        return null;
+      }
+      if (!allowedReadPaths.has(candidate)) return null;
+      // Recheck the resolved file at read time, not just during inventory construction.
+      try {
+        return realpathSync(candidate) === candidate ? candidate : null;
+      } catch {
+        return null;
+      }
     },
   };
 }
