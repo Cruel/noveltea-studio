@@ -245,18 +245,32 @@ export class SandboxController {
       lease.touched = this.now()
     })
   }
+  private async stopLease(key: string, lease: Lease) {
+    lease.poisoned = true
+    await this.docker.remove(lease.name)
+    // stop/rm kills running exec processes; also settle their RPC handlers
+    // before returning the successful quiescence receipt to the worker.
+    await lease.idle
+    this.leases.delete(key)
+  }
   async dispose(identity: SandboxIdentity, id: string) {
     const key = this.key(identity)
     await this.locked(key, async () => {
       const lease = this.leases.get(key)
       if (!lease || lease.id !== id) throw new SandboxError(409, 'Sandbox lease is not active.')
-      lease.poisoned = true
-      await this.docker.remove(lease.name)
-      // stop/rm kills running exec processes; also settle their RPC handlers
-      // before returning the successful quiescence receipt to snapshotDraft.
-      await lease.idle
-      this.leases.delete(key)
+      await this.stopLease(key, lease)
     })
+  }
+  /** The single trusted worker holds its Thread lifecycle lock across this
+   * request and the catalog mutation, so no new Turn can acquire a lease. */
+  async releaseThread(identity: Pick<SandboxIdentity, 'ownerId' | 'threadId'>) {
+    for (const mode of ['rw', 'ro'] as const) {
+      const key = this.key({ ...identity, mode })
+      await this.locked(key, async () => {
+        const lease = this.leases.get(key)
+        if (lease) await this.stopLease(key, lease)
+      })
+    }
   }
   async reap() {
     await Promise.allSettled([...this.leases.entries()].map(([key, lease]) => this.locked(key, async () => {
@@ -313,6 +327,10 @@ export function createControllerServer(controller: SandboxController, token: str
         const { lease, ...identity } = z.strictObject(leaseFields).parse(body)
         await controller.renew(identity, lease)
         return send(200, { renewed: true })
+      }
+      if (req.url === '/release-thread') {
+        await controller.releaseThread(identitySchema.omit({ mode: true }).parse(body))
+        return send(200, { released: true })
       }
       if (req.url === '/dispose') {
         const { lease, ...identity } = z.strictObject(leaseFields).parse(body)

@@ -7,12 +7,12 @@ function stories(db: QueryExecutor<StudioDb>, ownerId: string, allowLocal: boole
     .innerJoin('repositories as r', join => join.onRef('r.id', '=', 's.repositoryId').onRef('r.ownerId', '=', 's.ownerId'))
     .where('s.ownerId', '=', ownerId)
     .$if(!allowLocal, q => q.where('r.sourceKind', '!=', 'local'))
-    .select(['s.id', 's.title', 's.storySubdir', 's.archivedAt', 'r.archivedAt as repositoryArchivedAt', 'r.sourceKind', 'r.provider'])
+    .select(['s.id', 's.repositoryId', 's.title', 's.storySubdir', 's.archivedAt', 'r.archivedAt as repositoryArchivedAt', 'r.sourceKind', 'r.provider'])
 }
 function storyView(row: Awaited<ReturnType<ReturnType<typeof stories>['execute']>>[number]) {
   const sourceKind = row.sourceKind === 'remote' ? row.provider : row.sourceKind
   if (sourceKind !== 'github' && sourceKind !== 'gitlab' && sourceKind !== 'local' && sourceKind !== 'managed') throw new Error('Invalid repository source')
-  return { id: row.id, title: row.title, storySubdir: row.storySubdir,
+  return { id: row.id, repositoryId: row.repositoryId, archivedAt: row.archivedAt, repositoryArchivedAt: row.repositoryArchivedAt, title: row.title, storySubdir: row.storySubdir,
     sourceKind, effectivelyArchived: !!(row.archivedAt || row.repositoryArchivedAt) }
 }
 function threads(db: QueryExecutor<StudioDb>, ownerId: string, storyId: string) {
@@ -27,18 +27,19 @@ function threadView(row: Awaited<ReturnType<ReturnType<typeof threads>['execute'
 export class WorkspaceNavigation {
   constructor(private readonly db: SharedDatabase<StudioDb>) {}
 
-  async catalog(ownerId: string, allowLocal: boolean) {
+  async catalog(ownerId: string, allowLocal: boolean, includeArchived = false) {
     const rows = await stories(this.db.read, ownerId, allowLocal)
-      .where('s.archivedAt', 'is', null).where('r.archivedAt', 'is', null).orderBy('s.createdAt').orderBy('s.id').execute()
+      .$if(!includeArchived, q => q.where('s.archivedAt', 'is', null).where('r.archivedAt', 'is', null)).orderBy('s.createdAt').orderBy('s.id').execute()
     const activeThreads = await this.db.read.selectFrom('threads as t')
       .innerJoin('stories as s', join => join.onRef('s.id', '=', 't.storyId').onRef('s.ownerId', '=', 't.ownerId'))
       .innerJoin('repositories as r', join => join.onRef('r.id', '=', 's.repositoryId').onRef('r.ownerId', '=', 's.ownerId'))
-      .where('t.ownerId', '=', ownerId).where('t.archivedAt', 'is', null)
-      .where('s.archivedAt', 'is', null).where('r.archivedAt', 'is', null)
+      .where('t.ownerId', '=', ownerId).$if(!includeArchived, q => q.where('t.archivedAt', 'is', null).where('s.archivedAt', 'is', null).where('r.archivedAt', 'is', null))
       .$if(!allowLocal, q => q.where('r.sourceKind', '!=', 'local'))
       .select(['t.id', 't.storyId', 't.title', 't.defaultMode', 't.parentThreadId', 't.archivedAt', 't.lastAccessedAt'])
       .orderBy('t.createdAt').orderBy('t.id').execute()
-    return { stories: rows.map(storyView), threads: activeThreads.map(row => threadView(row, false)) }
+    const views = rows.map(storyView)
+    const archivedStories = new Set(views.filter(s => s.effectivelyArchived).map(s => s.id))
+    return { stories: views, threads: activeThreads.map(row => threadView(row, archivedStories.has(row.storyId))) }
   }
 
   async resolve(ownerId: string, storyId: string, threadId: string | undefined, allowLocal: boolean) {
@@ -70,14 +71,4 @@ export class WorkspaceNavigation {
     })
   }
 
-  async restoreThread(ownerId: string, storyId: string, threadId: string, allowLocal: boolean) {
-    return this.db.withWriteTransaction([{ ownerId, kind: 'owner', id: ownerId }, { ownerId, kind: 'story', id: storyId }, { ownerId, kind: 'thread', id: threadId }], async tx => {
-      const parent = await stories(tx, ownerId, allowLocal).where('s.id', '=', storyId).executeTakeFirst()
-      if (!parent || storyView(parent).effectivelyArchived) return false
-      const updated = await tx.updateTable('threads').set({ archivedAt: null, updatedAt: studioTimestamp(new Date()) })
-        .where('ownerId', '=', ownerId).where('storyId', '=', storyId).where('id', '=', threadId).where('archivedAt', 'is not', null)
-        .returning('id').executeTakeFirst()
-      return !!updated
-    })
-  }
 }

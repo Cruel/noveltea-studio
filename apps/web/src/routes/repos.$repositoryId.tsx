@@ -1,14 +1,15 @@
-import { createFileRoute, redirect, Link } from '@tanstack/react-router'
+import { createFileRoute, redirect, Link, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { z } from 'zod'
 import { getAuthStatus } from '../lib/auth.functions'
-import { getRepositoryDetails, rebindRepository } from '../lib/studio.functions'
+import { getRepositoryDetails, rebindRepository, changeCatalogLifecycle } from '../lib/studio.functions'
 import { StudioShell } from '../components/studio-shell'
 import { repositoryName } from '../components/repository-catalog'
 import { RepositoryDirectoryBrowser } from '../components/repository-directory-browser'
 import { RepositoryStoryList } from '../components/repository-story-list'
 import { PanelSkeleton } from '../components/ui/panel-skeleton'
+import { DeleteThreadDialog } from '../components/delete-thread-dialog'
 import { Button } from '../components/ui/button'
 
 export const Route = createFileRoute('/repos/$repositoryId')({
@@ -23,25 +24,44 @@ function RepositoryDetails() {
   const { user, authMode } = Route.useRouteContext()
   const { repositoryId } = Route.useParams()
   const client = useQueryClient()
+  const navigate = useNavigate()
+  const [deleteOpen, setDeleteOpen] = useState(false)
   const [connectionId, setConnectionId] = useState('')
   const query = useQuery({ queryKey: ['repository-detail', repositoryId, user.id], queryFn: () => getRepositoryDetails({ data: { repositoryId: z.string().uuid().parse(repositoryId) } }), retry: false, refetchOnWindowFocus: false })
   const mutation = useMutation({
     mutationFn: () => rebindRepository({ data: { repositoryId, connectionId } }),
     onSuccess: async () => { await Promise.all([query.refetch(), client.invalidateQueries({ queryKey: ['repository-catalog'] }), client.invalidateQueries({ queryKey: ['workspace'] })]); setConnectionId('') },
   })
+  const lifecycle = useMutation({
+    mutationFn: (action: 'archive' | 'restore' | 'delete') => changeCatalogLifecycle({ data: action === 'delete'
+      ? { kind: 'repository', id: repositoryId, action, confirmed: true }
+      : { kind: 'repository', id: repositoryId, action } }),
+    onSuccess: async (_, action) => {
+      await Promise.all([client.invalidateQueries({ queryKey: ['repository-catalog'] }), client.invalidateQueries({ queryKey: ['workspace'] })])
+      if (action === 'delete') await navigate({ to: '/repos' })
+      else await query.refetch()
+      setDeleteOpen(false)
+    },
+  })
   const data = query.data
   const continuation = useMutation({
     mutationFn: (expectedCommit: string) => getRepositoryDetails({ data: { repositoryId, expectedCommit } }),
     onSuccess: result => client.setQueryData(['repository-detail', repositoryId, user.id], result),
   })
-  const busy = query.isFetching || continuation.isPending || mutation.isPending
+  const busy = query.isFetching || continuation.isPending || mutation.isPending || lifecycle.isPending
   return <StudioShell user={user} authMode={authMode}><main className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6"><div className="mx-auto grid max-w-3xl gap-4">
     <Link to="/repos" className="text-sm text-primary">Back to repositories</Link>
     {query.isPending ? <PanelSkeleton label="Loading repository…" /> : !data || query.isError ? <p role="alert">Repository not found or inaccessible.</p> : <>
       <h1 className="text-xl font-semibold break-all">{repositoryName(data.repository)}</h1>
       <p className="text-sm text-muted-foreground">{data.repository.sourceKind === 'remote' ? data.repository.provider + ' · ' + (data.repository.defaultBranch ?? 'No default branch') : data.repository.sourceKind}{data.repository.archivedAt ? ' · Archived' : ''}</p>
       {data.warning && <p role="alert" className="text-destructive">{data.warning}</p>}
-      {data.repository.sourceKind === 'remote' && <div className="grid gap-2">
+      <div className="flex gap-2">
+        <Button variant="outline" disabled={busy} onClick={() => lifecycle.mutate(data.repository.archivedAt ? 'restore' : 'archive')}>{data.repository.archivedAt ? 'Restore Repository' : 'Archive Repository'}</Button>
+        <Button variant="destructive" disabled={busy} onClick={() => { lifecycle.reset(); setDeleteOpen(true) }}>Delete Repository</Button>
+      </div>
+      {lifecycle.error && !deleteOpen && <p role="alert">{lifecycle.error.message}</p>}
+      <DeleteThreadDialog kind="repository" title={deleteOpen ? repositoryName(data.repository) : undefined} busy={lifecycle.isPending} error={lifecycle.error?.message ?? ''} onClose={() => setDeleteOpen(false)} onConfirm={() => lifecycle.mutate('delete')} />
+      {data.repository.sourceKind === 'remote' && !data.repository.archivedAt && <div className="grid gap-2">
         <div className="flex items-center gap-2"><Button variant="outline" size="sm" disabled={busy} onClick={() => void query.refetch()}>Refresh metadata</Button><Link to="/settings" search={{ section: 'git', returnTo: '/repos/' + repositoryId }}>Git connections</Link></div>
         <label htmlFor="rebind-connection">Git identity</label>
         <div className="flex gap-2"><select id="rebind-connection" className="min-w-0 flex-1 rounded-md border bg-background p-1" value={connectionId || data.repository.connectionId || ''} onChange={e => setConnectionId(e.target.value)}>

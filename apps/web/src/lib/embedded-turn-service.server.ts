@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { StoryEngine, parseResumeResponse, type StoryEngineOptions, type ThreadInspection, type ThreadKey } from '@noveltea/engine'
-import type { StudioStore } from '../db/studio-store'
+import type { StudioStore, CatalogResource } from '../db/studio-store'
 import type { KyselySteeringStore } from '../db/steering-store'
 import type { StoryRepoManager } from './story-repo.server'
 import type { SettingsService } from './settings.server'
@@ -181,8 +181,8 @@ export class EmbeddedTurnService implements TurnService {
     const key = { ownerId, threadId }
     const objective = z.string().trim().min(1).max(100_000).parse(input.objective)
     await this.launch(key, async () => {
+      await this.store.assertActiveThread(key.ownerId, key.threadId)
       const { thread, storyRoot } = await this.repos.resolveThread(ownerId, threadId)
-      if (thread.archivedAt) throw new StudioClientError(409, 'Thread is archived')
       const previous = await this.engine.inspectThread({ ...key, historyLimit: 1 })
       if (previous && !['completed', 'cancelled'].includes(previous.status)) throw new StudioClientError(409, 'Resume the unfinished Turn first')
       if (previous?.checkpointId !== thread.forkedFromCheckpointId) await this.summarize(key, previous)
@@ -201,8 +201,8 @@ export class EmbeddedTurnService implements TurnService {
   async resumeTurn(input: ResumeRequest) {
     const key = { ownerId: input.ownerId, threadId: input.threadId }
     await this.launch(key, async () => {
+      await this.store.assertActiveThread(key.ownerId, key.threadId)
       const { thread } = await this.repos.resolveThread(key.ownerId, key.threadId)
-      if (thread.archivedAt) throw new StudioClientError(409, 'Thread is archived')
       const previous = await this.engine.inspectThread({ ...key, historyLimit: input.rewind ? undefined : 1 })
       if (!previous) throw new StudioClientError(409, 'No resumable Turn')
       let selected: Pick<ThreadInspection, 'pendingAuthorPrompt' | 'usage' | 'budget'> = previous
@@ -234,7 +234,7 @@ export class EmbeddedTurnService implements TurnService {
   }
 
   async queueSteering(input: ThreadKey & { message: string }) {
-    await this.store.getThread(input.ownerId, input.threadId)
+    await this.store.assertActiveThread(input.ownerId, input.threadId)
     // The engine's accepting activity is authoritative; it rejects late or idle Steering.
     return this.engine.queueSteering(input)
   }
@@ -247,7 +247,7 @@ export class EmbeddedTurnService implements TurnService {
   }
 
   async cancelTurn(key: ThreadKey) {
-    const thread = await this.store.getThread(key.ownerId, key.threadId)
+    const thread = await this.store.assertActiveThread(key.ownerId, key.threadId)
     if (this.running.has(keyOf(key))) {
       const accepted = await this.engine.cancelTurn(key)
       if (accepted) this.changed(key)
@@ -326,7 +326,7 @@ export class EmbeddedTurnService implements TurnService {
     try { return await mutate() } finally { this.lifecycle.delete(id) }
   }
 
-  private async idleMutation<T>(key: ThreadKey, mutate: () => Promise<T>, deletesThread = false): Promise<T> {
+  private async idleMutation<T>(key: ThreadKey, mutate: () => Promise<T>, deletesThread = false, allowUnfinished = false): Promise<T> {
     // Acquire the same exclusion as launch before the first await; hold it
     // through all Git, checkpoint and application-store cleanup.
     const id = keyOf(key)
@@ -335,7 +335,7 @@ export class EmbeddedTurnService implements TurnService {
     let succeeded = false
     try {
       const inspection = await this.engine.inspectThread({ ...key, historyLimit: 1 })
-      if (inspection && ['active', 'paused', 'interrupted'].includes(inspection.status)) {
+      if (inspection && (inspection.status === 'active' || (!allowUnfinished && ['paused', 'interrupted'].includes(inspection.status)))) {
         throw new StudioClientError(409, 'Settle or cancel the unfinished Turn first')
       }
       const result = await mutate()
@@ -356,7 +356,11 @@ export class EmbeddedTurnService implements TurnService {
   }
 
   async archiveThread(key: ThreadKey) {
-    await this.withIdleThread(key, () => this.repos.archiveThread(key.ownerId, key.threadId))
+    await this.withIdleThread(key, async () => {
+      await this.assertPublicationSettled(key)
+      await this.repos.quiesceThread(key.ownerId, key.threadId)
+      await this.repos.archiveThread(key.ownerId, key.threadId)
+    })
   }
 
   async deleteThread(key: ThreadKey) {
@@ -365,11 +369,93 @@ export class EmbeddedTurnService implements TurnService {
       // Refuse dirty worktrees before destroying any execution history. Keep
       // application identity until both other stores have been cleaned so a
       // partial failure can be retried through the same owner-scoped service.
-      await this.repos.removeThreadWorktree(key.ownerId, key.threadId)
-      await this.engine.deleteThreadCheckpoints(key)
-      await this.store.deleteThread(key.ownerId, key.threadId)
-      this.traces.delete(keyOf(key))
+      await this.repos.serializeAttachments(async () => {
+        await this.assertPublicationSettled(key)
+        await this.repos.preflightThreadDeletion(key.ownerId, key.threadId)
+        await this.repos.quiesceThread(key.ownerId, key.threadId)
+        await this.deleteThreadLocked(key)
+      })
     }, true))
+  }
+
+  private async assertPublicationSettled(key: ThreadKey) {
+    if ((await this.store.getPublication(key.ownerId, key.threadId))?.phase === 'pending')
+      throw new StudioClientError(409, 'Reconcile the pending Publication before archiving or deleting.')
+  }
+
+  private async deleteThreadLocked(key: ThreadKey) {
+    // Keep the row archived and addressable for retry after a partially completed cleanup.
+    await this.store.setCatalogArchive(key.ownerId, 'thread', key.threadId, true)
+    await this.repos.removeThreadWorktreeLocked(key.ownerId, key.threadId)
+    await this.engine.deleteThreadCheckpoints(key)
+    await this.repos.removeThreadOwnedState(key.ownerId, key.threadId)
+    await this.store.deleteThread(key.ownerId, key.threadId)
+    this.traces.delete(keyOf(key))
+  }
+
+  async catalogLifecycle(ownerId: string, kind: CatalogResource, id: string, action: 'archive' | 'restore' | 'delete') {
+    if (kind === 'thread') {
+      const key = { ownerId, threadId: id }
+      const thread = await this.store.getThread(ownerId, id)
+      const story = await this.store.getStory(ownerId, thread.storyId)
+      await this.repos.assertCatalogAllowed(ownerId, story.repositoryId)
+      if (action === 'archive') return this.archiveThread(key)
+      if (action === 'delete') return this.deleteThread(key)
+      return this.withLifecycle(key, () => this.idleMutation(key, () => this.repos.serializeAttachments(async () => {
+        // A failed destructive cleanup must not resurrect an unusable attachment.
+        await this.repos.resolveThread(ownerId, id)
+        await this.store.setCatalogArchive(ownerId, kind, id, false)
+      }), false, true))
+    }
+    await this.repos.serializeAttachments(async () => {
+      const story = kind === 'story' ? await this.store.getStory(ownerId, id) : undefined
+      const repository = await this.repos.assertCatalogAllowed(ownerId, story?.repositoryId ?? id)
+      const stories = story ? [story] : await this.store.repositoryStories(ownerId, id)
+      const keys: ThreadKey[] = []
+      for (const story of stories) for (const thread of await this.store.listThreads(ownerId, story.id, true))
+        keys.push({ ownerId, threadId: thread.id })
+      // Acquire every descendant's lifecycle/Turn exclusion before mutating any
+      // catalog row. Attachment serialization prevents new Stories/Threads/forks.
+      const lock = async (index: number): Promise<void> => {
+        const key = keys[index]
+        if (key) return this.withLifecycle(key, () => this.idleMutation(key, () => lock(index + 1), action === 'delete', action === 'restore'))
+        if (action === 'restore') {
+          await this.repos.assertRepositoryRestorable(ownerId, repository.id)
+          for (const key of keys) {
+            const thread = await this.store.getThread(ownerId, key.threadId)
+            const story = await this.store.getStory(ownerId, thread.storyId)
+            // Independently archived descendants remain inaccessible for authoring.
+            if (!thread.archivedAt && (kind === 'story' || !story.archivedAt))
+              await this.repos.resolveThread(ownerId, key.threadId)
+          }
+          await this.store.setCatalogArchive(ownerId, kind, id, false)
+          return
+        }
+        for (const key of keys) await this.assertPublicationSettled(key)
+        if (action === 'archive') {
+          for (const key of keys) await this.repos.quiesceThread(ownerId, key.threadId)
+          await this.store.setCatalogArchive(ownerId, kind, id, true)
+          return
+        }
+        for (const key of keys) await this.repos.preflightThreadDeletion(ownerId, key.threadId)
+        if (kind === 'repository') {
+          const expected = await Promise.all(keys.map(async key => (await this.store.getThread(ownerId, key.threadId)).worktreePath))
+          await this.repos.preflightRepositoryDeletion(ownerId, id, expected)
+        }
+        for (const key of keys) await this.repos.quiesceThread(ownerId, key.threadId)
+        await this.store.setCatalogArchive(ownerId, kind, id, true)
+        for (const key of keys) await this.deleteThreadLocked(key)
+        for (const story of stories) {
+          await this.repos.removeStoryInitialization(ownerId, story.id)
+          await this.store.deleteCatalogParent(ownerId, 'story', story.id)
+        }
+        if (kind === 'repository') {
+          await this.repos.removeRepositoryStorage(ownerId, id)
+          await this.store.deleteCatalogParent(ownerId, kind, id)
+        }
+      }
+      await lock(0)
+    })
   }
 
   async forkThread(input: ForkRequest) {

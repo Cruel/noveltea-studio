@@ -180,6 +180,9 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     }
     assert.equal((await post('Duplicate Turn', 'autonomous')).status, 409)
     await assert.rejects(service.deleteThread(key), /already running/)
+    const activeStory = await store.getStory(key.ownerId, (await store.getThread(key.ownerId, key.threadId)).storyId)
+    await assert.rejects(service.catalogLifecycle(key.ownerId, 'story', activeStory.id, 'archive'), /already running/)
+    await assert.rejects(service.catalogLifecycle(key.ownerId, 'repository', activeStory.repositoryId, 'delete'), /already running/)
     const mid = await connect()
     assert.equal(mid.view.busy, true)
     assert.equal(mid.view.inspection?.status, 'active')
@@ -580,7 +583,8 @@ async function hitlFixture(t: import('node:test').TestContext, steps: Step[], ex
     try { const frame = await readFrame(reader); assert.equal(frame.name, 'snapshot'); return frame.data as ThreadView }
     finally { await reader.cancel() }
   }
-  return { key, base, steps, inspect, settle, snapshot, request, store, source, gitAt: git,
+  return { key, base, steps, inspect, settle, snapshot, request, store, source, gitAt: git, repos, story,
+    lifecycle: (kind: 'repository' | 'story' | 'thread', id: string, action: 'archive' | 'restore' | 'delete', owner = key.ownerId) => service.catalogLifecycle(owner, kind, id, action),
     get inspector() { return worker?.inspector ?? embedded.inspector },
     deleteThread: (target = key) => service.deleteThread(target),
     subscribeEvents: (listener: (event: ServiceEvent) => void) => embedded.subscribeEvents(key, listener),
@@ -1033,6 +1037,72 @@ test('Thread deletion removes execution checkpoints, preserves Git and fork inde
 test('Thread deletion removes execution checkpoints, preserves Git and fork independence, and retries partial failure (Postgres)', { timeout: 30_000, skip: !pgUrl },
   t => withDisposablePostgres(pgUrl!, options => deletionWorkflow(t, options)))
 
+async function catalogLifecycleWorkflow(t: import('node:test').TestContext, database?: DatabaseOptions) {
+  const f = await hitlFixture(t, [dispatch(), finish], true, database)
+  const { ownerId, threadId } = f.key
+  const repositoryId = f.story.repositoryId
+  const sibling = await f.repos.createThread(ownerId, f.story.id, 'Independent')
+  await assert.rejects(f.lifecycle('repository', repositoryId, 'archive', 'other'))
+  await f.lifecycle('thread', sibling.id, 'archive')
+  const archived = (await f.store.getThread(ownerId, sibling.id)).archivedAt
+  await f.lifecycle('repository', repositoryId, 'archive')
+  assert.equal((await f.store.getThread(ownerId, threadId)).archivedAt, null)
+  assert.equal((await f.store.getThread(ownerId, sibling.id)).archivedAt, archived)
+  assert.equal((await f.store.navigation.resolve(ownerId, f.story.id, threadId, true))?.thread?.effectivelyArchived, true)
+  assert.equal((await f.request('POST', { objective: 'No authoring', mode: 'collaborative' })).status, 409)
+  await assert.rejects(f.repos.createThread(ownerId, f.story.id, 'Blocked'))
+  await f.lifecycle('story', f.story.id, 'archive')
+  await f.lifecycle('repository', repositoryId, 'restore')
+  assert.equal((await f.store.navigation.resolve(ownerId, f.story.id, threadId, true))?.thread?.effectivelyArchived, true)
+  await f.lifecycle('story', f.story.id, 'restore')
+  assert.equal((await f.store.navigation.resolve(ownerId, f.story.id, threadId, true))?.thread?.effectivelyArchived, false)
+  assert.equal((await f.store.navigation.resolve(ownerId, f.story.id, sibling.id, true))?.thread?.effectivelyArchived, true)
+  await f.lifecycle('thread', sibling.id, 'restore')
+  await writeFile(join(sibling.worktreePath, 'uncommitted.md'), 'keep me')
+  await assert.rejects(f.lifecycle('repository', repositoryId, 'delete'), /uncommitted/)
+  assert.equal((await f.store.getRepository(ownerId, repositoryId))?.archivedAt, null)
+  assert.ok(await stat((await f.store.getThread(ownerId, threadId)).worktreePath))
+  await rm(join(sibling.worktreePath, 'uncommitted.md'))
+  f.failNextCheckpointDeletion()
+  await assert.rejects(f.lifecycle('repository', repositoryId, 'delete'), /Simulated saver deletion failure/)
+  assert.ok((await f.store.getRepository(ownerId, repositoryId))?.archivedAt)
+  await f.lifecycle('repository', repositoryId, 'delete')
+  assert.equal(await f.store.getRepository(ownerId, repositoryId), undefined)
+  assert.deepEqual(await f.store.repositoryStories(ownerId, repositoryId), [])
+  assert.equal(f.gitAt(f.source, 'rev-parse', 'HEAD'), f.base)
+  assert.equal(f.gitAt(f.source, 'status', '--porcelain'), '')
+  assert.equal(f.gitAt(f.source, 'rev-parse', sibling.branchName), f.base)
+}
+
+test('catalog lifecycle protects external Git, independently archived children and retryable deletion (SQLite)', { timeout: 30_000 }, t => catalogLifecycleWorkflow(t))
+test('catalog lifecycle protects external Git, independently archived children and retryable deletion (Postgres)', { timeout: 30_000, skip: !pgUrl },
+  t => withDisposablePostgres(pgUrl!, options => catalogLifecycleWorkflow(t, options)))
+
+test('catalog lifecycle crosses the private worker RPC boundary', async t => {
+  const f = await hitlFixture(t, [], true, undefined, true)
+  await f.lifecycle('repository', f.story.repositoryId, 'archive')
+  assert.equal((await f.request('POST', { objective: 'Blocked', mode: 'collaborative' })).status, 409)
+  await f.lifecycle('repository', f.story.repositoryId, 'restore')
+  await f.lifecycle('story', f.story.id, 'delete')
+  assert.deepEqual(await f.store.repositoryStories(f.key.ownerId, f.story.repositoryId), [])
+  assert.ok(await stat(f.source))
+})
+
+test('catalog lifecycle removes only the selected Studio-owned repository storage', async t => {
+  const f = await hitlFixture(t, [])
+  const owner = f.key.ownerId
+  const managed = await f.repos.createStory(owner, { sourceKind: 'managed', title: 'Managed' })
+  const [thread] = await f.store.listThreads(owner, managed.id)
+  assert.ok(thread)
+  const head = f.gitAt(thread.worktreePath, 'rev-parse', 'HEAD')
+  await f.lifecycle('thread', thread.id, 'delete')
+  assert.equal(f.gitAt(managed.repoPath, 'for-each-ref', '--format=%(refname)', 'refs/heads/' + thread.branchName), '')
+  assert.equal(f.gitAt(managed.repoPath, 'rev-parse', 'refs/noveltea/history/' + head), head)
+  await f.lifecycle('repository', managed.repositoryId, 'delete')
+  await assert.rejects(stat(managed.repoPath))
+  assert.ok(await stat(f.source))
+})
+
 test('SSE abort unsubscribes during initial inspection and after opening', async () => {
   const key = { ownerId: 'owner', threadId: 'thread' }
   const snapshot: ThreadView = { messages: [], inspection: null, busy: false, defaultMode: 'collaborative' }
@@ -1069,6 +1139,8 @@ test('paused cancellation preserves its previous Trace and starts a distinct can
   const f = await hitlFixture(t, [request => tool(request, 'ask_author', { questions: [{ id: 'setting', prompt: 'Where?' }] })])
   const paused = await f.start()
   assert.equal(paused.inspection?.status, 'paused')
+  await assert.rejects(f.lifecycle('repository', f.story.repositoryId, 'archive'), /unfinished Turn/)
+  await assert.rejects(f.lifecycle('story', f.story.id, 'delete'), /unfinished Turn/)
   const trace = readTrace(paused.messages.at(-1)!.payloadJson)
   assert.equal(trace?.status, 'paused')
   assert.equal((await f.request('POST', { action: 'cancel' })).status, 202)

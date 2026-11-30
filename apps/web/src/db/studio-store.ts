@@ -12,6 +12,7 @@ import { storedStudioJson, studioTimestamp } from './kysely-values'
 const now = () => studioTimestamp(new Date())
 const guard = (ownerId: string, kind: WriteGuard['kind'], id: string): WriteGuard => ({ ownerId, kind, id })
 
+export type CatalogResource = 'repository' | 'story' | 'thread'
 export type StorySource = 'managed' | 'local' | 'github' | 'gitlab'
 export type StoryInput = Pick<Stories, 'id' | 'title' | 'storySubdir'> & { repositoryId?: string; sourceKind: StorySource; repoPath: string; localCommonDir?: string; connectionId?: string | null } & Partial<Pick<Repositories, 'remoteRepoId' | 'remoteFullName' | 'defaultBranch'>>
 export type ThreadInput = Pick<Threads, 'id' | 'storyId' | 'title' | 'branchName' | 'worktreePath'> & Partial<Pick<Threads, 'parentThreadId' | 'forkedFromCheckpointId' | 'forkedFromCommitSha' | 'defaultMode' | 'roleOverridesJson' | 'budgetOverridesJson' | 'baseSha' | 'publicationTargetBranch' | 'publicationTargetState'>>
@@ -104,6 +105,7 @@ export class StudioStore {
         .where('provider', '=', provider).where('remoteRepoId', '=', remote.id).executeTakeFirst()
       if (existing) {
         if (existing.connectionId !== connectionId) throw new StudioClientError(409, 'Repository is already registered. Rebind it explicitly.')
+        if (existing.archivedAt) return existing
         if (existing.remoteFullName === remote.fullName && existing.defaultBranch === (remote.defaultBranch || null)) return existing
         return tx.updateTable('repositories').set({ remoteFullName: remote.fullName, defaultBranch: remote.defaultBranch || null, updatedAt: now() })
           .where('ownerId', '=', ownerId).where('id', '=', existing.id).returningAll().executeTakeFirstOrThrow()
@@ -141,7 +143,7 @@ export class StudioStore {
         throw new StudioClientError(409, 'Git connection changed. Reauthorize or retry.')
       const current = await tx.selectFrom('repositories').selectAll().where('ownerId', '=', ownerId).where('id', '=', repositoryId)
         .where('provider', '=', provider).where('connectionId', '=', connectionId).where('remoteRepoId', '=', remote.id).executeTakeFirst()
-      if (!current) throw new StudioClientError(409, 'Repository binding changed. Retry.')
+      if (!current || current.archivedAt) throw new StudioClientError(409, 'Repository is archived or its binding changed. Retry.')
       if (current.remoteFullName === remote.fullName && current.defaultBranch === (remote.defaultBranch || null)) return current
       const result = await tx.updateTable('repositories').set({ remoteFullName: remote.fullName, defaultBranch: remote.defaultBranch || null, updatedAt: now() })
         .where('ownerId', '=', ownerId).where('id', '=', repositoryId).where('provider', '=', provider)
@@ -188,8 +190,42 @@ export class StudioStore {
 
   listThreads(ownerId: string, storyId: string, includeArchived = false) {
     let query = this.db.read.selectFrom('threads').selectAll().where('ownerId', '=', ownerId).where('storyId', '=', storyId)
-    if (!includeArchived) query = query.where('archivedAt', 'is', null)
+    if (!includeArchived) query = query.where('archivedAt', 'is', null).where(eb => eb.exists(
+      eb.selectFrom('stories as s').innerJoin('repositories as r', join => join.onRef('r.id', '=', 's.repositoryId').onRef('r.ownerId', '=', 's.ownerId'))
+        .select('s.id').whereRef('s.id', '=', 'threads.storyId').whereRef('s.ownerId', '=', 'threads.ownerId')
+        .where('s.archivedAt', 'is', null).where('r.archivedAt', 'is', null)))
     return query.orderBy('createdAt').orderBy('id').execute()
+  }
+
+  async assertActiveThread(ownerId: string, id: string, db: QueryExecutor<StudioDb> = this.db.read) {
+    const thread = await db.selectFrom('threads').selectAll().where('ownerId', '=', ownerId).where('id', '=', id).executeTakeFirstOrThrow()
+    const story = await catalog(db).where('stories.ownerId', '=', ownerId).where('stories.id', '=', thread.storyId).executeTakeFirstOrThrow()
+    if (thread.archivedAt || story.archivedAt || story.repositoryArchivedAt)
+      throw new StudioClientError(409, 'Thread, Story or Repository is archived.')
+    return thread
+  }
+
+  setCatalogArchive(ownerId: string, kind: CatalogResource, id: string, archived: boolean) {
+    const table = kind === 'repository' ? 'repositories' : kind === 'story' ? 'stories' : 'threads'
+    return this.db.withWriteTransaction([guard(ownerId, 'owner', ownerId), guard(ownerId, kind, id)], async tx => {
+      const row = await tx.selectFrom(table).select(['id', 'archivedAt']).where('ownerId', '=', ownerId).where('id', '=', id).executeTakeFirstOrThrow()
+      if (!!row.archivedAt !== archived)
+        await tx.updateTable(table).set({ archivedAt: archived ? now() : null, updatedAt: now() }).where('ownerId', '=', ownerId).where('id', '=', id).execute()
+    })
+  }
+
+  deleteCatalogParent(ownerId: string, kind: 'repository' | 'story', id: string) {
+    return this.db.withWriteTransaction([guard(ownerId, 'owner', ownerId), guard(ownerId, kind, id)], async tx => {
+      if (kind === 'repository') {
+        await tx.deleteFrom('repositoryBootstrapIntents').where('ownerId', '=', ownerId).where('repositoryId', '=', id).execute()
+        await tx.deleteFrom('repositories').where('ownerId', '=', ownerId).where('id', '=', id).returning('id').executeTakeFirstOrThrow()
+      } else {
+        // Never use the Thread FK cascade as a substitute for checkpoint/worktree cleanup.
+        const child = await tx.selectFrom('threads').select('id').where('ownerId', '=', ownerId).where('storyId', '=', id).executeTakeFirst()
+        if (child) throw new StudioClientError(409, 'Clean up dependent Threads first.')
+        await tx.deleteFrom('stories').where('ownerId', '=', ownerId).where('id', '=', id).returning('id').executeTakeFirstOrThrow()
+      }
+    })
   }
 
   listRecoveryThreads() {
@@ -201,8 +237,11 @@ export class StudioStore {
   }
 
   createThread(ownerId: string, input: ThreadInput) {
-    return this.db.withWriteTransaction([guard(ownerId, 'story', input.storyId), guard(ownerId, 'thread', input.id)], async tx =>
-      tx.insertInto('threads').values(threadValues(ownerId, input)).returningAll().executeTakeFirstOrThrow())
+    return this.db.withWriteTransaction([guard(ownerId, 'owner', ownerId), guard(ownerId, 'story', input.storyId), guard(ownerId, 'thread', input.id)], async tx => {
+      const story = await catalog(tx).where('stories.ownerId', '=', ownerId).where('stories.id', '=', input.storyId).executeTakeFirstOrThrow()
+      if (story.archivedAt || story.repositoryArchivedAt) throw new StudioClientError(409, 'Story or Repository is archived.')
+      return tx.insertInto('threads').values(threadValues(ownerId, input)).returningAll().executeTakeFirstOrThrow()
+    })
   }
 
   renameThread(ownerId: string, id: string, title: string) {
@@ -210,13 +249,15 @@ export class StudioStore {
   }
 
   archiveThread(ownerId: string, id: string) {
-    return this.updateThread(ownerId, id, { archivedAt: now() })
+    return this.setCatalogArchive(ownerId, 'thread', id, true)
   }
 
   private updateThread(ownerId: string, id: string, values: Partial<Pick<Threads, 'title' | 'archivedAt'>>) {
-    return this.db.withWriteTransaction([guard(ownerId, 'thread', id)], async tx =>
-      tx.updateTable('threads').set({ ...values, updatedAt: now() })
-        .where('ownerId', '=', ownerId).where('id', '=', id).returningAll().executeTakeFirstOrThrow())
+    return this.db.withWriteTransaction([guard(ownerId, 'owner', ownerId), guard(ownerId, 'thread', id)], async tx => {
+      await this.assertActiveThread(ownerId, id, tx)
+      return tx.updateTable('threads').set({ ...values, updatedAt: now() })
+        .where('ownerId', '=', ownerId).where('id', '=', id).returningAll().executeTakeFirstOrThrow()
+    })
   }
 
   deleteThread(ownerId: string, id: string) {
@@ -262,11 +303,13 @@ export class StudioStore {
   }
 
   setThreadSettings(ownerId: string, id: string, settings: ThreadSettings) {
-    return this.db.withWriteTransaction([guard(ownerId, 'thread', id)], async tx =>
-      tx.updateTable('threads').set({
+    return this.db.withWriteTransaction([guard(ownerId, 'owner', ownerId), guard(ownerId, 'thread', id)], async tx => {
+      await this.assertActiveThread(ownerId, id, tx)
+      return tx.updateTable('threads').set({
         defaultMode: settings.mode, roleOverridesJson: storedStudioJson(settings.profiles),
         budgetOverridesJson: storedStudioJson(settings.budget), updatedAt: now(),
-      }).where('ownerId', '=', ownerId).where('id', '=', id).returningAll().executeTakeFirstOrThrow())
+      }).where('ownerId', '=', ownerId).where('id', '=', id).returningAll().executeTakeFirstOrThrow()
+    })
   }
 
   appendMessage(ownerId: string, input: Omit<ThreadMessages, 'ownerId' | 'createdAt'>) {

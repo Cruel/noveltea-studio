@@ -9,9 +9,9 @@ import { Button } from './ui/button'
 import { SettingsOverlay } from './settings-panel'
 import { Inspector, type InspectorSelection } from './story-inspector'
 import type { InspectorRevision, TraceHighlight } from '../lib/story-inspector'
-import { archiveThread, createStory, createThread, deleteThread, getWorkspace, renameThread } from '../lib/studio.functions'
+import { changeCatalogLifecycle, createStory, createThread, getWorkspace, renameThread } from '../lib/studio.functions'
 
-import { resolveWorkspace, restoreWorkspaceThread } from '../lib/workspace-navigation.functions'
+import { resolveWorkspace } from '../lib/workspace-navigation.functions'
 import { NewStoryForm, sourceLabels, type StorySource } from './remote-repository-browser'
 import { Input } from './ui/input'
 import { Field, FieldLabel } from './ui/field'
@@ -21,7 +21,6 @@ import { Dialog, DialogContent, DialogTitle } from './ui/dialog'
 import { DeleteThreadDialog } from './delete-thread-dialog'
 import { Skeleton } from './ui/skeleton'
 
-type Workspace = Awaited<ReturnType<typeof getWorkspace>>
 type Selection = NonNullable<Awaited<ReturnType<typeof resolveWorkspace>>>
 type Action = () => Promise<void | 'navigated'>
 
@@ -36,7 +35,8 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
   const [form, setForm] = useState<'story' | 'thread' | 'rename' | null>(null)
   const [name, setName] = useState('')
   const [actionError, setActionError] = useState('')
-  const [deleteTarget, setDeleteTarget] = useState<Workspace['threads'][number] | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<{ kind: 'story' | 'thread'; id: string; title: string; storyId: string } | null>(null)
+  const [showArchives, setShowArchives] = useState(false)
 
   // The loader's authorized exact selection is the only authority. Catalog
   // refreshes may update visible labels, but can never substitute a Thread.
@@ -45,8 +45,8 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
   const catalogThread = selectedThread && data?.threads.find(t => t.id === selectedThread.id && t.storyId === selectedThread.storyId)
   const thread = selectedThread && { ...selectedThread,
     title: catalogThread?.title ?? selectedThread.title, defaultMode: catalogThread?.defaultMode ?? selectedThread.defaultMode }
-  const stories = data?.stories ?? []
-  const threads = data?.threads.filter(t => t.storyId === story?.id) ?? []
+  const stories = [...(data?.stories ?? []), ...(showArchives ? data?.archivedStories ?? [] : [])]
+  const threads = [...(data?.threads ?? []), ...(showArchives || story?.effectivelyArchived ? data?.archivedThreads ?? [] : [])].filter(t => t.storyId === story?.id)
   const archived = !!thread?.effectivelyArchived || !!story?.effectivelyArchived
   const goStory = (storyId: string) => navigate({ to: '/stories/$storyId', params: { storyId } })
   const goThread = (storyId: string, threadId: string) => navigate({ to: '/stories/$storyId/$threadId', params: { storyId, threadId } })
@@ -71,7 +71,11 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
       // Navigation already reloads the authorized destination. Invalidating it
       // again can cancel a just-started route loader on the next navigation.
       if (outcome !== 'navigated') {
-        await queryClient.invalidateQueries({ queryKey: ['workspace'] })
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['workspace'] }),
+          queryClient.invalidateQueries({ queryKey: ['repository-catalog'] }),
+          queryClient.invalidateQueries({ queryKey: ['repository-detail'] }),
+        ])
         await router.invalidate({ sync: true })
       }
       setForm(null); setDeleteTarget(null)
@@ -102,13 +106,13 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
 
   return <main className="workspace">
     <WorkspaceLayout inspectorRequest={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} sidebar={close => <>
-          <div className="section-heading"><span>Stories</span><IconButton label="New Story" disabled={busy} onClick={() => { close(); openForm('story') }}><Plus /></IconButton></div>
+          <div className="section-heading"><span>Stories</span><IconButton label={showArchives ? 'Hide archives' : 'Show archives'} aria-pressed={showArchives} onClick={() => setShowArchives(value => !value)}><Archive /></IconButton><IconButton label="New Story" disabled={busy} onClick={() => { close(); openForm('story') }}><Plus /></IconButton></div>
           {stories.map(s => <Link to="/stories/$storyId" params={{ storyId: s.id }} preload={false} key={s.id} className="navigation no-underline" aria-description={s.sourceKind === 'managed' ? 'Studio-managed repository' : s.sourceKind === 'local' ? 'Connected local repository' : 'Connected ' + sourceLabels[s.sourceKind as StorySource] + ' repository'} aria-current={story?.id === s.id ? 'true' : undefined}
-            aria-disabled={busy || undefined} onClick={event => { if (busy) event.preventDefault(); else close() }}>{s.sourceKind !== 'managed' ? <FolderGit2 size={16} aria-hidden="true" /> : <Folder size={16} aria-hidden="true" />}<span>{s.title}</span><small className="nav-badge" title={s.sourceKind === 'managed' ? 'Studio-managed repository' : s.sourceKind === 'local' ? 'Connected local repository' : 'Connected ' + sourceLabels[s.sourceKind as StorySource] + ' repository'} aria-hidden="true">{s.sourceKind === 'managed' ? 'Managed' : s.sourceKind === 'local' ? 'Local' : sourceLabels[s.sourceKind as StorySource]}</small></Link>)}
+            aria-disabled={busy || undefined} onClick={event => { if (busy) event.preventDefault(); else close() }}>{s.sourceKind !== 'managed' ? <FolderGit2 size={16} aria-hidden="true" /> : <Folder size={16} aria-hidden="true" />}<span>{s.title}{s.effectivelyArchived ? ' (Archived)' : ''}</span><small className="nav-badge" title={s.sourceKind === 'managed' ? 'Studio-managed repository' : s.sourceKind === 'local' ? 'Connected local repository' : 'Connected ' + sourceLabels[s.sourceKind as StorySource] + ' repository'} aria-hidden="true">{s.sourceKind === 'managed' ? 'Managed' : s.sourceKind === 'local' ? 'Local' : sourceLabels[s.sourceKind as StorySource]}</small></Link>)}
           {!stories.length && <p className="hint">Create or connect a Story to begin.</p>}
           <div className="section-heading thread-heading"><span>Threads</span><IconButton label="New Thread" disabled={busy || !story || !!story.effectivelyArchived} onClick={() => { close(); openForm('thread') }}><Plus /></IconButton></div>
           {threads.map(t => <Link to="/stories/$storyId/$threadId" params={{ storyId: t.storyId, threadId: t.id }} preload={false} key={t.id} className="navigation no-underline" aria-description={t.parentThreadId ? 'Forked Thread' : undefined} aria-current={thread?.id === t.id ? 'true' : undefined}
-            aria-disabled={busy || undefined} onClick={event => { if (busy) event.preventDefault(); else close() }}><GitBranch size={15} aria-hidden="true" /><span>{t.title}</span>{t.parentThreadId && <small className="nav-badge" title="Forked Thread" aria-hidden="true"><GitFork size={12} />Fork</small>}</Link>)}
+            aria-disabled={busy || undefined} onClick={event => { if (busy) event.preventDefault(); else close() }}><GitBranch size={15} aria-hidden="true" /><span>{t.title}{t.effectivelyArchived ? ' (Archived)' : ''}</span>{t.parentThreadId && <small className="nav-badge" title="Forked Thread" aria-hidden="true"><GitFork size={12} />Fork</small>}</Link>)}
         </>} chat={<>
           <div className="chat-header"><div><strong>{thread?.title ?? 'No Thread selected'}</strong><div className="muted">{story?.title ?? 'Story workspace'}</div></div>
             {thread && !archived && <div className="actions">
@@ -116,13 +120,20 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
                 <PublishSheet key={thread.id} threadId={thread.id} provider={story.sourceKind} disabled={busy || publicationDisabled} />}
               <Button ref={threadSettingsTrigger} variant="ghost" size="sm" aria-label="Thread settings" onClick={() => setThreadSettingsId(v => v === thread.id ? null : thread.id)}><Settings />{thread.defaultMode === 'autonomous' ? 'Autonomous' : 'Collaborative'}</Button>
               <IconButton label="Rename Thread" disabled={busy} onClick={() => openForm('rename', thread.title)}><Pencil /></IconButton>
-              <IconButton label="Archive Thread" disabled={busy} onClick={() => mutation.mutate(async () => { await archiveThread({ data: thread.id }); await queryClient.invalidateQueries({ queryKey: ['workspace'] }); await goStory(thread.storyId); return 'navigated' })}><Archive /></IconButton>
-              <IconButton ref={deleteTrigger} label="Delete Thread" disabled={busy} onClick={() => { setActionError(''); setDeleteTarget(thread); setForm(null) }}><Trash2 /></IconButton>
+              <IconButton label="Archive Thread" disabled={busy} onClick={() => mutation.mutate(async () => { await changeCatalogLifecycle({ data: { kind: 'thread', id: thread.id, action: 'archive' } }); await queryClient.invalidateQueries({ queryKey: ['workspace'] }); await goStory(thread.storyId); return 'navigated' })}><Archive /></IconButton>
+              <IconButton ref={deleteTrigger} label="Delete Thread" disabled={busy} onClick={() => { setActionError(''); setDeleteTarget({ kind: 'thread', id: thread.id, title: thread.title, storyId: thread.storyId }); setForm(null) }}><Trash2 /></IconButton>
             </div>}
           </div>
           {archived && <div className="flex items-center gap-2 p-3" role="status">
             <span>{story?.effectivelyArchived ? 'This Story or its Repository is archived. Restore the parent before authoring.' : 'This Thread is archived and read-only.'}</span>
-            {thread?.archivedAt && !story?.effectivelyArchived && <Button size="sm" disabled={busy} onClick={() => mutation.mutate(() => restoreWorkspaceThread({ data: { storyId: thread.storyId, threadId: thread.id } }))}>Restore Thread</Button>}
+            {thread && !thread.archivedAt && <Button size="sm" variant="outline" disabled={busy} onClick={() => mutation.mutate(() => changeCatalogLifecycle({ data: { kind: 'thread', id: thread.id, action: 'archive' } }))}>Archive Thread</Button>}
+            {thread?.archivedAt && <Button size="sm" disabled={busy} onClick={() => mutation.mutate(() => changeCatalogLifecycle({ data: { kind: 'thread', id: thread.id, action: 'restore' } }))}>Restore Thread</Button>}
+            {thread && <Button aria-label="Delete Thread" ref={deleteTrigger} variant="outline" size="sm" disabled={busy} onClick={() => { setActionError(''); setDeleteTarget({ kind: 'thread', id: thread.id, title: thread.title, storyId: thread.storyId }) }}>Delete Thread</Button>}
+          </div>}
+          {story && <div className="flex flex-wrap items-center gap-2 px-3 py-1">
+            {story.repositoryArchivedAt && <Link to="/repos/$repositoryId" params={{ repositoryId: story.repositoryId }}>Manage archived Repository</Link>}
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => mutation.mutate(() => changeCatalogLifecycle({ data: { kind: 'story', id: story.id, action: story.archivedAt ? 'restore' : 'archive' } }))}>{story.archivedAt ? 'Restore Story' : 'Archive Story'}</Button>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => { setActionError(''); setDeleteTarget({ kind: 'story', id: story.id, title: story.title, storyId: story.id }) }}>Delete Story</Button>
           </div>}
           {isPending && <div role="status" aria-label="Loading workspace" className="grid gap-3 p-4"><Skeleton className="h-5 w-1/2" /><Skeleton className="h-16" /></div>}
           {error && <p role="alert">{error.message}</p>}
@@ -155,8 +166,8 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
           </form>}
       </DialogContent>
     </Dialog>
-    <DeleteThreadDialog title={deleteTarget?.title} busy={busy} error={actionError} trigger={deleteTrigger}
-      onClose={() => setDeleteTarget(null)} onConfirm={() => { if (deleteTarget) mutation.mutate(async () => { await deleteThread({ data: deleteTarget.id }); await queryClient.invalidateQueries({ queryKey: ['workspace'] }); await goStory(deleteTarget.storyId); return 'navigated' }) }} />
+    <DeleteThreadDialog kind={deleteTarget?.kind} title={deleteTarget?.title} busy={busy} error={actionError} trigger={deleteTrigger}
+      onClose={() => setDeleteTarget(null)} onConfirm={() => { if (deleteTarget) mutation.mutate(async () => { await changeCatalogLifecycle({ data: { kind: deleteTarget.kind, id: deleteTarget.id, action: 'delete', confirmed: true } }); await Promise.all([queryClient.invalidateQueries({ queryKey: ['workspace'] }), queryClient.invalidateQueries({ queryKey: ['repository-catalog'] }), queryClient.invalidateQueries({ queryKey: ['repository-detail'] })]); if (deleteTarget.kind === 'story') await navigate({ to: '/' }); else await goStory(deleteTarget.storyId); return 'navigated' }) }} />
     {thread && !archived && <SettingsOverlay key={thread.id} open={threadSettingsId === thread.id} threadId={thread.id}
       trigger={threadSettingsTrigger} onClose={() => setThreadSettingsId(null)} />}
   </main>

@@ -29,8 +29,11 @@ export const storyInput = z.union([
 
 export const getWorkspace = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).handler(async () => {
   const { user, store, config } = await studioContext()
-  const catalog = await store.navigation.catalog(user.id, config.mode === 'local')
-  return { authMode: config.mode, ...catalog, repositories: await store.listRepositories(user.id, config.mode === 'local') }
+  const catalog = await store.navigation.catalog(user.id, config.mode === 'local', true)
+  return { authMode: config.mode, stories: catalog.stories.filter(s => !s.effectivelyArchived),
+    threads: catalog.threads.filter(t => !t.effectivelyArchived),
+    archivedStories: catalog.stories.filter(s => s.effectivelyArchived), archivedThreads: catalog.threads.filter(t => t.effectivelyArchived),
+    repositories: await store.listRepositories(user.id, config.mode === 'local') }
 })
 
 export const getDashboard = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).handler(async () => {
@@ -71,7 +74,7 @@ export const getRepositoryDetails = createServerFn({ method: 'GET' }).middleware
   let repository = await catalog.get(user.id, data.repositoryId, config.mode === 'local')
   let warning: string | null = null
   let discovery: StoryDiscovery | null = null
-  if (repository.sourceKind === 'remote') {
+  if (repository.sourceKind === 'remote' && !repository.archivedAt) {
     try {
       repository = await catalog.refresh(user.id, data.repositoryId)
       discovery = await catalog.storyDiscovery(user.id, data.repositoryId, data.expectedCommit)
@@ -95,6 +98,19 @@ export const rebindRepository = createServerFn({ method: 'POST' }).middleware([o
   if (!gitAuthorization) throw authError(403, 'Git authorization unavailable.')
   await gitAuthorization.rebind(user.id, data.repositoryId, data.connectionId)
 })
+
+export const changeCatalogLifecycle = createServerFn({ method: 'POST' }).middleware([ownerBoundary])
+  .validator(z.discriminatedUnion('action', [
+    z.strictObject({ kind: z.enum(['repository', 'story', 'thread']), id, action: z.literal('archive') }),
+    z.strictObject({ kind: z.enum(['repository', 'story', 'thread']), id, action: z.literal('restore') }),
+    z.strictObject({ kind: z.enum(['repository', 'story', 'thread']), id, action: z.literal('delete'), confirmed: z.literal(true) }),
+  ])).handler(async ({ data }) => {
+    const { user, turns, store, config } = await studioContext()
+    const repository = data.kind === 'repository' ? await store.getRepository(user.id, data.id) :
+      await store.getRepository(user.id, (await store.getStory(user.id, data.kind === 'story' ? data.id : (await store.getThread(user.id, data.id)).storyId)).repositoryId)
+    if (!repository || (repository.sourceKind === 'local' && config.mode !== 'local')) throw authError(404, 'Resource not found.')
+    await turns.catalogLifecycle(user.id, data.kind, data.id, data.action)
+  })
 
 export const getMessages = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).validator(id).handler(async ({ data }) => {
   const { user, turns } = await studioContext()
@@ -129,16 +145,6 @@ export const createThread = createServerFn({ method: 'POST' }).middleware([owner
 export const renameThread = createServerFn({ method: 'POST' }).middleware([ownerBoundary]).validator(z.object({ id, title })).handler(async ({ data }) => {
   const { user, repos } = await studioContext()
   await repos.renameThread(user.id, data.id, data.title)
-})
-
-export const archiveThread = createServerFn({ method: 'POST' }).middleware([ownerBoundary]).validator(id).handler(async ({ data }) => {
-  const { user, turns } = await studioContext()
-  await turns.archiveThread({ ownerId: user.id, threadId: data })
-})
-
-export const deleteThread = createServerFn({ method: 'POST' }).middleware([ownerBoundary]).validator(id).handler(async ({ data }) => {
-  const { user, turns } = await studioContext()
-  await turns.deleteThread({ ownerId: user.id, threadId: data })
 })
 
 export const resumeTurn = createServerFn({ method: 'POST' }).middleware([ownerBoundary]).validator(z.object({

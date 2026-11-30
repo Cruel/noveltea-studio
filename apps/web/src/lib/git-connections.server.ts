@@ -294,7 +294,7 @@ export class GitConnectionService {
   async rebind(ownerId: string, repositoryId: string, connectionId: string, providerFor: (kind: GitProvider) => GitHostingProvider) {
     const repository = await this.db.read.selectFrom('repositories').selectAll().where('ownerId', '=', ownerId)
       .where('id', '=', repositoryId).executeTakeFirst()
-    if (!repository || repository.sourceKind !== 'remote' || !repository.remoteRepoId) throw error('Remote Repository not found.', 404)
+    if (!repository || repository.archivedAt || repository.sourceKind !== 'remote' || !repository.remoteRepoId) throw error('Remote Repository not found.', 404)
     const candidate = await this.get(ownerId, connectionId)
     if (candidate.provider !== repository.provider) throw error('Git provider does not match the Repository.')
     const access = await this.access(ownerId, connectionId)
@@ -309,7 +309,7 @@ export class GitConnectionService {
       const current = await this.row(ownerId, connectionId, tx)
       if (current.state !== 'connected' || current.revision !== access.revision) throw reconnect()
       const changed = await tx.updateTable('repositories').set({ connectionId, bindingState: 'bound', remoteFullName: remote.fullName, defaultBranch: remote.defaultBranch || null, updatedAt: timestamp() })
-        .where('ownerId', '=', ownerId).where('id', '=', repositoryId).where('provider', '=', candidate.provider)
+        .where('ownerId', '=', ownerId).where('id', '=', repositoryId).where('archivedAt', 'is', null).where('provider', '=', candidate.provider)
         .where('remoteRepoId', '=', remote.id).where('connectionId', repository.connectionId === null ? 'is' : '=', repository.connectionId)
         .executeTakeFirst()
       if (changed.numUpdatedRows !== 1n) throw error('Repository binding changed. Retry after reviewing it.')

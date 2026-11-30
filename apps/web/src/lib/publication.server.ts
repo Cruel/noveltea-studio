@@ -29,7 +29,7 @@ export class PublicationService {
       return await this.turns.withIdleThread(key, async () => {
         entered = true
         const { thread, story, storyRoot } = await this.repos.resolveThread(key.ownerId, key.threadId)
-        if (thread.archivedAt || (story.sourceKind !== 'github' && story.sourceKind !== 'gitlab'))
+        if (thread.archivedAt || story.archivedAt || story.repositoryArchivedAt || (story.sourceKind !== 'github' && story.sourceKind !== 'gitlab'))
           throw conflict('Publication requires an idle, remote-backed Thread.')
         if (!commitShaSchema.safeParse(thread.baseSha).success || !story.remoteRepoId || thread.publicationTargetState !== 'pinned' || !thread.publicationTargetBranch)
           throw conflict('Thread has no verified remote baseline.')

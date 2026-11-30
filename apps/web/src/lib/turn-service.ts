@@ -27,6 +27,7 @@ export interface TurnService {
   requestPause(key: ThreadKey): Promise<boolean>
   cancelTurn(key: ThreadKey): Promise<boolean>
   inspectThread(key: ThreadKey, includeHistory?: boolean): Promise<ThreadView>
+  catalogLifecycle(ownerId: string, kind: import('../db/studio-store').CatalogResource, id: string, action: 'archive' | 'restore' | 'delete'): Promise<void>
   archiveThread(key: ThreadKey): Promise<void>
   deleteThread(key: ThreadKey): Promise<void>
   forkThread(input: ForkRequest): Promise<{ threadId: string }>

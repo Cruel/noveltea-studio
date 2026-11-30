@@ -7,6 +7,7 @@ import type { StudioDb } from '../src/db/studio-db'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { StudioStore } from '../src/db/studio-store'
 import { WorkspaceNavigation } from '../src/db/workspace-navigation'
 
 const now = '2026-11-30T00:00:00.000Z'
@@ -47,13 +48,25 @@ async function exercise(options: DatabaseOptions) {
     assert.equal((await db.selectFrom('threads').select('updatedAt').where('id', '=', 'first').executeTakeFirstOrThrow()).updatedAt, now)
     assert.equal(await device2.recordAccess('other', story, 'second', true, now), false)
     assert.equal(await device2.recordAccess('owner', 'owner-empty', 'second', true, now), false)
-    await db.updateTable('repositories').set({ archivedAt: now }).where('id', '=', 'owner-repo').execute()
+    const store = new StudioStore(shared)
+    await assert.rejects(store.setCatalogArchive('other', 'repository', 'owner-repo', true))
+    await store.setCatalogArchive('owner', 'repository', 'owner-repo', true)
+    assert.equal((await device2.catalog('owner', true, true)).stories.length, 2)
+    assert.equal((await store.getThread('owner', 'archived')).archivedAt, now)
+    await assert.rejects(store.createThread('owner', { id: 'blocked', storyId: story, title: 'Blocked', branchName: 'studio/blocked', worktreePath: '/worktrees/blocked' }))
     assert.equal((await device2.resolve('owner', story, undefined, true))?.thread, null)
     assert.equal((await device2.resolve('owner', story, 'first', true))?.thread?.effectivelyArchived, true)
     assert.equal((await device2.catalog('owner', true)).stories.length, 0)
-    assert.equal(await device2.restoreThread('owner', story, 'archived', true), false)
-    await db.updateTable('repositories').set({ archivedAt: null }).where('id', '=', 'owner-repo').execute()
-    assert.equal(await device2.restoreThread('owner', story, 'archived', true), true)
+    await store.setCatalogArchive('owner', 'thread', 'archived', false)
+    assert.equal((await device2.resolve('owner', story, 'archived', true))?.thread?.effectivelyArchived, true)
+    await store.setCatalogArchive('owner', 'thread', 'archived', true)
+    await store.setCatalogArchive('owner', 'story', story, true)
+    await store.setCatalogArchive('owner', 'repository', 'owner-repo', false)
+    assert.equal((await device2.resolve('owner', story, 'first', true))?.thread?.effectivelyArchived, true)
+    assert.equal((await store.getThread('owner', 'first')).archivedAt, null)
+    await store.setCatalogArchive('owner', 'story', story, false)
+    assert.equal((await device2.resolve('owner', story, 'archived', true))?.thread?.effectivelyArchived, true)
+    await store.setCatalogArchive('owner', 'thread', 'archived', false)
     assert.equal((await device2.resolve('owner', story, 'archived', true))?.thread?.effectivelyArchived, false)
   } finally { await second.shared.close(); await shared.close() }
 }

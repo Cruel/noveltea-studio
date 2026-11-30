@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, realpath, rm, rmdir, writeFile, readFile, readdir, copyFile, rename } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
-import { sparseStoryPattern } from '@noveltea/engine'
+import { sparseStoryPattern, piSessionPathSegment, SandboxClient } from '@noveltea/engine'
 import type { Threads } from '../db/studio-db'
 import { RemoteCache, cacheLimits, diskBytes, type CacheLimits } from './remote-cache.server'
 import { GitHosting, assertRemoteAccess, resolveRemoteAccess, type RemoteAccess, type RemoteRepository } from './git-hosting.server'
@@ -44,6 +44,7 @@ export class StoryRepoManager {
   private readonly legacyDataDir: string
   private readonly cache: RemoteCache
   private readonly sandbox: boolean
+  private readonly sandboxClient?: SandboxClient
   constructor(private readonly store: StudioStore, dataDir: string, private readonly authMode: 'local' | 'oauth' = 'local',
     private readonly hosting = new GitHosting({}, async () => { throw authError(409, 'Connect your Git account.') }),
     options: { workspaceDir?: string; sandbox?: boolean; limits?: CacheLimits } = {}) {
@@ -51,6 +52,8 @@ export class StoryRepoManager {
     this.dataDir = resolve(options.workspaceDir ?? dataDir)
     this.cache = new RemoteCache(this.dataDir, store, options.limits ?? cacheLimits(), git)
     this.sandbox = options.sandbox ?? process.env.NT_REQUIRE_SANDBOX_TOOLS === '1'
+    if (process.env.NT_REQUIRE_SANDBOX_TOOLS === '1')
+      this.sandboxClient = new SandboxClient(process.env.NT_SANDBOX_SOCKET ?? '', process.env.NT_SANDBOX_TOKEN_FILE ?? '')
   }
 
   private ownerPath(kind: 'repos' | 'worktrees', ownerId: string, id: string) {
@@ -447,6 +450,7 @@ export class StoryRepoManager {
   }
 
   async prepareFork(ownerId: string, sourceThreadId: string, name: string) {
+    await this.store.assertActiveThread(ownerId, sourceThreadId)
     const { story } = await this.resolveThread(ownerId, sourceThreadId)
     const id = randomUUID()
     const worktreePath = this.worktreePath(ownerId, story, id)
@@ -503,11 +507,131 @@ export class StoryRepoManager {
 
   }
 
+  async quiesceThread(ownerId: string, threadId: string) {
+    await this.sandboxClient?.releaseThread({ ownerId, threadId })
+  }
+
+  async assertCatalogAllowed(ownerId: string, repositoryId: string) {
+    const repository = await this.store.getRepository(ownerId, repositoryId)
+    if (!repository || (repository.sourceKind === 'local' && this.authMode !== 'local'))
+      throw new StudioClientError(404, 'Repository not found.')
+    return repository
+  }
+
+  private async assertOwnedRepo(path: string) {
+    if (await realpath(path) !== path || await realpath(join(path, '.git')) !== join(path, '.git') ||
+        await git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir') !== join(path, '.git'))
+      throw new StudioClientError(409, 'Repository storage identity is redirected or unsafe.')
+  }
+
+  async preflightRepositoryDeletion(ownerId: string, id: string, expectedWorktrees: string[]) {
+    const repository = await this.assertCatalogAllowed(ownerId, id)
+    if (repository.sourceKind === 'local') return
+    const path = repository.sourceKind === 'managed' ? this.managedRepo(ownerId, id) : this.remotePath(ownerId, id)
+    const exists = await lstat(path).then(() => true, e => { if (e.code === 'ENOENT') return false; throw e })
+    if (!exists) {
+      if (expectedWorktrees.length) throw new StudioClientError(409, 'Repository storage missing with retained Threads.')
+      return
+    }
+    await this.assertOwnedRepo(path)
+    const allowed = new Set([path, ...expectedWorktrees])
+    const worktrees = await git(path, 'worktree', 'list', '--porcelain', '-z')
+    if (worktrees.split('\0').filter(s => s.startsWith('worktree ')).some(s => !allowed.has(s.slice(9))))
+      throw new StudioClientError(409, 'Repository has unexpected linked worktrees; resolve them before deleting.')
+    if (repository.sourceKind === 'managed' && await git(path, 'status', '--porcelain', '--untracked-files=all', '--ignored'))
+      throw new StudioClientError(409, 'Managed Repository has uncommitted or ignored files; resolve them before deleting.')
+  }
+
+  async assertRepositoryRestorable(ownerId: string, id: string) {
+    const repository = await this.assertCatalogAllowed(ownerId, id)
+    if (repository.sourceKind === 'managed') await this.assertOwnedRepo(this.managedRepo(ownerId, id))
+  }
+
+  async preflightThreadDeletion(ownerId: string, id: string) {
+    const thread = await this.store.getThread(ownerId, id)
+    const story = await this.store.getStory(ownerId, thread.storyId, this.dataDir)
+    this.assertStoryAllowed(story)
+    this.assertThreadPath(ownerId, story, thread)
+    if (story.sourceKind !== 'local') await this.assertOwnedRepo(story.repoPath)
+    const exists = await lstat(thread.worktreePath).then(() => true, e => { if (e.code === 'ENOENT') return false; throw e })
+    if (exists) {
+      await this.assertAttached(story, thread)
+      if (await git(thread.worktreePath, 'status', '--porcelain', '--untracked-files=all', '--ignored'))
+        throw new StudioClientError(409, 'Thread worktree has uncommitted or ignored files; resolve them before deleting.')
+    } else if ((await git(story.repoPath, 'worktree', 'list', '--porcelain', '-z')).split('\0').includes('worktree ' + thread.worktreePath)) {
+      throw new StudioClientError(409, 'Thread worktree is missing but still registered with Git; repair it before deleting.')
+    }
+  }
+
+  async removeThreadOwnedState(ownerId: string, id: string) {
+    const thread = await this.store.getThread(ownerId, id)
+    const story = await this.store.getStory(ownerId, thread.storyId, this.dataDir)
+    this.assertStoryAllowed(story)
+    // Preserve committed history in external local repositories and shared history refs.
+    if (story.sourceKind !== 'local') {
+      await this.assertOwnedRepo(story.repoPath)
+      const worktrees = await git(story.repoPath, 'worktree', 'list', '--porcelain', '-z')
+      if (worktrees.split('\0').includes('branch refs/heads/' + thread.branchName))
+        throw new StudioClientError(409, 'Thread branch is still checked out.')
+      const refs = await git(story.repoPath, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads/' + thread.branchName,
+        'refs/noveltea/drafts/' + id + '/', 'refs/noveltea/rescue/' + id + '/')
+      for (const line of refs.split('\n').filter(Boolean)) {
+        const [ref, sha] = line.split(' ')
+        if (ref !== 'refs/heads/' + thread.branchName && !ref!.startsWith('refs/noveltea/drafts/' + id + '/') && !ref!.startsWith('refs/noveltea/rescue/' + id + '/')) continue
+        // Anchor the commit independently of the deleted Thread; forks and historical
+        // checkpoint ancestry must not depend on the original Thread's private refs.
+        await git(story.repoPath, 'update-ref', 'refs/noveltea/history/' + sha, sha!)
+        await git(story.repoPath, 'update-ref', '-d', ref!, sha!)
+      }
+    }
+    const sessionRoot = join(this.legacyDataDir, 'pi-sessions', piSessionPathSegment(ownerId), piSessionPathSegment(id))
+    await this.removeOwnedDirectory(sessionRoot)
+  }
+
+  private async removeOwnedDirectory(path: string) {
+    const info = await lstat(path).catch(e => { if (e.code === 'ENOENT') return null; throw e })
+    if (!info) return
+    if (!info.isDirectory() || info.isSymbolicLink() || await realpath(path) !== path)
+      throw new StudioClientError(409, 'Studio storage path is redirected or unsafe.')
+    await rm(path, { recursive: true })
+  }
+
+  async removeStoryInitialization(ownerId: string, id: string) {
+    const story = await this.store.getStory(ownerId, id, this.dataDir)
+    this.assertStoryAllowed(story)
+    if (story.sourceKind === 'local' || !story.initializationSha) return
+    await this.assertOwnedRepo(story.repoPath)
+    const ref = 'refs/noveltea/initializations/' + segment(id)
+    const sha = await git(story.repoPath, 'rev-parse', '--verify', ref).catch(() => '')
+    if (!sha) return
+    if (sha !== story.initializationSha) throw new StudioClientError(409, 'Story initialization ref differs from its retained baseline.')
+    await git(story.repoPath, 'update-ref', 'refs/noveltea/history/' + sha, sha)
+    await git(story.repoPath, 'update-ref', '-d', ref, sha)
+  }
+
+  async removeRepositoryStorage(ownerId: string, id: string) {
+    const repository = await this.store.getRepository(ownerId, id)
+    if (!repository) throw new StudioClientError(404, 'Repository not found.')
+    if (repository.sourceKind === 'local') {
+      if (this.authMode !== 'local') throw new StudioClientError(403, 'Local repositories are disabled.')
+      return
+    }
+    const path = repository.sourceKind === 'managed' ? this.managedRepo(ownerId, id) : this.remotePath(ownerId, id)
+    const root = resolve(path, '..')
+    if (await lstat(path).then(() => true, e => { if (e.code === 'ENOENT') return false; throw e })) {
+      await this.assertOwnedRepo(path)
+      const worktrees = await git(path, 'worktree', 'list', '--porcelain', '-z')
+      if (worktrees.split('\0').filter(s => s.startsWith('worktree ')).length !== 1)
+        throw new StudioClientError(409, 'Repository has remaining linked worktrees; resolve them before deleting.')
+    }
+    await this.removeOwnedDirectory(root)
+  }
+
   async removeThreadWorktree(ownerId: string, id: string) {
     return this.cache.serialize(() => this.removeThreadWorktreeLocked(ownerId, id))
   }
 
-  private async removeThreadWorktreeLocked(ownerId: string, id: string) {
+  async removeThreadWorktreeLocked(ownerId: string, id: string) {
     const thread = await this.store.getThread(ownerId, id)
     const story = await this.store.getStory(ownerId, thread.storyId, this.dataDir)
     this.assertStoryAllowed(story)

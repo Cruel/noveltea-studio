@@ -257,6 +257,7 @@ test('Draft Publication reconciles an ambiguous create and republishes the same 
       try {
         await assert.rejects(turns.startTurn({ ...key, objective: 'Must not start mid-Publication' }), /already running/)
         await assert.rejects(service.publish(key, { commitSha: head, confirmProtectedCanon: true }), status(409))
+        await assert.rejects(turns.catalogLifecycle('alice', 'repository', story.repositoryId, 'archive'), /lifecycle operation|already running/)
       } finally { held.release() }
       const preview = await pendingPreview
       assert.equal(preview.commitSha, head)
@@ -270,6 +271,8 @@ test('Draft Publication reconciles an ambiguous create and republishes the same 
       await assert.rejects(service.publish(key, { commitSha: head, confirmProtectedCanon: true }), status(502))
       assert.equal(f.createCount, before + 1)
       assert.equal((await f.store.getPublication('alice', key.threadId))?.phase, 'pending')
+      await assert.rejects(turns.catalogLifecycle('alice', 'story', story.id, 'archive'), /pending Publication/)
+      await assert.rejects(turns.catalogLifecycle('alice', 'thread', key.threadId, 'delete'), /pending Publication/)
       // A new service instance has no in-memory publication state.
       const recovered = new PublicationService(f.store, f.manager, turns, f.hosting)
       const linked = await recovered.publish(key, { commitSha: head, confirmProtectedCanon: true })
@@ -313,6 +316,12 @@ test('Draft Publication reconciles an ambiguous create and republishes the same 
       const config = await readFile(join(story.repoPath, '.git/config'), 'utf8')
       assert.ok(!config.includes(f.token) && !config.includes('extraheader'))
       assert.ok(f.gitAuth.includes(kind === 'github' ? 'x-access-token' : 'oauth2'))
+      // Confirmed deletion is local only, even when a remote review exists.
+      await turns.catalogLifecycle('alice', 'repository', story.repositoryId, 'delete')
+      await assert.rejects(stat(story.repoPath))
+      assert.equal(await git(f.bare, 'rev-parse', thread!.branchName), externalHead)
+      assert.equal(f.reviews.get(kind + ':' + thread!.branchName), review)
+      assert.equal(review.open, true)
     }
   } finally { saver.db.close(); await f.close() }
 })

@@ -11,9 +11,12 @@ export function repositoryName(row: Pick<Catalog[number], 'sourceKind' | 'remote
   return row.remoteFullName ?? row.localRepoPath ?? (row.sourceKind === 'managed' ? 'Studio-managed ' + row.id.slice(0, 8) : row.id)
 }
 export function RepositoryList({ repositories }: { repositories: Catalog }) {
+  const [showArchives, setShowArchives] = useState(false)
+  const visible = repositories.filter(row => showArchives || !row.archivedAt)
   return <div className="divide-y divide-border">
-    {!repositories.length && <p className="py-4 text-muted-foreground">No registered repositories. Add a repository or create a managed Story.</p>}
-    {repositories.map(row => <Link key={row.id} to="/repos/$repositoryId" params={{ repositoryId: row.id }} className="flex items-center gap-3 py-3 text-foreground no-underline hover:bg-muted/50">
+    <div className="flex justify-end"><Button size="sm" variant="ghost" aria-pressed={showArchives} onClick={() => setShowArchives(v => !v)}>{showArchives ? 'Hide archives' : 'Show archives'}</Button></div>
+    {!visible.length && <p className="py-4 text-muted-foreground">No registered repositories. Add a repository or create a managed Story.</p>}
+    {visible.map(row => <Link key={row.id} to="/repos/$repositoryId" params={{ repositoryId: row.id }} className="flex items-center gap-3 py-3 text-foreground no-underline hover:bg-muted/50">
       {row.provider && <GitProviderIcon provider={row.provider as 'github' | 'gitlab'} />}
       <span className="min-w-0 flex-1 truncate">{repositoryName(row)}</span>
       <span className="text-xs text-muted-foreground">{row.sourceKind === 'remote' ? row.provider : row.sourceKind}</span>

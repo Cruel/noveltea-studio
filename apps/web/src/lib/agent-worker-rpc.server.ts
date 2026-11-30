@@ -60,6 +60,7 @@ function operations(s: WorkerServices, ownerId: string, providerFor = defaultGit
     cancelTurn: op(z.tuple([thread]), ([id]) => s.turns.cancelTurn(key(ownerId, id))),
     inspectThread: op(z.tuple([thread, z.boolean()]), ([id, history]) => s.turns.inspectThread(key(ownerId, id), history)),
     inspectStagedDiff: op(z.tuple([thread, checkpoint]), ([id, cp]) => s.turns.inspectStagedDiff(key(ownerId, id), cp)),
+    catalogLifecycle: op(z.tuple([z.enum(['repository', 'story', 'thread']), thread, z.enum(['archive', 'restore', 'delete'])]), ([kind, id, action]) => s.turns.catalogLifecycle(ownerId, kind, id, action)),
     archiveThread: op(z.tuple([thread]), ([id]) => s.turns.archiveThread(key(ownerId, id))),
     deleteThread: op(z.tuple([thread]), ([id]) => s.turns.deleteThread(key(ownerId, id))),
     forkThread: op(z.tuple([thread, title, checkpoint.nullable()]), ([id, name, cp]) => s.turns.forkThread({ ...key(ownerId, id), title: name, checkpointId: cp ?? undefined })),

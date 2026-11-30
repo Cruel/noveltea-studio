@@ -66,6 +66,10 @@ export class SandboxClient implements SandboxTransport {
   async dispose(identity: SandboxIdentity, lease: string) {
     await this.call("/dispose", { ...identity, lease });
   }
+  /** Trusted worker lifecycle boundary, never exposed as an agent tool. */
+  async releaseThread(identity: Pick<SandboxIdentity, "ownerId" | "threadId">) {
+    await this.call("/release-thread", identity);
+  }
 }
 
 export async function createDockerWorkspaceBackend(context: WorkspaceBackendContext, transport: SandboxTransport): Promise<WorkspaceToolBackend> {

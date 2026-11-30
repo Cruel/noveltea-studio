@@ -209,6 +209,21 @@ test('Controller authorizes only owner-scoped, canonical catalog projections', a
 })
 
 
+test('Trusted lifecycle release drains both lease modes and prevents stale writes after archival', async t => {
+  const f = await fixture(t, false)
+  const reader = await f.client.acquire(f.ro)
+  const writer = await f.client.acquire(f.rw)
+  await f.client.releaseThread({ ...f.key, ownerId: 'other' })
+  assert.equal(f.containers.size, 2)
+  await f.client.releaseThread(f.key)
+  assert.equal(f.containers.size, 0)
+  await f.store.setCatalogArchive(f.key.ownerId, 'repository', f.story.repositoryId, true)
+  await assert.rejects(f.client.execute(f.ro, reader, 'read', { path: 'characters/mara.md' }), /HTTP 409/)
+  await assert.rejects(f.client.execute(f.rw, writer, 'write', { path: 'late.md', content: 'stale' }), /HTTP 409/)
+  await assert.rejects(f.client.acquire(f.rw), /HTTP 404/)
+  await f.client.releaseThread(f.key) // retry is idempotent
+})
+
 test('Writer renewal preserves a live author step and orphan TTL removes an abandoned writer', async t => {
   const f = await fixture(t, false)
   const lease = await f.client.acquire(f.rw)

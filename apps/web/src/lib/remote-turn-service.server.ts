@@ -54,6 +54,7 @@ export class RemoteTurnService implements TurnService {
   cancelTurn(key: ThreadKey) { return this.rpc.call('cancelTurn', key.ownerId, key.threadId) }
   inspectThread(key: ThreadKey, history = false) { return this.rpc.call('inspectThread', key.ownerId, key.threadId, history) }
   inspectStagedDiff(key: ThreadKey, checkpointId: string) { return this.rpc.call('inspectStagedDiff', key.ownerId, key.threadId, checkpointId) }
+  catalogLifecycle(ownerId: string, kind: import('../db/studio-store').CatalogResource, id: string, action: 'archive' | 'restore' | 'delete') { return this.rpc.call('catalogLifecycle', ownerId, kind, id, action) }
   archiveThread(key: ThreadKey) { return this.rpc.call('archiveThread', key.ownerId, key.threadId) }
   deleteThread(key: ThreadKey) { return this.rpc.call('deleteThread', key.ownerId, key.threadId) }
   forkThread(input: ForkRequest) { return this.rpc.call('forkThread', input.ownerId, input.threadId, input.title, input.checkpointId ?? null) }
