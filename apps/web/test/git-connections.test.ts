@@ -45,7 +45,7 @@ async function identityTest(options: DatabaseOptions) {
     const provider: GitHostingProvider = {
       kind: 'github',
       getRepository: async (token, id) => { observed = token; assert.equal(id, '99'); return { id: returnedId, fullName: 'org/repo', defaultBranch: 'main' } },
-      listRepositories: async () => [], cloneURL: () => 'https://github.com/org/repo.git',
+      listRepositories: async () => [], pinStoryTree: async () => { throw new Error('unexpected discovery') }, scanStoryTree: async () => { throw new Error('unexpected discovery') }, browseStoryTree: async () => { throw new Error('unexpected browsing') }, cloneURL: () => 'https://github.com/org/repo.git',
       findDraftReview: async () => null, createDraftReview: async () => { throw new Error('unexpected') },
     }
     await assert.rejects(service.rebind('a', 'repo', second.id, () => provider), /repository/i)

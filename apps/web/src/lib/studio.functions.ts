@@ -4,6 +4,7 @@ import { getRequest, setResponseStatus } from '@tanstack/react-start/server'
 import { NoResultError } from 'kysely'
 import { authError, StudioClientError } from './session.server'
 import { readAuthorizedStoryGraph, studioContext } from './studio.server'
+import { gitObjectId, discoveryFailure, type StoryDiscovery } from './story-discovery'
 import { RepositoryCatalog } from './repository-catalog.server'
 import { ownerSettingsSchema, threadSettingsSchema } from './settings'
 
@@ -59,18 +60,31 @@ export const registerRepository = createServerFn({ method: 'POST' }).middleware(
   if (config.mode !== 'oauth') throw authError(403, 'Remote Git authorization is unavailable.')
   return new RepositoryCatalog(store, hosting).register(user.id, data.provider, data.remoteId, data.connectionId)
 })
-export const getRepositoryDetails = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).validator(id).handler(async ({ data }) => {
+export const getRepositoryDetails = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).validator(z.object({ repositoryId: id, expectedCommit: z.string().regex(gitObjectId).optional() })).handler(async ({ data }) => {
   const { user, store, hosting, config, gitAuthorization } = await studioContext()
   const catalog = new RepositoryCatalog(store, hosting)
-  let repository = await catalog.get(user.id, data, config.mode === 'local')
+  let repository = await catalog.get(user.id, data.repositoryId, config.mode === 'local')
   let warning: string | null = null
+  let discovery: StoryDiscovery | null = null
   if (repository.sourceKind === 'remote') {
-    try { repository = await catalog.refresh(user.id, data) }
-    catch { warning = 'Unable to verify remote access. Check the bound Git connection or retry. Retained Stories remain available.' }
+    try {
+      repository = await catalog.refresh(user.id, data.repositoryId)
+      discovery = await catalog.storyDiscovery(user.id, data.repositoryId, data.expectedCommit)
+    } catch (error) {
+      warning = 'Unable to verify remote access. Check the bound Git connection or retry. Retained Stories remain available.'
+      discovery = discoveryFailure(error instanceof Response || error instanceof StudioClientError ? error.status : 0)
+    }
   }
-  return { repository, warning, stories: await store.repositoryStories(user.id, data),
+  return { repository, warning, discovery, stories: await store.repositoryStories(user.id, data.repositoryId),
     connections: (await gitAuthorization?.connections.list(user.id) ?? []).filter(c => c.provider === repository.provider && c.state === 'connected') }
 })
+export const browseRepositoryDirectories = createServerFn({ method: 'GET' }).middleware([ownerBoundary])
+  .validator(z.object({ repositoryId: id, commit: z.string().regex(gitObjectId), path: z.string().max(1024), page: z.number().int().min(1).max(2000) }))
+  .handler(async ({ data }) => {
+    const { user, store, hosting } = await studioContext()
+    return new RepositoryCatalog(store, hosting).browseStories(user.id, data.repositoryId, data.commit, data.path, data.page)
+  })
+
 export const rebindRepository = createServerFn({ method: 'POST' }).middleware([ownerBoundary]).validator(z.object({ repositoryId: id, connectionId: z.string().min(1).max(200) })).handler(async ({ data }) => {
   const { user, gitAuthorization } = await studioContext()
   if (!gitAuthorization) throw authError(403, 'Git authorization unavailable.')

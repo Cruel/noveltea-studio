@@ -79,3 +79,36 @@ test('Add Repository searches and pages candidates and requires a choice for mul
   assert.ok(screen.getByText('org/project-12'))
   assert.equal(screen.queryByText('org/project-25'), null)
 })
+
+test('Repository detail combines retained Stories and detected paths without an unimplemented Import action', async () => {
+  const { RepositoryStoryList } = await import('../src/components/repository-story-list')
+  const commit = 'a'.repeat(40)
+  const user = userEvent.setup()
+  const continued: string[] = []
+  render(<RepositoryStoryList stories={[
+    { id: 'registered', title: 'Registered Story', storySubdir: 'existing', archivedAt: null },
+    { id: 'unpublished', title: 'Unpublished Story', storySubdir: 'local-only', archivedAt: null },
+  ]} discovery={{ status: 'incomplete', commit, branch: 'main', canContinue: true, candidates: [
+    { path: '', selection: null },
+    { path: 'existing', selection: { repositoryId: 'repo', commit, storySubdir: 'existing' } },
+    { path: 'nested/new', selection: { repositoryId: 'repo', commit, storySubdir: 'nested/new' } },
+  ] }} busy={false} onContinue={sha => continued.push(sha)} onRefresh={() => {}} renderOpen={story => <a href={'/stories/' + story.id}>Open</a>} />)
+  assert.equal(screen.getAllByRole('link', { name: 'Open' }).length, 2)
+  assert.equal(screen.getAllByText('existing').length, 1)
+  assert.ok(screen.getByText('Unpublished Story'))
+  assert.ok(screen.getByText('nested/new'))
+  assert.ok(screen.getByText('Root-level import unsupported'))
+  assert.ok(screen.getByText('Import not yet available'))
+  assert.equal(screen.queryByRole('button', { name: 'Import' }), null)
+  assert.match(screen.getByRole('alert').textContent!, /incomplete/)
+  await user.click(screen.getByRole('button', { name: 'Continue discovery' }))
+  assert.deepEqual(continued, [commit])
+})
+
+test('Repository detail never represents denied or incomplete discovery as an empty remote repository', async () => {
+  const { RepositoryStoryList } = await import('../src/components/repository-story-list')
+  render(<RepositoryStoryList stories={[]} discovery={{ status: 'denied', commit: null, branch: null, candidates: [], canContinue: false }}
+    busy={false} onContinue={() => {}} onRefresh={() => {}} renderOpen={() => null} />)
+  assert.match(screen.getByRole('alert').textContent!, /denied/)
+  assert.equal(screen.queryByText('No registered Stories or detected Story candidates.'), null)
+})

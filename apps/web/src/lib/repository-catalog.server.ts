@@ -2,6 +2,7 @@ import type { StudioStore } from '../db/studio-store'
 import type { GitProvider } from './auth-config'
 import type { GitConnectionView } from './git-connections'
 import type { GitHosting } from './git-hosting.server'
+import { unavailableDiscovery, unavailableDirectory } from './story-discovery'
 import { authError, StudioClientError } from './session.server'
 
 export class RepositoryCatalog {
@@ -28,6 +29,28 @@ export class RepositoryCatalog {
     if (!row.connectionId || !row.provider || !row.remoteRepoId) throw authError(409, 'Choose a Git connection for this Repository.')
     const { repo, revision } = await this.hosting.select(ownerId, row.provider as GitProvider, row.remoteRepoId, row.connectionId)
     return this.store.refreshRepository(ownerId, id, row.connectionId, row.provider as GitProvider, repo, revision)
+  }
+
+  async storyDiscovery(ownerId: string, id: string, expectedCommit?: string) {
+    const row = await this.get(ownerId, id, false)
+    if (row.sourceKind !== 'remote') return null
+    if (!row.connectionId || !row.provider || !row.remoteRepoId) return unavailableDiscovery('denied')
+    const result = await this.hosting.discoverStories(ownerId, row.id, row.provider as GitProvider, row.remoteRepoId,
+      row.connectionId, row.updatedAt, expectedCommit)
+    const current = await this.store.getRepository(ownerId, id)
+    if (!current || current.connectionId !== row.connectionId || current.updatedAt !== row.updatedAt) return unavailableDiscovery('stale')
+    return result
+  }
+
+  async browseStories(ownerId: string, id: string, commit: string, path: string, page: number) {
+    const row = await this.get(ownerId, id, false)
+    if (row.sourceKind !== 'remote' || !row.connectionId || !row.provider || !row.remoteRepoId)
+      return unavailableDirectory(commit, path, 'denied')
+    const result = await this.hosting.browseStories(ownerId, row.provider as GitProvider, row.remoteRepoId, row.connectionId, commit, path, page)
+    const current = await this.store.getRepository(ownerId, id)
+    if (!current || current.connectionId !== row.connectionId || current.updatedAt !== row.updatedAt)
+      return unavailableDirectory(commit, path, 'stale')
+    return result
   }
 
   async discover(ownerId: string, connections: GitConnectionView[]) {

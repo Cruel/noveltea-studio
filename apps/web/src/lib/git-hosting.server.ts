@@ -1,14 +1,20 @@
+import { createHash } from 'node:crypto'
+import { advanceGithub, advanceGitlab, browseGithub, browseGitlab, type DirectoryPage, newTreeScan, pinGithub, pinGitlab, type PinnedTree, type TreeScan } from './story-discovery.server'
+import { importSelection, unavailableDiscovery, unavailableDirectory, safeTreePath, type StoryDiscovery, type DirectoryBrowse } from './story-discovery'
 import type { DraftReview } from './publication'
 import { readGitHostOptions, type AuthConfig, type GitProvider, type GitHostOptions } from './auth-config'
 import type { StudioStore } from '../db/studio-store'
 import type { GitConnectionService } from './git-connections.server'
-import { authError } from './session.server'
+import { authError, StudioClientError } from './session.server'
 
 export type RemoteRepository = { id: string; fullName: string; defaultBranch: string }
 export interface GitHostingProvider {
   kind: GitProvider
   listRepositories(token: string): Promise<RemoteRepository[]>
   getRepository(token: string, id: string): Promise<RemoteRepository | null>
+  pinStoryTree(token: string, repo: RemoteRepository): Promise<PinnedTree>
+  scanStoryTree(token: string, repo: RemoteRepository, pin: PinnedTree, scan: TreeScan): Promise<void>
+  browseStoryTree(token: string, repo: RemoteRepository, pin: PinnedTree, path: string, page: number): Promise<DirectoryPage>
   cloneURL(repository: RemoteRepository): string
   findDraftReview(token: string, repo: RemoteRepository, branch: string, number?: number): Promise<DraftReview | null>
   createDraftReview(token: string, repo: RemoteRepository, branch: string, title: string): Promise<DraftReview>
@@ -40,6 +46,7 @@ async function request<T>(kind: GitProvider, base: string, token: string, path: 
       redirect: 'error', signal: AbortSignal.timeout(15000),
     })
     if (response.status === 401) throw reconnect(kind)
+    if (response.status === 429 || (response.status === 403 && (response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after')))) throw authError(429, 'Git host rate limit reached. Retry later.')
     if (response.status === 403) throw authError(403, 'Repository access denied. Check account permissions.')
     if (response.status === 404 && path.match(/\/(pulls|merge_requests)\/\d+$/)) throw authError(409, 'Linked Draft review no longer exists.')
     if (response.status === 404 && /^\/(repositories|projects)\/\d+$/.test(path)) throw authError(404, 'Repository is not accessible.')
@@ -87,6 +94,16 @@ export class GitHubHostingProvider implements GitHostingProvider {
   constructor(private readonly options: HostOptions = {}) {}
   cloneURL(repo: RemoteRepository) { return cloneURL(this.options.gitURL ?? 'https://github.com', repo) }
   private get api() { return this.options.apiURL ?? 'https://api.github.com' }
+  private storyPath(repo: RemoteRepository) { return '/repos/' + repo.fullName.split('/').map(encodeURIComponent).join('/') }
+  pinStoryTree(token: string, repo: RemoteRepository) {
+    return pinGithub(path => request(this.kind, this.api, token, path), this.storyPath(repo), repo.defaultBranch)
+  }
+  scanStoryTree(token: string, repo: RemoteRepository, pin: PinnedTree, scan: TreeScan) {
+    return advanceGithub(path => request(this.kind, this.api, token, path), this.storyPath(repo), scan)
+  }
+  browseStoryTree(token: string, repo: RemoteRepository, pin: PinnedTree, path: string, page: number) {
+    return browseGithub(requestPath => request(this.kind, this.api, token, requestPath), this.storyPath(repo), pin, path)
+  }
   private reviewPath(repo: RemoteRepository) { return '/repos/' + repo.fullName.split('/').map(encodeURIComponent).join('/') + '/pulls' }
   async findDraftReview(token: string, repo: RemoteRepository, branch: string, number?: number) {
     const path = this.reviewPath(repo)
@@ -153,6 +170,16 @@ export class GitLabHostingProvider implements GitHostingProvider {
   constructor(private readonly options: HostOptions = {}) {}
   cloneURL(repo: RemoteRepository) { return cloneURL(this.options.gitURL ?? 'https://gitlab.com', repo) }
   private get api() { return this.options.apiURL ?? 'https://gitlab.com/api/v4' }
+  private storyPath(repo: RemoteRepository) { return '/projects/' + encodeURIComponent(repo.id) }
+  pinStoryTree(token: string, repo: RemoteRepository) {
+    return pinGitlab(path => request(this.kind, this.api, token, path), this.storyPath(repo), repo.defaultBranch)
+  }
+  scanStoryTree(token: string, repo: RemoteRepository, pin: PinnedTree, scan: TreeScan) {
+    return advanceGitlab(path => request(this.kind, this.api, token, path), this.storyPath(repo), pin.commit, scan)
+  }
+  browseStoryTree(token: string, repo: RemoteRepository, pin: PinnedTree, path: string, page: number) {
+    return browseGitlab(requestPath => request(this.kind, this.api, token, requestPath), this.storyPath(repo), pin, path, page)
+  }
   private reviewPath(repo: RemoteRepository) { return '/projects/' + encodeURIComponent(repo.id) + '/merge_requests' }
   async findDraftReview(token: string, repo: RemoteRepository, branch: string, number?: number) {
     const path = this.reviewPath(repo)
@@ -235,6 +262,76 @@ export class GitHosting {
       if (error instanceof GitHostAuthorizationError && this.connections && access.connectionId && access.revision !== undefined)
         await this.connections.markReauthorize(ownerId, access.connectionId, access.revision)
       throw error
+    }
+  }
+  // Bounded in-memory metadata cache per web hosting service; no credentials.
+  private readonly storyScans = new Map<string, { key: string; scan: TreeScan; running?: Promise<void> }>()
+  async discoverStories(ownerId: string, repositoryId: string, kind: GitProvider, remoteId: string,
+    connectionId: string, bindingVersion: string, expectedCommit?: string): Promise<StoryDiscovery> {
+    const scope = JSON.stringify([ownerId, repositoryId])
+    try {
+      const access = await this.accessResolved(ownerId, kind, connectionId)
+      return await this.verified(ownerId, access, async () => {
+        const repo = await access.provider.getRepository(access.token, remoteId)
+        if (!repo || repo.id !== remoteId) throw authError(404, 'Repository is not accessible.')
+        if (!repo.defaultBranch) return unavailableDiscovery()
+        const pin = await access.provider.pinStoryTree(access.token, repo)
+        if (expectedCommit && expectedCommit !== pin.commit) return unavailableDiscovery('stale')
+        const key = JSON.stringify([kind, remoteId, repo.fullName, repo.defaultBranch, pin.commit, pin.root,
+          connectionId, bindingVersion, access.revision, createHash('sha256').update(access.token).digest('hex')])
+        let entry = this.storyScans.get(scope)
+        if (!entry || entry.key !== key) {
+          entry = { key, scan: newTreeScan(pin.root) }
+          this.storyScans.set(scope, entry)
+          if (this.storyScans.size > 16) this.storyScans.delete(this.storyScans.keys().next().value!)
+        }
+        let failure: StoryDiscovery['status'] | undefined
+        if (!entry.scan.complete && !entry.scan.blocked) {
+          entry.running ??= access.provider.scanStoryTree(access.token, repo, pin, entry.scan).finally(() => { delete entry.running })
+          try { await entry.running }
+          catch (error) {
+            const status = error instanceof Response || error instanceof StudioClientError ? error.status : 0
+            if ([401, 403, 404, 409].includes(status)) throw error
+            failure = status === 429 ? 'rate-limited' : 'incomplete'
+            // Keep the verified revision available for manual browsing, even
+            // when recursive metadata is malformed. Discard the failed scan.
+            if (status !== 429 && this.storyScans.get(scope) === entry) this.storyScans.delete(scope)
+          }
+        }
+        return { status: failure ?? (entry.scan.complete ? 'complete' : 'incomplete'), commit: pin.commit, branch: repo.defaultBranch,
+          candidates: [...entry.scan.roots].sort().map(path => ({ path, selection: importSelection(repositoryId, pin.commit, path) })),
+          canContinue: (!failure || failure === 'rate-limited') && !entry.scan.complete && !entry.scan.blocked }
+      })
+    } catch (error) {
+      const status = error instanceof Response || error instanceof StudioClientError ? error.status : 0
+      if ([401, 403, 404, 409].includes(status)) {
+        this.storyScans.delete(scope)
+        return unavailableDiscovery('denied')
+      }
+      if (status === 429) return unavailableDiscovery('rate-limited')
+      this.storyScans.delete(scope)
+      return unavailableDiscovery('incomplete')
+    }
+  }
+  async browseStories(ownerId: string, kind: GitProvider, remoteId: string, connectionId: string,
+    commit: string, path: string, page: number): Promise<DirectoryBrowse> {
+    if ((path !== '' && (!safeTreePath(path) || path.length > 1024)) || !Number.isSafeInteger(page) || page < 1 || page > 2000)
+      throw authError(400, 'Invalid directory selection.')
+    try {
+      const access = await this.accessResolved(ownerId, kind, connectionId)
+      return await this.verified(ownerId, access, async () => {
+        const repo = await access.provider.getRepository(access.token, remoteId)
+        if (!repo || repo.id !== remoteId) throw authError(404, 'Repository is not accessible.')
+        if (!repo.defaultBranch) return unavailableDirectory(commit, path, 'unavailable')
+        const pin = await access.provider.pinStoryTree(access.token, repo)
+        if (pin.commit !== commit) return unavailableDirectory(commit, path, 'stale')
+        const result = await access.provider.browseStoryTree(access.token, repo, pin, path, page)
+        return { status: result.complete ? 'complete' : 'incomplete', commit, path,
+          directories: result.directories, nextPage: result.nextPage }
+      })
+    } catch (error) {
+      const status = error instanceof Response || error instanceof StudioClientError ? error.status : 0
+      return unavailableDirectory(commit, path, [401, 403, 404, 409].includes(status) ? 'denied' : status === 429 ? 'rate-limited' : 'incomplete')
     }
   }
   async list(ownerId: string, kind: GitProvider, connectionId?: string) {

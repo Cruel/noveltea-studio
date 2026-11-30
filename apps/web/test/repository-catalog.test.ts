@@ -21,7 +21,7 @@ async function registrationTest(options: DatabaseOptions) {
     let available = true
     const provider = { kind: 'github', getRepository: async () => available ? { id: '10', fullName, defaultBranch } : null,
       listRepositories: async () => [{ id: '10', fullName, defaultBranch }],
-      cloneURL: () => { throw new Error('Catalog must not access Git') } } as unknown as GitHostingProvider
+      pinStoryTree: async () => { throw new Error('unexpected discovery') }, scanStoryTree: async () => { throw new Error('unexpected discovery') }, browseStoryTree: async () => { throw new Error('unexpected browsing') }, cloneURL: () => { throw new Error('Catalog must not access Git') } } as unknown as GitHostingProvider
     const hosting = new GitHosting({ github: provider }, async () => 'fixture')
     const catalog = new RepositoryCatalog(store, hosting)
     const [first, duplicate] = await Promise.all([
@@ -58,7 +58,7 @@ async function discoveryTest(options: DatabaseOptions) {
     await connections.authorizeIndependent('alice', 'gitlab', { id: '3', name: 'Lab' }, grant('lab'))
     const repo = { id: '10', fullName: 'org/repo', defaultBranch: 'main' }
     const provider: GitHostingProvider = { kind: 'github', listRepositories: async () => [repo], getRepository: async () => repo,
-      cloneURL: () => { throw new Error('unexpected clone') }, findDraftReview: async () => null, createDraftReview: async () => { throw new Error('unexpected review') } }
+      pinStoryTree: async () => { throw new Error('unexpected discovery') }, scanStoryTree: async () => { throw new Error('unexpected discovery') }, browseStoryTree: async () => { throw new Error('unexpected browsing') }, cloneURL: () => { throw new Error('unexpected clone') }, findDraftReview: async () => null, createDraftReview: async () => { throw new Error('unexpected review') } }
     const hosting = new GitHosting({ github: provider, gitlab: { ...provider, kind: 'gitlab', listRepositories: async () => { throw new Error('secret-provider-error') } } },
       async () => { throw new Error('unexpected fallback') }, connections, store)
     const catalog = new RepositoryCatalog(store, hosting)
