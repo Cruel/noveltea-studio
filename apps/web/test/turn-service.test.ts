@@ -606,7 +606,7 @@ async function hitlFixture(t: import('node:test').TestContext, steps: Step[], ex
       const original = saver.deleteThread.bind(saver)
       saver.deleteThread = async id => { saver.deleteThread = original; throw new Error('Simulated saver deletion failure') }
     },
-    start: async () => { assert.equal((await request('POST', { objective: 'Develop the harbor Story', mode: 'collaborative' })).status, 202); return settle() },
+    start: async (mode: 'collaborative' | 'autonomous' = 'collaborative') => { assert.equal((await request('POST', { objective: 'Develop the harbor Story', mode })).status, 202); return settle() },
     resume: async (view: ThreadView, response: unknown) => {
       const result = await request('PATCH', { checkpointId: view.inspection!.checkpointId, response })
       assert.equal(result.status, 202, await result.text())
@@ -669,6 +669,44 @@ test('API/SSE Baseline discovery and selective Foundation approval survive a res
   assert.match(content, /id: tone\s+statement: Quiet tension\.\s+origin: agent\s+authority: delegated/)
   assert.match(done.messages.find(m => m.kind === 'author_response' && m.body.includes('Protect:'))!.body, /pace/)
   assert.equal(f.git('status', '--porcelain'), '')
+})
+
+test('API/SSE preserves skipped questions and explicit delegation in both Creative modes', { timeout: 30_000 }, async t => {
+  for (const mode of ['collaborative', 'autonomous'] as const) await t.test(mode, async t => {
+    const f = await hitlFixture(t, [
+      request => tool(request, 'ask_author', { questions: [
+        { id: 'setting', prompt: 'Where?' }, { id: 'tone', prompt: 'Tone?' }, { id: 'pace', prompt: 'Pace?' },
+      ] }),
+      async request => {
+        assert.match(request.prompt, /"questionId":"setting","text":"Harbor"/)
+        assert.match(request.prompt, /"kind":"delegate","questionId":"tone"/)
+        assert.match(request.prompt, /"delegateRemaining":false/)
+        assert.match(request.prompt, /Foundation approval required: true/)
+        await tool(request, 'ask_author', { questions: [{ id: 'pace', prompt: 'Pace?' }] })
+      },
+      async request => {
+        assert.match(request.prompt, /Foundation approval required: false/)
+        await tool(request, 'dispatch_units', { units: [{ objective: 'Draft Creative Direction', skills: ['nt-story-discovery'] }] })
+      },
+      request => tool(request, 'write', { path: 'creative-direction/harbor.md', content: foundation }),
+      pass, finish,
+    ], false)
+    const asked = await f.start(mode)
+    const partial = await f.resume(asked, { kind: 'question_set', answers: [
+      { kind: 'free_text', questionId: 'setting', text: 'Harbor' }, { kind: 'delegate', questionId: 'tone' },
+    ] })
+    assert.equal(partial.inspection?.pendingAuthorPrompt?.kind, 'question_set')
+    const summary = partial.messages.find(m => m.kind === 'author_response')!.body
+    assert.match(summary, /Where\?: Harbor/)
+    assert.match(summary, /Tone\?: Delegated to Studio/)
+    assert.match(summary, /Pace\?: Skipped/)
+    const done = await f.resume(partial, { kind: 'question_set', delegateRemaining: true, delegateFoundationApproval: true })
+    assert.equal(done.inspection?.status, 'completed')
+    const last = done.messages.filter(m => m.kind === 'author_response').at(-1)!.body
+    assert.match(last, /Pace\?: Delegated to Studio/)
+    assert.match(last, /Delegate Foundation approval/)
+    assert.match(f.git('show', 'HEAD:creative-direction/harbor.md'), /origin: agent\s+authority: delegated/)
+  })
 })
 
 test('API/SSE Protected canon approval is bound to the exact draft across restart', { timeout: 30_000 }, async t => {

@@ -10,6 +10,10 @@ export function summarizeAuthorResponse(prompt: ThreadInspection['pendingAuthorP
         question?.options.find(o => o.id === answer.optionId)?.label ?? answer.optionId
       return (question?.prompt ?? answer.questionId) + ': ' + value
     })
+    const answered = new Set((response.answers ?? []).map(answer => answer.questionId))
+    for (const question of questions) {
+      if (!answered.has(question.id)) answers.push(question.prompt + ': ' + (response.delegateRemaining ? 'Delegated to Studio' : 'Skipped'))
+    }
     if (response.delegateRemaining) answers.push('Delegate remaining questions')
     if (response.delegateFoundationApproval) answers.push('Delegate Foundation approval')
     return 'Question set response: ' + answers.join('; ')

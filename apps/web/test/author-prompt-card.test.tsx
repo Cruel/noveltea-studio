@@ -21,23 +21,46 @@ test('Author interaction cards render and submit only permitted responses', asyn
   }
   const button = (name: string) => screen.getByRole('button', { name }) as HTMLButtonElement
   try {
-    card({ kind: 'question_set', summary: 'Discovery', allowDelegateRemaining: true, questions: [
-      { id: 'genre', prompt: 'Genre?', options: [{ id: 'm', label: 'Mystery' }], recommendedOptionId: 'm', allowFreeText: false, allowDelegation: false },
+    card({ kind: 'question_set', summary: '**Discovery** <b>hidden</b> ![remote image](https://example.test/image.png) [unsafe link](javascript:alert%281%29)', allowDelegateRemaining: true, questions: [
+      { id: 'genre', prompt: 'Genre?\n\nChoose a **direction**.', recommendation: '*Consider mystery.*', options: [{ id: 'm', label: 'Mystery', description: '**A mystery**' }], recommendedOptionId: 'm', allowFreeText: false, allowDelegation: false },
       { id: 'setting', prompt: 'Setting?', options: [], allowFreeText: true, allowDelegation: false },
       { id: 'tone', prompt: 'Tone?', options: [], allowFreeText: true, allowDelegation: true },
       { id: 'pace', prompt: 'Pace?', options: [], allowFreeText: true, allowDelegation: true },
     ] })
     assert.ok(screen.getByText('Recommended'))
-    assert.ok(button('Submit answers').disabled)
+    assert.equal(screen.getByText('Discovery').tagName, 'STRONG')
+    assert.equal(screen.getByText('direction').closest('p')?.tagName, 'P')
+    assert.equal(screen.getByText('A mystery').tagName, 'STRONG')
+    assert.equal(screen.getByText('Consider mystery.').tagName, 'EM')
+    assert.equal(screen.queryByRole('img'), null)
+    assert.equal(screen.queryByRole('link'), null)
+    assert.equal(document.querySelector('[src], [href]'), null)
+    assert.equal(document.querySelector('b'), null)
+    assert.ok(screen.getByText('remote image'))
+    assert.ok(screen.getByText('unsafe link'))
+    assert.equal(button('Submit answers').disabled, false)
+    assert.match(screen.getByRole('status').textContent ?? '', /4 unanswered questions will be skipped/)
+    await user.click(button('Submit answers'))
+    assert.deepEqual(submissions.pop(), { kind: 'question_set', answers: [], delegateRemaining: false, delegateFoundationApproval: false })
     await user.click(screen.getByRole('radio', { name: 'Mystery' }))
+    assert.equal(screen.getByRole('checkbox', { name: 'Delegate remaining questions' }).getAttribute('aria-disabled'), 'true')
+    await user.click(button('Submit answers'))
+    assert.deepEqual(submissions.pop(), { kind: 'question_set', answers: [{ kind: 'option', questionId: 'genre', optionId: 'm' }], delegateRemaining: false, delegateFoundationApproval: false })
+    await user.type(screen.getByRole('textbox', { name: /Setting\? Your answer/i }), 'Harbor')
     await user.click(screen.getByRole('checkbox', { name: 'Delegate remaining questions' }))
-    assert.ok(button('Submit answers').disabled)
-    await user.type(screen.getByLabelText('Setting? — your answer'), 'Harbor')
     await user.click(screen.getAllByRole('radio', { name: 'Decide for me' })[0]!)
     await user.click(button('Submit answers'))
     assert.deepEqual(submissions.pop(), { kind: 'question_set', answers: [
       { kind: 'option', questionId: 'genre', optionId: 'm' }, { kind: 'free_text', questionId: 'setting', text: 'Harbor' }, { kind: 'delegate', questionId: 'tone' },
     ], delegateRemaining: true, delegateFoundationApproval: false })
+
+    await user.click(screen.getByRole('button', { name: 'Clear answer: Tone?' }))
+    await user.click(screen.getByRole('checkbox', { name: 'Delegate remaining questions' }))
+    await user.click(screen.getByRole('checkbox', { name: 'Delegate Foundation approval' }))
+    await user.click(button('Submit answers'))
+    assert.deepEqual(submissions.pop(), { kind: 'question_set', answers: [
+      { kind: 'option', questionId: 'genre', optionId: 'm' }, { kind: 'free_text', questionId: 'setting', text: 'Harbor' },
+    ], delegateRemaining: false, delegateFoundationApproval: true })
 
     card({ kind: 'foundation_approval', summary: 'Creative Direction', draftSha: 'draft', foundationPath: 'creative-direction/a.md', foundationId: 'creative-direction.a', foundationTitle: 'Harbor',
       decisions: [{ id: 'a', statement: 'Coastal mystery', origin: 'agent', authority: 'delegated' },
@@ -76,8 +99,10 @@ test('Author interaction cards render and submit only permitted responses', asyn
     await user.type(screen.getByLabelText('Feedback'), 'Discard invalid file')
     await user.click(button('Discard draft'))
     assert.deepEqual(submissions.pop(), { kind: 'validation_escalation', decision: 'discard', draftSha: 'draft', feedback: 'Discard invalid file' })
-    card({ kind: 'editorial_escalation', summary: 'Editorial issues', draftSha: 'draft', blockers: ['Clarify motivation'] })
-    assert.ok(screen.getByText('Clarify motivation'))
+    card({ kind: 'editorial_escalation', summary: '**Editorial issues**', draftSha: 'draft', blockers: ['*Clarify motivation* <script>unsafe()</script>'] })
+    assert.equal(screen.getByText('Clarify motivation').tagName, 'EM')
+    assert.equal(screen.getByText('Editorial issues').tagName, 'STRONG')
+    assert.equal(document.querySelector('script'), null)
     await user.click(button('Accept draft'))
     assert.deepEqual(submissions.pop(), { kind: 'editorial_escalation', decision: 'accept', draftSha: 'draft' })
     await user.type(screen.getByLabelText('Feedback'), 'Add motive')

@@ -764,12 +764,17 @@ test("Question set answers and Studio delegation cannot approve a Protected cano
     { kind: "question_set", answers: [{ kind: "free_text", questionId: "setting", text: "Move it to the mountains." }] },
     { kind: "question_set", delegateRemaining: true, delegateFoundationApproval: true },
   ];
-  for (const response of responses) {
-    await t.test(response.delegateRemaining ? "Studio delegation" : "free-text answer", async (t) => {
+  for (const mode of ["collaborative", "autonomous"] as const) for (const response of responses) {
+    await t.test(mode + (response.delegateRemaining ? " Studio delegation" : " partial free-text answer"), async (t) => {
       const f = await fixture(t, true);
       const runtime = scripted(async (request) => {
-        await tool(request, "ask_author", { questions: [{ id: "setting", prompt: "Where should the Story take place?" }] });
-      }, dispatch("Change the setting"), changeProtectedSetting, async (request) => {
+        await tool(request, "ask_author", { questions: [{ id: "setting", prompt: "Where should the Story take place?" }, { id: "tone", prompt: "What tone?" }] });
+      }, async (request) => {
+        assert.match(request.prompt, /unanswered.*skipped/i);
+        assert.match(request.prompt, /delegation.*Protected canon/i);
+        assert.match(request.prompt, new RegExp('"delegateRemaining":' + Boolean(response.delegateRemaining)));
+        await dispatch("Change the setting")(request);
+      }, changeProtectedSetting, async (request) => {
         assert.match(request.prompt, /Keep the harbor/);
         assert.equal(f.git("diff", "HEAD"), "");
         assert.match(await readFile(join(f.storyRoot, "creative-direction/harbor.md"), "utf8"), /Set on the harbor/);
@@ -777,7 +782,7 @@ test("Question set answers and Studio delegation cannot approve a Protected cano
       });
       const engine = new StoryEngine({ ...f, runtime, roles });
       t.after(() => engine.close());
-      const questions = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+      const questions = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, mode });
       assert.equal(questions.pendingAuthorPrompt?.kind, "question_set");
 
       const paused = await engine.resumeTurn({ ...turn, response });
@@ -1093,6 +1098,12 @@ test("ask_author pauses durably at await_author with a Question set and resumes 
   ];
   const runtime = scripted(async (request) => {
     await assert.rejects(tool(request, "dispatch_units", { units: [] }));
+    const ask = request.tools.find(candidate => candidate.name === "ask_author")!;
+    assert.match(ask.description, /independently answerable/);
+    assert.match(ask.description, /dedicated Foundation approval card/);
+    assert.match(ask.description, /Decide for me and Delegate remaining questions/);
+    assert.match(JSON.stringify(ask.parameters), /Short, distinct option label/);
+    assert.match(JSON.stringify(ask.parameters), /Brief reasoning for the recommendation/);
     await tool(request, "ask_author", { summary: "Clarify harbor details", questions });
   }, async (request) => {
     assert.equal(request.role, "planner");

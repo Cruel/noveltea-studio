@@ -1,6 +1,6 @@
 import { PanelSkeleton } from './ui/panel-skeleton'
 import { useEffect, useRef, useState } from 'react'
-import Markdown from 'react-markdown'
+import { SafeMarkdown } from './safe-markdown'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BookOpen, FileText, GitCompare, History, ChevronRight, Network } from 'lucide-react'
 import { Collapsible } from '@base-ui/react/collapsible'
@@ -107,7 +107,7 @@ export function Explorer({ files, selected, select, markdown }: { files: StoryFi
     {selected && <Card size="sm" role="article" className="story-reader px-3"><h3>{selected}</h3>
       {markdown === undefined ? <PanelSkeleton label="Loading file…" /> : <>
         {match && <Disclosure title="YAML frontmatter" defaultOpen><pre>{match[1]}</pre></Disclosure>}
-        <div className="markdown-source"><Markdown skipHtml components={{ img: ({ alt }) => <span>{alt}</span>, a: ({ children }) => <span>{children}</span> }}>{match ? markdown.slice(match[0].length) : markdown}</Markdown></div>
+        <SafeMarkdown>{match ? markdown.slice(match[0].length) : markdown}</SafeMarkdown>
       </>}
     </Card>}
     {!files.length && <p className="hint">No Story Markdown files.</p>}

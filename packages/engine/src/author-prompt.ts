@@ -4,19 +4,19 @@ import type { ProtectedDecisionFinding, ValidationFeedback } from "./draft-valid
 
 export const authorQuestionOptionSchema = z.object({
   id: z.string().trim().min(1),
-  label: z.string().trim().min(1),
-  description: z.string().trim().min(1).optional(),
+  label: z.string().trim().min(1).describe("Short, distinct option label; never duplicate Studio’s delegation controls."),
+  description: z.string().trim().min(1).optional().describe("Brief option explanation in readable Markdown."),
 });
 
 export const authorQuestionSchema = z
   .object({
     id: z.string().trim().min(1),
-    prompt: z.string().trim().min(1),
+    prompt: z.string().trim().min(1).describe("One concise, independently answerable Author question; not an aggregate Foundation approval proposal."),
     options: z.array(authorQuestionOptionSchema).default([]),
     allowFreeText: z.boolean().default(true),
-    allowDelegation: z.boolean().default(true),
+    allowDelegation: z.boolean().default(true).describe("Enable Studio’s built-in Decide for me control; do not add a manual delegate option."),
     recommendedOptionId: z.string().trim().min(1).optional(),
-    recommendation: z.string().trim().min(1).optional(),
+    recommendation: z.string().trim().min(1).optional().describe("Brief reasoning for the recommendation, not an approval request."),
   })
   .superRefine((question, ctx) => {
     const optionIds = new Set<string>();
@@ -45,9 +45,9 @@ export const authorQuestionSchema = z
 
 export const askAuthorToolSchema = z
   .object({
-    summary: z.string().trim().min(1).optional(),
-    questions: z.array(authorQuestionSchema).min(1),
-    allowDelegateRemaining: z.boolean().default(true),
+    summary: z.string().trim().min(1).optional().describe("Brief context for the Question set, not a Foundation approval wall."),
+    questions: z.array(authorQuestionSchema).min(1).describe("Concise, independently answerable questions. Separate decisions into separate items."),
+    allowDelegateRemaining: z.boolean().default(true).describe("Enable Studio’s built-in Delegate remaining questions control; do not add it as an option."),
   })
   .superRefine((set, ctx) => {
     const ids = new Set<string>();
@@ -250,7 +250,7 @@ export function createAskAuthorTool(
     name: "ask_author",
     label: "ask_author",
     description:
-      "Ask the author a bounded Question set with structured options, free-text input, optional recommendations, and Studio delegation.",
+      "Ask the author a bounded Question set. Each item is one concise, independently answerable Author question with short option labels/descriptions and brief recommendations. Never put aggregate Foundation approval proposals in ask_author; Studio presents its dedicated Foundation approval card. Never add manual delegation options duplicating Studio’s built-in Decide for me and Delegate remaining questions controls.",
     parameters: z.toJSONSchema(askAuthorToolSchema) as unknown as ToolDefinition["parameters"],
     async execute(_id, args) {
       const prompt = parseAskAuthorPrompt(args);
@@ -354,5 +354,5 @@ export function parseAuthorResponse(prompt: AuthorPrompt, input: unknown): Autho
 }
 
 export function formatAuthorContext(authorResponses: readonly AuthorExchange[]): string {
-  return authorResponses.length ? `\nAuthor responses: ${JSON.stringify(authorResponses)}` : "";
+  return authorResponses.length ? `\nAuthor response interpretation: Explicit option and free-text answers establish author direction. In Question sets, unanswered questions are skipped, not delegated, unless delegateRemaining is true; partial answers are valid. Explicit per-question delegation or delegateRemaining authorizes creative decisions only: agent choices remain origin: agent, authority: delegated, not Protected canon. Only delegateFoundationApproval explicitly delegates the Foundation approval gate; no Question set response authorizes changing Protected canon.\nAuthor responses: ${JSON.stringify(authorResponses)}` : "";
 }

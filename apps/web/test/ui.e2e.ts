@@ -576,7 +576,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     )
     await send('Develop the harbor Story')
     await author.getByText('Question set', { exact: true }).waitFor()
-    const answer = author.getByLabel('Where? — your answer')
+    const answer = author.getByLabel('Where? Your answer')
     await answer.fill('Harbor')
     if (mobile) {
       await inspectorTab('Outline')
@@ -985,7 +985,7 @@ for (const mobile of [false, true]) {
         { name: 'write', args: { path: 'creative-direction/harbor.md', content: foundation } }, reviewPass, done)
       await send('Develop the local harbor')
       await author.getByText('Question set', { exact: true }).waitFor()
-      const answer = author.getByLabel('Where? — your answer')
+      const answer = author.getByLabel('Where? Your answer')
       await answer.fill('Harbor')
       if (mobile) { await tab('Outline'); await chat(); assert.equal(await answer.inputValue(), 'Harbor') }
       await capture('question')

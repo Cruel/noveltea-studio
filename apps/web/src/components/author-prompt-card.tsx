@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { Star } from 'lucide-react'
 import type { AuthorPrompt, QuestionSetPrompt, QuestionAnswer, ResumeTurnInput, ThreadInspection, TurnBudget } from '@noveltea/engine'
 import { budgetLimits as limits, isBudgetIncrease } from '../lib/budget-increase'
@@ -10,6 +10,7 @@ import { Textarea } from './ui/textarea'
 import { Input } from './ui/input'
 import { Badge } from './ui/badge'
 import { Alert } from './ui/alert'
+import { SafeMarkdown } from './safe-markdown'
 
 export type ResumeResponse = NonNullable<ResumeTurnInput['response']>
 export type StagedDiff = { checkpointId: string; commitSha: string; draftSha: string }
@@ -24,50 +25,69 @@ function QuestionSet({ prompt, submit, disabled }: { prompt: QuestionSetPrompt; 
     const answer = Object.hasOwn(answers, id) ? answers[id] : undefined
     return answer && (answer.kind !== 'free_text' || answer.text.trim()) ? answer : undefined
   }
-  const complete = prompt.questions.every(q => validAnswer(q.id) || (remaining && q.allowDelegation))
-  const canDelegate = prompt.allowDelegateRemaining && prompt.questions.some(q => q.allowDelegation && !validAnswer(q.id))
-  const change = (answer: QuestionAnswer) => setAnswers(previous => ({ ...previous, [answer.questionId]: answer }))
+  const promptId = useId()
+  const unanswered = prompt.questions.filter(q => !validAnswer(q.id))
+  const canDelegate = prompt.allowDelegateRemaining && unanswered.length > 0 && unanswered.every(q => q.allowDelegation)
+  const change = (answer: QuestionAnswer) => {
+    const blank = answer.kind === 'free_text' && !answer.text.trim()
+    if ((blank && !prompt.questions.find(q => q.id === answer.questionId)?.allowDelegation) ||
+      (!blank && unanswered.every(q => q.id === answer.questionId))) setRemaining(false)
+    setAnswers(previous => ({ ...previous, [answer.questionId]: answer }))
+  }
+  const clear = (id: string) => {
+    if (!prompt.questions.find(q => q.id === id)?.allowDelegation) setRemaining(false)
+    setAnswers(previous => Object.fromEntries(Object.entries(previous).filter(([key]) => key !== id)))
+  }
   return <form className="grid min-w-0 gap-3" onSubmit={e => {
     e.preventDefault()
-    if (complete && !disabled) submit({ kind: 'question_set', answers: prompt.questions.flatMap(q => {
+    if (!disabled) submit({ kind: 'question_set', answers: prompt.questions.flatMap(q => {
       const answer = validAnswer(q.id)
       return answer ? [answer] : []
     }), delegateRemaining: remaining && canDelegate, delegateFoundationApproval: foundation })
   }}>
-    <h3 className="font-semibold">Question set</h3><p>{prompt.summary}</p>
-    <p className="muted">Answer each question or delegate where permitted. Recommendations are suggestions.</p>
-    {prompt.questions.map(q => {
+    <h3 className="font-semibold">Question set</h3>{prompt.summary && <SafeMarkdown>{prompt.summary}</SafeMarkdown>}
+    <p className="muted">Answer any questions, leave others skipped, or explicitly delegate where permitted. Recommendations are suggestions.</p>
+    {prompt.questions.map((q, index) => {
       const answer = Object.hasOwn(answers, q.id) ? answers[q.id] : undefined
+      const questionLabel = promptId + "-question-" + index
+      const textLabel = questionLabel + "-text"
       return <div key={q.id} className="grid min-w-0 gap-2 border-t pt-3">
-        <h4 className="font-medium">{q.prompt}</h4>
-        <RadioGroup aria-label={q.prompt} disabled={disabled} value={answer?.kind === 'option' ? 'option:' + answer.optionId : answer?.kind === 'delegate' ? 'delegate' : ''}
+        <div id={questionLabel}><SafeMarkdown>{q.prompt}</SafeMarkdown></div>
+        <RadioGroup aria-labelledby={questionLabel} disabled={disabled} value={answer?.kind === 'option' ? 'option:' + answer.optionId : answer?.kind === 'delegate' ? 'delegate' : ''}
           onValueChange={value => {
             if (value === 'delegate') change({ kind: 'delegate', questionId: q.id })
             else if (typeof value === 'string' && value.startsWith('option:')) change({ kind: 'option', questionId: q.id, optionId: value.slice(7) })
           }}>
-          {q.options.map(option => <label className="flex items-start gap-2" key={option.id}>
-            <RadioGroupItem value={'option:' + option.id} aria-label={option.label} className="mt-0.5" />
+          {q.options.map((option, optionIndex) => <div className="grid gap-1" key={option.id}><label className="flex items-start gap-2">
+            <RadioGroupItem value={'option:' + option.id} aria-label={option.label} aria-describedby={option.description ? questionLabel + "-option-" + optionIndex : undefined} className="mt-0.5" />
             <span>{option.label} {q.recommendedOptionId === option.id && <Badge variant="secondary"><Star size={13} /> Recommended</Badge>}
-              {option.description && <small className="block text-muted-foreground">{option.description}</small>}</span>
-          </label>)}
+              </span>
+          </label>{option.description && <div id={questionLabel + "-option-" + optionIndex} className="pl-6"><SafeMarkdown className="text-muted-foreground text-xs">{option.description}</SafeMarkdown></div>}</div>)}
           {q.allowDelegation && <label className="flex items-center gap-2"><RadioGroupItem value="delegate" aria-label="Decide for me" />Decide for me</label>}
         </RadioGroup>
-        {q.recommendation && <p className="text-muted-foreground">{q.recommendation}</p>}
-        {q.allowFreeText && <label className="grid gap-1">Your answer
-          <Textarea aria-label={q.prompt + ' — your answer'} disabled={disabled} value={answer?.kind === 'free_text' ? answer.text : ''}
+        {q.recommendation && <SafeMarkdown className="text-muted-foreground">{q.recommendation}</SafeMarkdown>}
+        {q.allowFreeText && <label className="grid gap-1"><span id={textLabel}>Your answer</span>
+          <Textarea aria-labelledby={questionLabel + " " + textLabel} disabled={disabled} value={answer?.kind === 'free_text' ? answer.text : ''}
             onChange={e => change({ kind: 'free_text', questionId: q.id, text: e.target.value })} />
         </label>}
+        {answer && <Button type="button" variant="ghost" size="sm" className="justify-self-start" disabled={disabled}
+          aria-label={'Clear answer: ' + q.prompt} onClick={() => clear(q.id)}>Clear answer</Button>}
       </div>
     })}
     {prompt.allowDelegateRemaining && <label className="flex items-center gap-2"><Checkbox aria-label="Delegate remaining questions" checked={remaining && canDelegate}
       disabled={disabled || !canDelegate} onCheckedChange={setRemaining} />Delegate remaining questions</label>}
+    {prompt.allowDelegateRemaining && unanswered.some(q => q.allowDelegation) && !canDelegate &&
+      <p className="muted">Some unanswered questions do not allow delegation. Answer them first to delegate all remaining questions.</p>}
+    {unanswered.length > 0 && <p className="muted" role="status">{unanswered.length} unanswered {unanswered.length === 1 ? 'question' : 'questions'} will be {remaining && canDelegate ? 'delegated to Studio' : 'skipped'}.</p>}
     <label className="flex items-center gap-2"><Checkbox aria-label="Delegate Foundation approval" checked={foundation} disabled={disabled}
       onCheckedChange={setFoundation} />Delegate Foundation approval</label>
-    <Button type="submit" disabled={disabled || !complete}>Submit answers</Button>
+    <p className="muted">Foundation approval delegation does not authorize changes to Protected canon.</p>
+    <Button type="submit" disabled={disabled}>Submit answers</Button>
   </form>
 }
 
 function DraftDecision({ prompt, submit, disabled }: { prompt: Exclude<AuthorPrompt, QuestionSetPrompt>; submit: Submit; disabled: boolean }) {
+  const decisionId = useId()
   const [accepted, setAccepted] = useState<string[]>([])
   const [feedback, setFeedback] = useState('')
   const staged = { draftSha: prompt.draftSha }
@@ -75,35 +95,35 @@ function DraftDecision({ prompt, submit, disabled }: { prompt: Exclude<AuthorPro
   const titles = { foundation_approval: 'Foundation approval', protected_canon_approval: 'Protected canon approval',
     validation_escalation: 'Validation escalation', editorial_escalation: 'Editorial escalation' }
   return <div className="grid min-w-0 gap-3">
-    <h3 className="font-semibold">{titles[prompt.kind]}</h3><p>{prompt.summary}</p>
+    <h3 className="font-semibold">{titles[prompt.kind]}</h3><SafeMarkdown>{prompt.summary}</SafeMarkdown>
     {prompt.kind === 'foundation_approval' && <>
       <strong>{prompt.foundationTitle}</strong><p className="muted">{prompt.foundationPath}</p>
-      {prompt.direction?.map(field => <p key={field.label}><strong>{field.label}:</strong> {field.value}</p>)}
+      {prompt.direction?.map(field => <div key={field.label}><strong>{field.label}:</strong><SafeMarkdown>{field.value}</SafeMarkdown></div>)}
       <p>Approve as-is, or select agent proposals to protect as canon.</p>
-      {prompt.decisions.map(decision => <div key={decision.id} className="grid gap-2 border-t pt-3">
-        <label className="flex items-start gap-2">{decision.origin === 'agent' && decision.authority === 'delegated' &&
-          <Checkbox aria-label={decision.statement} disabled={disabled} checked={accepted.includes(decision.id)}
+      {prompt.decisions.map((decision, index) => <div key={decision.id} className="grid gap-2 border-t pt-3">
+        <div className="flex items-start gap-2">{decision.origin === 'agent' && decision.authority === 'delegated' &&
+          <Checkbox aria-labelledby={decisionId + "-statement-" + index} disabled={disabled} checked={accepted.includes(decision.id)}
             onCheckedChange={checked => setAccepted(prev => checked ? [...prev, decision.id] : prev.filter(id => id !== decision.id))} />}
-          <span>{decision.statement}<small className="muted block">Origin: {decision.origin} · Authority: {decision.authority}</small></span></label>
+          <div><div id={decisionId + "-statement-" + index}><SafeMarkdown>{decision.statement}</SafeMarkdown></div><small className="muted block">Origin: {decision.origin} · Authority: {decision.authority}</small></div></div>
       </div>)}
     </>}
     {prompt.kind === 'protected_canon_approval' && <>
       <Alert>Explicit approval is required for these changes to Protected canon.</Alert>
       {prompt.findings.map((finding, i) => <div className="grid gap-2 border-t pt-3" key={i}>
-        <strong>{finding.message}</strong><p>{finding.code} · {finding.severity} · {finding.recordId} / {finding.decisionId}</p>
-        <p>Before: {finding.before.statement}</p><p>After: {finding.after?.statement ?? 'Removed'}</p>
+        <SafeMarkdown>{finding.message}</SafeMarkdown><p>{finding.code} · {finding.severity} · {finding.recordId} / {finding.decisionId}</p>
+        <SafeMarkdown>{'Before: ' + finding.before.statement}</SafeMarkdown><SafeMarkdown>{'After: ' + (finding.after?.statement ?? 'Removed')}</SafeMarkdown>
         <details><summary>Native finding details</summary><pre className="whitespace-pre-wrap break-all">{JSON.stringify(finding, null, 2)}</pre></details>
       </div>)}
       {prompt.requiresValidation && <p>Further validation is required after approval.</p>}
     </>}
     {prompt.kind === 'validation_escalation' && <>
       {prompt.protectionUnverified && <Alert variant="destructive">Protected canon could not be verified.</Alert>}
-      {prompt.diagnostics.map((d, i) => <p key={i}>{d.code}: {d.message}{d.path && ' (' + d.path + ')'}</p>)}
+      {prompt.diagnostics.map((d, i) => <SafeMarkdown key={i}>{d.code + ": " + d.message + (d.path ? " (" + d.path + ")" : "")}</SafeMarkdown>)}
       {prompt.milestoneReadiness && <details open><summary>Milestone readiness: {prompt.milestoneReadiness.minimum}</summary>
         <pre className="whitespace-pre-wrap break-all">{JSON.stringify(prompt.milestoneReadiness, null, 2)}</pre></details>}
       {!prompt.canAccept && <Alert variant="destructive">This draft cannot be accepted.</Alert>}
     </>}
-    {prompt.kind === 'editorial_escalation' && prompt.blockers.map((blocker, i) => <p key={i}>{blocker}</p>)}
+    {prompt.kind === 'editorial_escalation' && prompt.blockers.map((blocker, i) => <SafeMarkdown key={i}>{blocker}</SafeMarkdown>)}
     <label className="grid gap-1">Feedback<Textarea value={feedback} onChange={e => setFeedback(e.target.value)} disabled={disabled}
       placeholder="Explain revisions or rejection…" /></label>
     <div className="actions">

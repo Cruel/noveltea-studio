@@ -176,6 +176,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .markdown-source h2 { font-size: 17px; font-weight: 600; margin: 10px 0; }
 .markdown-source h3, .markdown-source h4 { font-weight: 600; margin: 8px 0; }
 .markdown-source p { margin: 8px 0; }
+.markdown-source pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .markdown-source ul, .markdown-source ol { padding-left: 22px; list-style: revert; }
 .markdown-source blockquote { border-left: 2px solid var(--border); padding-left: 12px; }
 .story-split-patch { background: var(--muted); font: 12px/1.5 monospace; overflow-wrap: anywhere; }

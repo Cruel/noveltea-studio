@@ -46,7 +46,7 @@ test('Checkpoint timeline opens exact revisions, forks and explicitly rewinds a 
     assert.equal(screen.queryByRole('dialog', { name: 'Fork Thread' }), null)
     await user.click(old.getByRole('button', { name: 'Rewind' }))
     const rewind = within(screen.getByRole('dialog', { name: 'Rewind Thread' }))
-    await user.type(rewind.getByLabelText('Where? — your answer'), 'Island')
+    await user.type(rewind.getByLabelText('Where? Your answer'), 'Island')
     await user.click(rewind.getByRole('button', { name: 'Submit answers' }))
     assert.deepEqual(calls.pop(), { id: 'older-pause', response: { kind: 'question_set',
       answers: [{ kind: 'free_text', questionId: 'setting', text: 'Island' }], delegateRemaining: false, delegateFoundationApproval: false } })
