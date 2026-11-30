@@ -5,5 +5,9 @@ export function repositorySubprocessEnv(): NodeJS.ProcessEnv {
   for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"]) {
     delete env[name];
   }
+  // Git 2.43 does not reliably support GIT_NO_LAZY_FETCH; deny all
+  // transports as a second, version-independent offline boundary.
+  env.GIT_NO_LAZY_FETCH = "1";
+  env.GIT_ALLOW_PROTOCOL = "";
   return env;
 }

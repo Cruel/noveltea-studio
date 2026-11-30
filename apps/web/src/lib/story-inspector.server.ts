@@ -117,7 +117,7 @@ type NativeValidation = {
 type NativeMetrics = { metrics?: { contentFootprint?: { totalWordCount: number; authoredContent: { id: string; path: string; wordCount: number }[] }; routes?: Catalog['routes'] } }
 
 function gitEnv() {
-  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' }
+  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1' }
   for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_EXTERNAL_DIFF']) delete (env as NodeJS.ProcessEnv)[key]
   return env
 }

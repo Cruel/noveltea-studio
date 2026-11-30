@@ -31,6 +31,8 @@ export async function gitHostFixture(httpGit = false, storyFiles?: Record<string
   for (let i = 0; i < earlierCommits; i++) await git(source, '-c', 'user.name=Test', '-c', 'user.email=test@local.invalid', 'commit', '--allow-empty', '-m', 'Earlier revision ' + i)
   const bare = join(origin, 'org', 'repo.git')
   await git(origin, 'clone', '--bare', source, bare)
+  await git(bare, 'config', 'uploadpack.allowFilter', 'true')
+  await git(bare, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
   if (httpGit) await git(bare, 'config', 'http.receivepack', 'true')
   const token = 'sensitive-token-test'
   const requests: string[] = []

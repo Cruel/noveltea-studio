@@ -7,6 +7,14 @@ import { promisify } from "node:util";
 
 const exec = promisify(execFile);
 
+/** Non-cone pattern anchored to a literal Story directory. Cone mode
+ * includes root files and ancestor siblings, which are not Story content. */
+export function sparseStoryPattern(directory: string) {
+  if (!directory || directory.split('/').some(p => !p || p === '.' || p === '..' || p.toLowerCase() === '.git' || /[\\\x00-\x1f\x7f]/.test(p)))
+    throw new Error('Invalid sparse Story directory.');
+  return '/' + directory.replace(/[\\*?\[\]]/g, '\\$&') + '/**';
+}
+
 export async function openThreadWorktree(storyRoot: string) {
   const realStoryRoot = await realpath(storyRoot);
   const cwd = await realpath((await exec("git", ["rev-parse", "--show-toplevel"], {
@@ -315,7 +323,8 @@ export async function openThreadWorktree(storyRoot: string) {
       }
       const { branchName, branchRef } = await resolveForkBranch(targetBranch);
       const resolvedTarget = await prepareTargetWorktreePath(targetStoryRoot);
-      await git("worktree", "add", "-b", branchName, resolvedTarget, verifiedCommit);
+      const sparse = await git("config", "--bool", "core.sparseCheckout").catch(() => "") === "true";
+      await git("worktree", "add", ...(sparse ? ["--no-checkout"] : []), "-b", branchName, resolvedTarget, verifiedCommit);
       const realTargetRoot = await realpath(resolvedTarget);
       const draftRefs: string[] = [];
       const rollback = async () => {
@@ -327,6 +336,10 @@ export async function openThreadWorktree(storyRoot: string) {
       };
       let targetStory: string;
       try {
+        if (sparse) {
+          await exec("git", ["sparse-checkout", "set", "--no-cone", "--", sparseStoryPattern(storyRelative)], { cwd: realTargetRoot, env: repositorySubprocessEnv() });
+          await exec("git", ["reset", "--hard", verifiedCommit], { cwd: realTargetRoot, env: repositorySubprocessEnv() });
+        }
         targetStory = resolve(realTargetRoot, storyRelative);
         if (await realpath(targetStory) !== targetStory) {
           throw new Error("Target Story root must not resolve outside its checked-out catalog path.");

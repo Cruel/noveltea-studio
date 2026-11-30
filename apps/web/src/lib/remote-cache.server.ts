@@ -19,7 +19,7 @@ export async function diskBytes(path: string): Promise<number> {
   if (!info) return 0
   if (!info.isDirectory() || info.isSymbolicLink()) return Math.max(info.size, info.blocks * 512)
   let total = Math.max(info.size, info.blocks * 512)
-  for (const name of await readdir(path)) total += await diskBytes(join(path, name))
+  for (const name of await readdir(path).catch((e: NodeJS.ErrnoException) => { if (e.code !== 'ENOENT') throw e; return [] })) total += await diskBytes(join(path, name))
   return total
 }
 type Git = (cwd: string, ...args: string[]) => Promise<string>
@@ -31,24 +31,58 @@ export class RemoteCache {
     this.tail = next.catch(() => {})
     return next
   }
-  async validateTree(path: string, commit: string, subdir: string) {
-    const tree = await this.git(path, 'ls-tree', '-r', '-l', '-z', commit)
-    let bytes = 0, blobs = 0, checkoutBytes = 0
-    const dirs = new Set<string>()
-    for (const entry of tree.split('\0').filter(Boolean)) {
-      const match = /^(\d+) (\w+) [a-f0-9]+\s+(\d+|-)\t([\s\S]+)$/.exec(entry)
-      if (!match || match[1] === '120000' || match[1] === '160000' || match[4]!.split('/').includes('.gitmodules'))
-        throw authError(400, 'Remote repositories may not contain symbolic links or submodules.')
-      // Charge the entire checkout against disk quotas, not just the Story.
-      checkoutBytes += Math.max(4096, Math.ceil(Number(match[3]) / 4096) * 4096)
-      const parts = match[4]!.split('/')
-      for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/'))
-      if (!subdir || match[4]!.startsWith(subdir + '/')) {
-        bytes += Number(match[3]); blobs++
-      }
+  /** Tree metadata only: asking Git for blob sizes before hydration can
+   * cause a partial clone to fetch unrelated objects. Inspect only literal
+   * Story entries and the ancestor attributes that govern their checkout. */
+  async storyEntries(path: string, commit: string, subdir: string) {
+    if (!subdir || subdir.split('/').some(p => !p || p === '.' || p === '..' || p.toLowerCase() === '.git' || /[\\\x00-\x1f\x7f]/.test(p)))
+      throw authError(400, 'Invalid Story subdirectory.')
+    const parse = (raw: string) => raw.split('\0').filter(Boolean).map(entry => {
+      const match = /^(\d+) (\w+) ([a-f0-9]+)\t([\s\S]+)$/.exec(entry)
+      if (!match) throw authError(400, 'Invalid Git tree entry.')
+      return { mode: match[1]!, type: match[2]!, oid: match[3]!, path: match[4]! }
+    })
+    const parts = subdir.split('/')
+    const ancestors = parts.map((_, i) => parts.slice(0, i + 1).join('/'))
+    for (const ancestor of ancestors) {
+      const entries = parse(await this.git(path, '--literal-pathspecs', 'ls-tree', '-z', '--full-tree', commit, '--', ancestor))
+      if (entries.length !== 1 || entries[0]!.mode !== '040000' || entries[0]!.path !== ancestor)
+        throw authError(400, 'Story subdirectory does not exist or traverses an unsupported entry.')
     }
-    if (bytes > this.limits.storyBytes || blobs > this.limits.storyBlobs)
-      throw authError(413, 'Story exceeds size or blob quota.')
+    const story = parse(await this.git(path, '--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', commit, '--', subdir))
+    const attributes = ['.gitattributes', ...ancestors.slice(0, -1).map(p => p + '/.gitattributes')]
+    const inherited = parse(await this.git(path, '--literal-pathspecs', 'ls-tree', '-z', '--full-tree', commit, '--', ...attributes))
+    for (const e of [...story, ...inherited]) {
+      if (!['100644', '100755'].includes(e.mode) || e.type !== 'blob' ||
+          e.path.split('/').some(p => !p || p === '.' || p === '..' || p.toLowerCase() === '.git' || p === '.gitmodules' || /[\\\x00-\x1f\x7f]/.test(p)))
+        throw authError(400, 'Story contains an unsupported Git entry.')
+    }
+    if (story.length > this.limits.storyBlobs) throw authError(413, 'Story exceeds blob quota.')
+    return { story, inherited }
+  }
+  async validateTree(path: string, commit: string, subdir: string) {
+    const { story, inherited } = await this.storyEntries(path, commit, subdir)
+    let bytes = 0, checkoutBytes = 0
+    const dirs = new Set<string>()
+    // Only this already-hydrated subset may be queried for sizes.
+    for (const entry of [...story, ...inherited]) {
+      const size = Number(await this.git(path, 'cat-file', '-s', entry.oid))
+      if (!Number.isSafeInteger(size) || size < 0) throw authError(409, 'Story object size cannot be verified.')
+      if (entry.path.endsWith('/.gitattributes') || entry.path === '.gitattributes') {
+        if (size > 1024 * 1024) throw authError(400, 'Git attributes exceed inspection limit.')
+        const content = await this.git(path, 'cat-file', 'blob', entry.oid)
+        if (/(?:^|\s)(?:filter|working-tree-encoding|ident)(?:=|\s|$)/m.test(content))
+          throw authError(400, 'Unsupported Git checkout filter or encoding in Story scope.')
+      }
+      if (!entry.path.startsWith(subdir + '/')) continue
+      bytes += size
+      if (bytes > this.limits.storyBytes) throw authError(413, 'Story exceeds size quota.')
+      if (size <= 1024 && /^version https:\/\/git-lfs\.github\.com\/spec\/v1(?:\r?\n|$)/.test(await this.git(path, 'cat-file', 'blob', entry.oid)))
+        throw authError(400, 'Git LFS pointers in Story scope are unsupported.')
+      checkoutBytes += Math.max(4096, Math.ceil(size / 4096) * 4096)
+      const parts = entry.path.split('/')
+      for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/'))
+    }
     return checkoutBytes + dirs.size * 4096
   }
   async enforce(ownerId: string, protectedPath: string, extraBytes = 0) {

@@ -34,7 +34,7 @@ const reportSchema = z.object({
 export type PublicationRevision = { worktreePath: string; storyRoot: string; baseSha: string; remoteBranch: string }
 export type PublicationCredentials = { provider: GitProvider; cloneURL: string; token: string }
 
-const gitEnv = () => ({ PATH: process.env.PATH, HOME: '/nonexistent', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' })
+const gitEnv = () => ({ PATH: process.env.PATH, HOME: '/nonexistent', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1' })
 async function git(cwd: string, ...args: string[]) {
   return (await exec('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env: gitEnv(), timeout: 30_000, maxBuffer: 16 * 1024 * 1024 })).stdout.trim()
 }
@@ -52,7 +52,9 @@ async function assertClean(revision: PublicationRevision, head: string) {
   await pinnedHead(revision, head)
   if (await git(revision.worktreePath, 'status', '--porcelain=v1', '--untracked-files=all'))
     throw conflict('Uncommitted files remain in the Thread worktree.')
-  const entries = await git(revision.worktreePath, 'ls-tree', '-r', '-z', head)
+  const subdir = relative(revision.worktreePath, revision.storyRoot)
+  if (subdir === '..' || subdir.startsWith('..' + sep)) throw conflict('Invalid Story scope.')
+  const entries = await git(revision.worktreePath, '--literal-pathspecs', 'ls-tree', '-r', '-z', head, '--', subdir || '.')
   if (entries.split('\0').some(entry => /^(120000|160000) /.test(entry) || /(?:\t|\/)\.gitmodules$/.test(entry)))
     throw conflict('Publication cannot include symbolic links or submodules.')
 }

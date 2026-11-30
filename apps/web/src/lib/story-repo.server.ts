@@ -1,13 +1,14 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, realpath, rm, rmdir, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, realpath, rm, rmdir, writeFile, readFile, readdir, copyFile, rename } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
+import { sparseStoryPattern } from '@noveltea/engine'
 import type { Selectable } from 'kysely'
 import type { Stories as StoriesTable, Threads } from '../db/migrations/legacy-studio-db'
 import { RemoteCache, cacheLimits, diskBytes, type CacheLimits } from './remote-cache.server'
 import { GitHosting, assertRemoteAccess, resolveRemoteAccess, type RemoteAccess, type RemoteRepository } from './git-hosting.server'
-import { remoteGit } from './remote-git.server'
+import { partialRemoteGit, requirePartialClone } from './remote-git.server'
 import { authError, StudioClientError } from './session.server'
 import type { GitProvider } from './auth-config'
 import type { StudioStore, StoryInput, ThreadInput } from '../db/studio-store'
@@ -15,7 +16,7 @@ import type { StudioStore, StoryInput, ThreadInput } from '../db/studio-store'
 type Stories = Selectable<StoriesTable>
 const exec = promisify(execFile)
 async function git(cwd: string, ...args: string[]) {
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1' }
   for (const name of [...Object.keys(env).filter(key => /^GIT_(CONFIG|TRACE)/.test(key) && !['GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL'].includes(key)), 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_PREFIX', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) {
     delete (env as NodeJS.ProcessEnv)[name]
   }
@@ -76,21 +77,30 @@ export class StoryRepoManager {
   private subdir(input: string) {
     if (input.includes('\0') || input.includes('\\') || isAbsolute(input) || input.split('/').some(p => p === '..' || p.toLowerCase() === '.git' || p === '.'))
       throw authError(400, 'Invalid Story subdirectory')
-    const normalized = input.split('/').filter(Boolean).join('/')
-    if (!normalized && (this.sandbox || this.authMode !== 'local'))
+    const normalized = input
+    if (input.split('/').some(p => !p || /[\x00-\x1f\x7f]/.test(p) || (this.sandbox && (p.startsWith('.') || /[,=]/.test(p)))))
+      throw authError(400, 'Invalid Story subdirectory')
+    if (!normalized)
       throw authError(400, 'A non-empty Story subdirectory is required.')
     return normalized
   }
 
-  private async clone(ownerId: string, path: string, kind: GitProvider, remoteRepoId: string, subdir: string, access?: RemoteAccess) {
+  private async clone(ownerId: string, path: string, kind: GitProvider, remoteRepoId: string, subdir: string, access?: RemoteAccess, protectedPath = path) {
     const { repo, cloneURL, token } = assertRemoteAccess(access ?? await resolveRemoteAccess(this.hosting, ownerId, kind, remoteRepoId), kind, remoteRepoId)
-    await this.cache.enforce(ownerId, path)
+    await this.cache.enforce(ownerId, protectedPath)
     await this.prepareParent(path)
     await mkdir(path, { mode: 0o700 })
     try {
-      await remoteGit(resolve(path, '..'), kind, token, 'clone', '--no-checkout', '--no-recurse-submodules', '--branch', repo.defaultBranch, '--', cloneURL, path)
+      await requirePartialClone(resolve(path, '..'), kind, token, cloneURL)
+      const check = () => this.cache.enforce(ownerId, protectedPath)
+      await partialRemoteGit(resolve(path, '..'), kind, token, check, 'clone', '--no-checkout', '--no-recurse-submodules',
+        '--filter=blob:none', '--depth=1', '--single-branch', '--no-tags', '--branch', repo.defaultBranch, '--', cloneURL, path)
+      const objects = await git(path, 'cat-file', '--batch-all-objects', '--batch-check=%(objecttype)')
+      if (objects.split('\n').includes('blob')) throw authError(409, 'Remote Git server returned blobs despite blobless filtering.')
+      const commit = await git(path, 'rev-parse', '--verify', 'refs/remotes/origin/' + repo.defaultBranch + '^{commit}')
+      await this.hydrateStory(ownerId, path, kind, token, commit, subdir, protectedPath)
       await this.validateRemote(path, repo, subdir)
-      await this.cache.enforce(ownerId, path)
+      await this.cache.enforce(ownerId, protectedPath)
       return repo
     } catch (error) {
       await rm(path, { recursive: true, force: true })
@@ -100,6 +110,18 @@ export class StoryRepoManager {
         if (!['ENOENT', 'ENOTEMPTY'].includes(e.code ?? '')) throw e
       })
       throw error
+    }
+  }
+
+  private async hydrateStory(ownerId: string, path: string, kind: GitProvider, token: string, commit: string, subdir: string, protectedPath: string) {
+    const { story, inherited } = await this.cache.storyEntries(path, commit, subdir)
+    const oids = [...new Set([...story, ...inherited].map(e => e.oid))]
+    // Fetch explicit promised blobs only, under the same quota and ephemeral
+    // authorization as acquisition. Never let checkout initiate lazy transport.
+    for (let i = 0; i < oids.length; i += 64) {
+      await partialRemoteGit(path, kind, token, () => this.cache.enforce(ownerId, protectedPath),
+        '-c', 'fetch.negotiationAlgorithm=noop', 'fetch', '--no-tags', '--no-write-fetch-head', '--no-auto-maintenance', '--no-recurse-submodules',
+        '--filter=blob:none', '--', 'origin', ...oids.slice(i, i + 64))
     }
   }
 
@@ -116,23 +138,67 @@ export class StoryRepoManager {
     const { repo, cloneURL, token } = assertRemoteAccess(access ?? await resolveRemoteAccess(this.hosting, ownerId, kind, story.remoteRepoId!), kind, story.remoteRepoId!)
     if (repo.fullName !== story.remoteFullName || repo.defaultBranch !== story.defaultBranch)
       throw authError(409, 'Repository identity or default branch changed. Reconnect the Story.')
-    // Fetch into an isolated object store first, using the existing objects as
-    // read-only alternates. Rejected updates cannot move persistent refs or
-    // leave their oversized packs in the shared repository.
+    // Stage an independently verified shallow acquisition. Copy only packs
+    // after scoped validation and quota admission; no local fetch traverses
+    // promised objects or moves a live Thread's refs.
     const incoming = join(resolve(story.repoPath, '..'), 'incoming-' + randomUUID())
     const ref = 'refs/remotes/origin/' + repo.defaultBranch
-    await this.prepareParent(incoming)
-    await mkdir(incoming, { mode: 0o700 })
     try {
-      await git(incoming, 'init', '--bare')
-      const objects = await git(story.repoPath, 'rev-parse', '--path-format=absolute', '--git-path', 'objects')
-      await writeFile(join(incoming, 'objects', 'info', 'alternates'), objects + '\n')
-      await remoteGit(incoming, kind, token, 'fetch', '--no-tags', '--no-auto-maintenance', '--no-recurse-submodules',
-        '--', cloneURL, '+refs/heads/' + repo.defaultBranch + ':' + ref)
-      const { checkoutBytes } = await this.validateRemote(incoming, repo, story.storySubdir)
-      // While importing, both the staged pack and its copy can coexist.
-      await this.cache.enforce(ownerId, story.repoPath, Math.max(await diskBytes(join(incoming, 'objects')), checkoutBytes))
-      await git(story.repoPath, 'fetch', '--no-tags', '--no-auto-maintenance', '--no-recurse-submodules', '--', incoming, '+' + ref + ':' + ref)
+      await this.clone(ownerId, incoming, kind, story.remoteRepoId!, story.storySubdir, { kind, repo, cloneURL, token }, story.repoPath)
+      const { commit, checkoutBytes } = await this.validateRemote(incoming, repo, story.storySubdir)
+      const from = await git(incoming, 'rev-parse', '--path-format=absolute', '--git-path', 'objects')
+      const to = await git(story.repoPath, 'rev-parse', '--path-format=absolute', '--git-path', 'objects')
+      if (await git(incoming, 'rev-parse', '--show-object-format') !== await git(story.repoPath, 'rev-parse', '--show-object-format'))
+        throw authError(409, 'Remote repository object format changed.')
+      await this.cache.enforce(ownerId, story.repoPath, await diskBytes(from) + checkoutBytes)
+      const packDir = join(to, 'pack')
+      const files = await readdir(join(from, 'pack'))
+      // The initial clone and explicit hydration use pack files. Reject
+      // unexpected objects rather than copying arbitrary repository files.
+      if (files.some(name => !/^pack-[a-f0-9]{40,64}\.(pack|idx|promisor|rev)$/.test(name)))
+        throw authError(409, 'Unexpected staged Git pack layout.')
+      const imported: string[] = []
+      const shallow = await git(story.repoPath, 'rev-parse', '--path-format=absolute', '--git-path', 'shallow')
+      const priorShallow = await readFile(shallow, 'utf8').catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return null; throw error })
+      let changedShallow = false
+      try {
+        for (const file of files.sort((a, b) => Number(a.endsWith('.idx')) - Number(b.endsWith('.idx')))) {
+          const destination = join(packDir, file)
+          if (await lstat(destination).then(() => true, (error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return false; throw error })) continue
+          const temporary = destination + '.incoming-' + randomUUID()
+          try {
+            await copyFile(join(from, 'pack', file), temporary)
+            await rename(temporary, destination)
+            imported.push(destination)
+          } finally { await rm(temporary, { force: true }) }
+        }
+        // Preserve existing history: a new depth-one tip needs a shallow
+        // boundary only when its real parent objects are not already present.
+        const parents = (await git(story.repoPath, 'cat-file', 'commit', commit)).split('\n')
+          .filter(line => /^parent [a-f0-9]+$/.test(line)).map(line => line.slice(7))
+        const roots = new Set((priorShallow ?? '').split('\n').filter(Boolean))
+        for (const parent of parents) {
+          if (!await git(story.repoPath, 'cat-file', '-e', parent + '^{commit}').then(() => true, () => false)) {
+            roots.add(commit); break
+          }
+        }
+        if (roots.size && !priorShallow?.split('\n').includes(commit) && roots.has(commit)) {
+          const temporary = shallow + '.incoming-' + randomUUID()
+          try { await writeFile(temporary, [...roots].sort().join('\n') + '\n', { flag: 'wx' }); await rename(temporary, shallow); changedShallow = true }
+          finally { await rm(temporary, { force: true }) }
+        }
+        await git(story.repoPath, 'config', 'remote.origin.promisor', 'true')
+        await git(story.repoPath, 'config', 'remote.origin.partialclonefilter', 'blob:none')
+        await this.cache.validateTree(story.repoPath, commit, story.storySubdir)
+        await git(story.repoPath, 'update-ref', ref, commit)
+      } catch (error) {
+        if (changedShallow) {
+          if (priorShallow === null) await rm(shallow, { force: true })
+          else await writeFile(shallow, priorShallow)
+        }
+        for (const file of imported.reverse()) await rm(file, { force: true })
+        throw error
+      }
     } finally {
       await rm(incoming, { recursive: true, force: true })
     }
@@ -238,7 +304,17 @@ export class StoryRepoManager {
     if (story.storySubdir && await git(story.repoPath, 'cat-file', '-t', commit + ':' + story.storySubdir) !== 'tree') {
       throw new StudioClientError(409, 'Story subdirectory does not exist at the repository HEAD')
     }
-    await git(story.repoPath, 'worktree', 'add', '-b', branchName, worktreePath, commit)
+    if (remote) {
+      await git(story.repoPath, 'worktree', 'add', '--no-checkout', '-b', branchName, worktreePath, commit)
+      try {
+        await git(worktreePath, 'sparse-checkout', 'set', '--no-cone', '--', sparseStoryPattern(story.storySubdir))
+        await git(worktreePath, 'reset', '--hard', commit)
+      } catch (error) {
+        await git(story.repoPath, 'worktree', 'remove', '--force', worktreePath).catch(() => {})
+        await git(story.repoPath, 'branch', '-D', branchName).catch(() => {})
+        throw error
+      }
+    } else await git(story.repoPath, 'worktree', 'add', '-b', branchName, worktreePath, commit)
     return { id, storyId: story.id, title: title(name), branchName, worktreePath, baseSha: commit }
   }
 
