@@ -1,7 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Command, Send, type LangGraphRunnableConfig } from "@langchain/langgraph";
 import { formatAuthorContext } from "./author-prompt.js";
 import { createSubmitReviewTool, FINAL_REVIEW_LENSES, type ReviewFeedback, type ReviewLens } from "./editorial-review.js";
+import { buildRoleSystemAddendum } from "./pi-methodology.js";
+import { openThreadWorktree } from "./thread-worktree.js";
 import { createPiWorkspaceTools } from "./pi-tools.js";
 import { exhaustedLimit, remainingBudget, type BudgetLimit, type TurnBudget } from "./turn-budget.js";
 import type { TurnActivity } from "./turn-controls.js";
@@ -9,7 +11,7 @@ import {
   createNodeContext, openReconciledWorktree, startWallTimer, usageAtBoundary,
   type createTurnRuntime, type Destination, type LensJob, type NodeContext,
 } from "./turn-node-runtime.js";
-import { emptyUsage, type GraphState, type LensResult, type TurnState, type UnitDispatch } from "./turn-state.js";
+import { emptyUsage, type GraphState, type LensResult, type ReviewerSession, type TurnState, type UnitDispatch } from "./turn-state.js";
 
 const MAX_REVIEW_ROUNDS = 3;
 
@@ -37,39 +39,65 @@ export function createReviewNode({
     const targetSha = reviewTargetSha(state);
     const { workspace, inventory } = await piWorkspace(state, "reviewer", lens);
     const reviews: ReviewFeedback[] = [];
+    const key = lens ?? "unit";
+    const skills = [inventory.get("nt-catalog"), inventory.get("nt-narrative-review")];
+    const systemAddendum = await buildRoleSystemAddendum("reviewer", skills);
+    const skillFingerprint = createHash("sha256").update(systemAddendum).digest("hex");
+    const previous = state.reviewerSessionIds?.[key];
+    const session: ReviewerSession = previous?.skillFingerprint === skillFingerprint
+      ? previous : { sessionId: `reviewer-${key}-${randomUUID()}`, lastReviewedSha: null, skillFingerprint };
+    const priorSha = session.lastReviewedSha;
+    const incrementalBaseSha = priorSha ?? undefined;
+    const previousSha = previous?.lastReviewedSha;
+    const changedPaths = previousSha
+      ? await (await openThreadWorktree(state.storyRoot)).changedPaths(previousSha, targetSha)
+      : [];
+    const revisionNotice = previousSha
+      ? `Previous reviewed SHA: ${previousSha}. Changed Story files (JSON paths): ${JSON.stringify(changedPaths)}. Earlier file snapshots in conversation history may be stale; re-read changed or otherwise affected records at the authoritative revision before relying on them.\n`
+      : "";
+    const lensLabel = lens ? `Lens: ${FINAL_REVIEW_LENSES[lens]}.\n` : "";
+    const verdictInstruction = "Submit exactly one verdict with submit_review. Reserve blockers for defects that must be fixed before the Work unit is complete. Put optional improvements in suggestions.";
     // The first pending plan entry is the active Work unit; the rest are deferred.
     const deferred = state.plan.filter(({ status }) => status === "pending").slice(1)
       .map(({ title, objective }) => ({ title, objective }));
-    const completed = await runPi(state, context, {
-      role: "reviewer", sessionId: randomUUID(),
-      skills: [inventory.get("nt-catalog"), inventory.get("nt-narrative-review")],
-      tools: [
-        ...createPiWorkspaceTools(workspace, {
-          profile: "read-only", gitDiffRange: { baseSha, targetSha },
-        }),
-        createSubmitReviewTool((review) => { reviews.push(review); }),
-      ],
-      prompt: (lens
-        ? `Review the entire Story independently using nt-narrative-review. Lens: ${FINAL_REVIEW_LENSES[lens]}.\n`
+    const fullPrompt = (lens
+        ? `Review the entire Story independently using nt-narrative-review. ${lensLabel}`
         : "Review the staged Work unit independently using nt-narrative-review.\n") +
         `Turn objective: ${state.objective}\n` +
         `Work unit: ${unit.objective}${unit.milestone ? `\nMilestone: ${unit.milestone.id}` : ""}${formatAuthorContext(state.authorResponses)}\n` +
-        `Inspect git_diff for ${baseSha}..${targetSha}.\n` +
+        `Inspect git_diff for ${baseSha}..${targetSha}. Authoritative target Git SHA: ${targetSha}.\n` +
+        revisionNotice +
         (lens
           ? "Use noveltea_narrative context --kind review for whole-Story context.\n"
           : `Remaining pending plan obligations (deferred): ${JSON.stringify(deferred)}\n` +
             "Evaluate the staged diff against this Work unit's deliverable. Inspect affected records and focused context as needed, rather than re-reading the whole Story. " +
             "Do not raise blockers solely because explicitly deferred downstream work is not yet complete.\n") +
-        "Submit exactly one verdict with submit_review. Reserve blockers for defects that must be fixed before the Work unit is complete. " +
-        "Put optional improvements in suggestions.",
+        verdictInstruction;
+    const prompt = priorSha
+      ? lensLabel + `Editorial re-review, round ${state.reviewRound + 1}. Authoritative target Git SHA: ${targetSha}.\n` +
+        revisionNotice +
+        `Inspect git_diff with scope: "incremental" for ${priorSha}..${targetSha}, and scope: "full" (default) for ${baseSha}..${targetSha}. Expand inspection across routes or lenses whenever needed; independently verify that blockers are resolved and no regressions were introduced.\n` +
+        formatAuthorContext(state.authorResponses) + "\n" + verdictInstruction
+      : fullPrompt;
+    const completed = await runPi(state, context, {
+      role: "reviewer", sessionId: session.sessionId,
+      skills, systemAddendum,
+      tools: [
+        ...createPiWorkspaceTools(workspace, {
+          profile: "read-only", gitDiffRange: { baseSha, targetSha, incrementalBaseSha },
+        }),
+        createSubmitReviewTool((review) => { reviews.push(review); }),
+      ],
+      prompt,
+      ...(priorSha ? { fullPromptFallback: fullPrompt } : {}),
     }, lens);
-    if (!completed) return;
+    if (!completed) return { session };
     if (reviews.length !== 1) throw new Error("Reviewer must submit exactly one Editorial verdict.");
     if (lens) {
       if (context.activity) context.activity.liveReviewLenses[lens] = reviews[0]!;
       emit(state, { type: "review_lens_completed", lens, feedback: reviews[0]! });
     }
-    return reviews[0]!;
+    return { feedback: reviews[0]!, session: { ...session, lastReviewedSha: targetSha } };
   }
 
   function finishReview(state: TurnState, reviewerFeedback: ReviewFeedback[]): Partial<TurnState> {
@@ -116,8 +144,11 @@ export function createReviewNode({
       return;
     }
     await openReconciledWorktree(state, targetSha, context);
-    const review = await runReviewer(state, context);
-    if (review) return finishReview(state, [review]);
+    const { feedback, session } = await runReviewer(state, context);
+    return {
+      reviewerSessionIds: { ...state.reviewerSessionIds, unit: session },
+      ...(feedback ? finishReview(state, [feedback]) : {}),
+    };
   }, (state) => {
     if (state.activeUnits[0]?.review !== "final") return reviewDestination(state);
     const lenses = unfinishedLenses(state);
@@ -148,10 +179,11 @@ export function createReviewNode({
     }
     worktree.readers++;
     let feedback: ReviewFeedback | undefined;
+    let reviewerSession: ReviewerSession | undefined;
     let rescueRef: string | null = null;
     try {
       rescueRef = (await worktree.ready).rescueRef;
-      feedback = await runReviewer(state, context, lens);
+      ({ feedback, session: reviewerSession } = await runReviewer(state, context, lens));
     } catch (error) {
       if (!activity?.controller.signal.aborted) throw error;
     } finally {
@@ -159,7 +191,7 @@ export function createReviewNode({
       if (--worktree.readers === 0) readingWorktrees.delete(state.storyRoot);
     }
     const result: LensResult = {
-      lens, feedback, usage: usageAtBoundary(context), stoppedForBudget: context.stoppedForBudget,
+      lens, feedback, reviewerSession, usage: usageAtBoundary(context), stoppedForBudget: context.stoppedForBudget,
       ...(rescueRef ? { rescueRef } : {}),
     };
     return new Command({ goto: "independent_review", update: { lensResults: [result] } });
@@ -168,12 +200,14 @@ export function createReviewNode({
   async function joinReviews(state: typeof GraphState.State, activity: TurnActivity<TurnState> | undefined) {
     const started = performance.now();
     const completedLenses = { ...state.completedLenses };
+    const reviewerSessionIds = { ...state.reviewerSessionIds };
     const usage = { ...state.usage };
     let batchElapsed = 0;
     let stoppedForBudget: BudgetLimit | undefined;
     let rescueRef = state.rescueRef ?? null;
     for (const result of state.lensResults) {
       if (result.feedback) completedLenses[result.lens] = result.feedback;
+      if (result.reviewerSession) reviewerSessionIds[result.lens] = result.reviewerSession;
       usage.calls += result.usage.calls;
       usage.tokens += result.usage.tokens;
       usage.costUsd += result.usage.costUsd;
@@ -184,7 +218,7 @@ export function createReviewNode({
     usage.elapsedMs += batchElapsed;
     if (activity) activity.liveUsage = () => usage;
     let update: typeof GraphState.Update = {
-      usage, completedLenses, lensResults: null, ...(rescueRef ? { rescueRef } : {}),
+      usage, completedLenses, reviewerSessionIds, lensResults: null, ...(rescueRef ? { rescueRef } : {}),
     };
     const cancel = activity?.controller.signal;
     if (cancel?.aborted) return cancelAt(state, update);

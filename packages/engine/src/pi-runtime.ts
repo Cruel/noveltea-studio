@@ -41,6 +41,10 @@ export interface PiRunRequest {
     readonly id: string;
     readonly systemAddendum: string;
   };
+  /** Host-preloaded immutable methodology, matching the reviewer's checkpoint fingerprint. */
+  readonly systemAddendum?: string;
+  /** Full context when a requested warm transcript is missing or invalidated. */
+  readonly fullPromptFallback?: string;
   readonly skills: readonly InstalledSkill[];
   readonly tools: readonly ToolDefinition[];
   readonly extensions: readonly ExtensionFactory[];

@@ -154,6 +154,14 @@ test("Editorial blockers revise the staged draft in the same writer session befo
       const diff = await tool(request, "git_diff");
       assert.match(JSON.stringify(diff.content), /her sister's missing boat/);
       assert.doesNotMatch(JSON.stringify(diff.content), /the missing fleet/);
+      assert.match(request.prompt, /authoritative/i);
+      assert.ok(request.prompt.includes(firstDraft));
+      assert.ok(request.prompt.includes(path));
+      assert.match(request.prompt, /stale/i);
+      const incremental = JSON.stringify((await tool(request, "git_diff", { scope: "incremental" })).content);
+      assert.match(incremental, /-Mara watches for the missing fleet/);
+      assert.match(incremental, /her sister's missing boat/);
+      await assert.rejects(tool(request, "git_diff", { scope: "incremental", baseSha: f.base }));
       assert.match(f.git("show", `${firstDraft}:${path}`), /the missing fleet/);
       assert.equal(f.git("rev-parse", "HEAD"), f.base);
       await tool(request, "submit_review", {
@@ -165,7 +173,7 @@ test("Editorial blockers revise the staged draft in the same writer session befo
   const engine = new StoryEngine({ ...f, runtime, roles });
   t.after(() => engine.close());
   const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective });
-  assert.equal(reviewerSessions.size, 2);
+  assert.equal(reviewerSessions.size, 1);
   assert.notEqual(state.commitSha, firstDraft);
   assert.deepEqual(state.reviewerFeedback.flatMap(({ suggestions }) => suggestions), ["Consider naming the boat."]);
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
@@ -173,6 +181,271 @@ test("Editorial blockers revise the staged draft in the same writer session befo
   assert.equal(f.git("log", "-1", "--format=%b"), objective);
   assert.equal(f.git("status", "--porcelain"), "");
   assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
+});
+
+test("Editorial sessions resume after restart but reset across units, Turns, skill revisions, forks and superseded approval checkpoints", async (t) => {
+  for (const mode of ["resume", "skill-revision", "fork", "rewind"] as const) {
+    await t.test(mode, async (t) => {
+      const f = await fixture(t);
+      const path = "characters/mara.md";
+      let firstSession = "";
+      let writerSession = "";
+      const edit = (oldText: string, newText: string) => async (request: PiRunRequest) => {
+        assert.equal(request.role, "author");
+        await tool(request, "edit", { path, oldText, newText });
+      };
+      const source = new StoryEngine({ ...f, roles, runtime: scripted(
+        dispatch("Improve Mara's watch", undefined, "standard"),
+        async (request) => {
+          writerSession = request.sessionId;
+          await edit("harbr", "draft one")(request);
+        },
+        async (request) => {
+          firstSession = request.sessionId;
+          await tool(request, "submit_review", {
+            verdict: "revise", summary: "Needs a repair", blockers: ["Improve the watch."], suggestions: [],
+          });
+        },
+      ) });
+      const paused = await source.startTurn({ ...turn, storyRoot: f.storyRoot, budget: { maxModelCalls: 3 } });
+      assert.equal(paused.pendingAuthorPrompt?.kind, "turn_pause");
+      assert.equal(paused.reviewerSessionIds.unit?.sessionId, firstSession);
+      assert.equal(paused.reviewerSessionIds.unit?.lastReviewedSha, paused.draftSha);
+      const inspection = await source.inspectThread(turn);
+      assert.ok(inspection?.checkpointId);
+      const checkpointId = inspection.checkpointId;
+      source.close();
+
+      if (mode === "skill-revision") {
+        await writeFile(join(f.skillsDir, "nt-narrative-review", "SKILL.md"), "# New Editorial methodology");
+      }
+      let resumedSession = "";
+      const repairAndReview = (fresh: boolean) => [
+        async (request: PiRunRequest) => {
+          if (mode === "fork" || (mode === "rewind" && fresh)) assert.notEqual(request.sessionId, writerSession);
+          else assert.equal(request.sessionId, writerSession);
+          await edit("draft one", "repaired watch")(request);
+        },
+        async (request: PiRunRequest) => {
+          resumedSession = request.sessionId;
+          if (fresh) {
+            assert.notEqual(resumedSession, firstSession);
+            assert.match(request.prompt, /Work unit: Improve Mara's watch/);
+            if (mode === "skill-revision") {
+              assert.ok(request.prompt.includes(paused.draftSha!));
+              assert.match(request.prompt, /stale/);
+              assert.ok(request.prompt.includes(path));
+            }
+            await assert.rejects(tool(request, "git_diff", { scope: "incremental" }));
+          } else {
+            assert.equal(resumedSession, firstSession);
+            assert.ok(request.prompt.includes(paused.draftSha!));
+            assert.match(request.prompt, /stale/);
+            assert.match(JSON.stringify((await tool(request, "git_diff", { scope: "incremental" })).content), /draft one/);
+          }
+          await passReview(request);
+        },
+        complete,
+      ];
+      const steps = mode === "rewind"
+        ? [...repairAndReview(false), ...repairAndReview(true)]
+        : repairAndReview(mode !== "resume");
+      const runtime = scripted(...steps);
+      const engine = new StoryEngine({ ...f, roles, runtime });
+      t.after(() => engine.close());
+      const response = { kind: "continue" as const, budget: { maxModelCalls: 10 } };
+      if (mode === "fork") {
+        await engine.forkThread({
+          ownerId: turn.ownerId, sourceThreadId: turn.threadId, targetThreadId: "review-fork",
+          targetStoryRoot: join(dirname(f.storyRoot), "fork"), checkpointId,
+        });
+        const done = await engine.resumeTurn({ ownerId: turn.ownerId, threadId: "review-fork", response });
+        assert.deepEqual(done.reviewerSessionIds, {});
+      } else {
+        const done = await engine.resumeTurn({ ...turn, response });
+        assert.deepEqual(done.reviewerSessionIds, {});
+        if (mode === "rewind") {
+          const rewound = await engine.resumeTurn({ ...turn, checkpointId, response });
+          assert.deepEqual(rewound.reviewerSessionIds, {});
+        }
+      }
+      assert.ok(resumedSession);
+    });
+  }
+});
+
+test("parallel Editorial lens transcripts obey restart, skill-revision, fork and rewind boundaries", async (t) => {
+  for (const mode of ["resume", "skill-revision", "fork", "rewind"] as const) {
+    await t.test(mode, async (t) => {
+      const f = await fixture(t);
+      const path = "characters/mara.md";
+      const firstSessions = new Map<string, string>();
+      const lens = (request: PiRunRequest) => {
+        const name = /Lens: ([^.]+)\./.exec(request.prompt)?.[1];
+        assert.ok(name);
+        return name;
+      };
+      const edit = (oldText: string, newText: string) => async (request: PiRunRequest) => {
+        await tool(request, "edit", { path, oldText, newText });
+      };
+      const first = async (request: PiRunRequest) => {
+        firstSessions.set(lens(request), request.sessionId);
+        await tool(request, "submit_review", {
+          verdict: "revise", summary: "Needs a repair", blockers: ["Improve the watch."], suggestions: [],
+        });
+      };
+      const source = new StoryEngine({ ...f, roles, runtime: scripted(
+        dispatch("Review the entire Story", undefined, "final"),
+        edit("harbr", "draft one"), first, first, first,
+      ) });
+      const paused = await source.startTurn({ ...turn, storyRoot: f.storyRoot, budget: { maxModelCalls: 5 } });
+      assert.equal(paused.pendingAuthorPrompt?.kind, "turn_pause");
+      assert.equal(firstSessions.size, 3);
+      assert.equal(new Set(firstSessions.values()).size, 3);
+      assert.equal(Object.keys(paused.reviewerSessionIds).length, 3);
+      for (const session of Object.values(paused.reviewerSessionIds)) {
+        assert.equal(session.lastReviewedSha, paused.draftSha);
+      }
+      const inspection = await source.inspectThread(turn);
+      assert.ok(inspection?.checkpointId);
+      const checkpointId = inspection.checkpointId;
+      source.close();
+      if (mode === "skill-revision") {
+        await writeFile(join(f.skillsDir, "nt-catalog", "SKILL.md"), "# Updated catalog methodology");
+      }
+      const round = (fresh: boolean) => {
+        const resumedIds = new Set<string>();
+        const review = async (request: PiRunRequest) => {
+          const previous = firstSessions.get(lens(request));
+          assert.ok(previous);
+          assert.ok(!resumedIds.has(request.sessionId));
+          resumedIds.add(request.sessionId);
+          if (fresh) {
+            assert.ok(!Array.from(firstSessions.values()).includes(request.sessionId));
+            assert.match(request.prompt, /context --kind review/);
+            if (mode === "skill-revision") {
+              assert.ok(request.prompt.includes(paused.draftSha!));
+              assert.match(request.prompt, /stale/);
+              assert.ok(request.prompt.includes(path));
+            }
+            await assert.rejects(tool(request, "git_diff", { scope: "incremental" }));
+          } else {
+            assert.equal(request.sessionId, previous);
+            assert.ok(request.prompt.includes(paused.draftSha!));
+            assert.match(request.prompt, /stale/);
+            assert.match(JSON.stringify((await tool(request, "git_diff", { scope: "incremental" })).content), /draft one/);
+          }
+          await passReview(request);
+        };
+        return [edit("draft one", "repaired watch"), review, review, review, complete];
+      };
+      const engine = new StoryEngine({ ...f, roles, runtime: scripted(
+        ...(mode === "rewind" ? [...round(false), ...round(true)] : round(mode !== "resume")),
+      ) });
+      t.after(() => engine.close());
+      const response = { kind: "continue" as const, budget: { maxModelCalls: 15 } };
+      if (mode === "fork") {
+        await engine.forkThread({
+          ownerId: turn.ownerId, sourceThreadId: turn.threadId, targetThreadId: "parallel-review-fork",
+          targetStoryRoot: join(dirname(f.storyRoot), "fork"), checkpointId,
+        });
+        const done = await engine.resumeTurn({ ownerId: turn.ownerId, threadId: "parallel-review-fork", response });
+        assert.deepEqual(done.reviewerSessionIds, {});
+      } else {
+        const done = await engine.resumeTurn({ ...turn, response });
+        assert.deepEqual(done.reviewerSessionIds, {});
+        if (mode === "rewind") {
+          const rewound = await engine.resumeTurn({ ...turn, checkpointId, response });
+          assert.deepEqual(rewound.reviewerSessionIds, {});
+        }
+      }
+    });
+  }
+});
+
+test("rewinding a historical round-two parallel Send checkpoint starts fresh lenses on its exact revision", async (t) => {
+  const f = await fixture(t);
+  const path = "characters/mara.md";
+  const previousIds = new Set<string>();
+  const edit = (oldText: string, newText: string) => async (request: PiRunRequest) => {
+    await tool(request, "edit", { path, oldText, newText });
+  };
+  const block = async (request: PiRunRequest) => {
+    previousIds.add(request.sessionId);
+    await tool(request, "submit_review", {
+      verdict: "revise", summary: "Needs repair", blockers: ["Improve the watch."], suggestions: [],
+    });
+  };
+  const pass = async (request: PiRunRequest) => {
+    assert.ok(previousIds.has(request.sessionId));
+    await passReview(request);
+  };
+  const engine = new StoryEngine({ ...f, roles, runtime: scripted(
+    dispatch("Final review", undefined, "final"),
+    edit("harbr", "first draft"), block, block, block,
+    edit("first draft", "repaired draft"), pass, pass, pass, complete,
+  ) });
+  t.after(() => engine.close());
+  const completed = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  const config = { configurable: { thread_id: JSON.stringify([turn.ownerId, turn.threadId]) } };
+  let checkpointId: string | undefined;
+  let targetSha: string | undefined;
+  for await (const checkpoint of engine.graph.getStateHistory(config)) {
+    if (checkpoint.next.length === 3 && checkpoint.values.reviewRound === 1 &&
+        checkpoint.next.every(node => node === "independent_review")) {
+      checkpointId = checkpoint.config.configurable?.checkpoint_id;
+      targetSha = checkpoint.values.draftSha;
+      break;
+    }
+  }
+  assert.ok(checkpointId);
+  assert.ok(targetSha);
+  const freshIds = new Set<string>();
+  const review = async (request: PiRunRequest) => {
+    assert.ok(!previousIds.has(request.sessionId));
+    assert.ok(!freshIds.has(request.sessionId));
+    freshIds.add(request.sessionId);
+    assert.match(request.prompt, /context --kind review/);
+    assert.ok(request.prompt.includes(targetSha!));
+    assert.match(JSON.stringify((await tool(request, "git_diff")).content), /repaired draft/);
+    await assert.rejects(tool(request, "git_diff", { scope: "incremental" }));
+    await passReview(request);
+  };
+  const reopened = new StoryEngine({ ...f, roles, runtime: scripted(review, review, review, complete) });
+  t.after(() => reopened.close());
+  const rewound = await reopened.resumeTurn({ ...turn, checkpointId });
+  assert.equal(freshIds.size, 3);
+  assert.equal(rewound.commitSha, completed.commitSha);
+  assert.deepEqual(rewound.reviewerSessionIds, {});
+  assert.notEqual(rewound.plannerSessionId, completed.plannerSessionId);
+});
+
+test("successive reviewed Work units and new Turns never inherit reviewer transcripts", async (t) => {
+  const f = await fixture(t);
+  const ids = new Set<string>();
+  const unit = (oldText: string, newText: string) => [
+    dispatch("Clarify the watch", undefined, "standard"),
+    async (request: PiRunRequest) => {
+      await tool(request, "edit", { path: "characters/mara.md", oldText, newText });
+    },
+    async (request: PiRunRequest) => {
+      assert.ok(!ids.has(request.sessionId));
+      ids.add(request.sessionId);
+      assert.match(request.prompt, /Work unit: Clarify the watch/);
+      await assert.rejects(tool(request, "git_diff", { scope: "incremental" }));
+      await passReview(request);
+    },
+  ];
+  const engine = new StoryEngine({ ...f, roles, runtime: scripted(
+    ...unit("harbr", "harbor"), ...unit("harbor", "western pier"), complete,
+    ...unit("western pier", "eastern pier"), complete,
+  ) });
+  t.after(() => engine.close());
+  const first = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.deepEqual(first.reviewerSessionIds, {});
+  const second = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.deepEqual(second.reviewerSessionIds, {});
+  assert.equal(ids.size, 3);
 });
 
 test("fallback commit subject keeps a complete word ending right before the 72-character boundary", async (t) => {
@@ -247,7 +520,7 @@ test("three Editorial review rounds pause on the latest draft and support accept
       );
       const engine = new StoryEngine({ ...f, runtime, roles });
       const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective }).finally(() => engine.close());
-      assert.equal(reviewerSessions.size, 3);
+      assert.equal(reviewerSessions.size, 1);
       assert.equal(paused.reviewRound, 3);
       assert.ok(paused.draftSha);
       assert.equal(paused.pendingAuthorPrompt?.kind, "editorial_escalation");
@@ -286,8 +559,10 @@ test("final Story review runs three read-only lenses in parallel and joins their
   const f = await fixture(t);
   const objective = "Complete the Story and check it as a whole";
   const path = "characters/mara.md";
-  const sessionIds = new Set<string>();
+  const sessionIds = new Map<number, string>();
+  let plannerSessionId = "";
   let writerSessionId = "";
+  let firstTarget = "";
   const round = (revised: boolean) => {
     const active: PiRunRequest[] = [];
     let release!: () => void;
@@ -295,10 +570,12 @@ test("final Story review runs three read-only lenses in parallel and joins their
     const review = async (request: PiRunRequest) => {
       assert.equal(request.role, "reviewer");
       assert.notEqual(request.sessionId, writerSessionId);
-      sessionIds.add(request.sessionId);
+      assert.notEqual(request.sessionId, plannerSessionId);
       assert.ok(!request.tools.some(({ name }) => ["bash", "write", "edit", "delete", "move"].includes(name)));
       const lens = [/continuity/i, /fairness/i, /pacing/i].findIndex((pattern) => pattern.test(request.prompt));
       assert.ok(lens >= 0, "Expected a distinct Editorial lens");
+      if (revised) assert.equal(request.sessionId, sessionIds.get(lens));
+      else sessionIds.set(lens, request.sessionId);
       active.push(request);
       if (active.length === 3) release();
       await allStarted;
@@ -306,6 +583,20 @@ test("final Story review runs three read-only lenses in parallel and joins their
       const expected = revised ? "Mara sees her sister's boat return." : "Mara sees the fleet.";
       const diff = await tool(request, "git_diff", { path });
       assert.ok(JSON.stringify(diff.content).includes(expected));
+      if (revised) {
+        assert.ok(request.prompt.includes(firstTarget));
+        assert.match(request.prompt, /authoritative target Git SHA: [a-f0-9]{40}/i);
+        assert.match(request.prompt, /stale/);
+        assert.ok(request.prompt.includes(path));
+        assert.doesNotMatch(request.prompt, /context --kind review/);
+        const incremental = JSON.stringify((await tool(request, "git_diff", { scope: "incremental" })).content);
+        assert.match(incremental, /-Mara sees the fleet/);
+        assert.match(incremental, /her sister's boat return/);
+        assert.equal(JSON.stringify((await tool(request, "git_diff", { scope: "full", path })).content), JSON.stringify(diff.content));
+      } else {
+        firstTarget = /Authoritative target Git SHA: ([a-f0-9]{40})/.exec(request.prompt)?.[1] ?? "";
+        assert.ok(firstTarget);
+      }
       const blockers = revised ? [] : [`Resolve blocker from lens ${lens}.`];
       await tool(request, "submit_review", {
         verdict: revised ? "pass" : "revise", summary: `Lens ${lens} verdict`,
@@ -315,7 +606,10 @@ test("final Story review runs three read-only lenses in parallel and joins their
     return [review, review, review];
   };
   const runtime = scripted(
-    dispatch(objective, undefined, "final"),
+    async (request) => {
+      plannerSessionId = request.sessionId;
+      await dispatch(objective, undefined, "final")(request);
+    },
     async (request) => {
       writerSessionId = request.sessionId;
       await tool(request, "edit", { path, oldText: "Mara watches the harbr.", newText: "Mara sees the fleet." });
@@ -334,7 +628,8 @@ test("final Story review runs three read-only lenses in parallel and joins their
   const engine = new StoryEngine({ ...f, runtime, roles });
   t.after(() => engine.close());
   const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective, mode: "autonomous" });
-  assert.equal(sessionIds.size, 6);
+  assert.equal(sessionIds.size, 3);
+  assert.equal(new Set(sessionIds.values()).size, 3);
   assert.deepEqual(state.reviewerFeedback.flatMap(({ suggestions }) => suggestions), [
     "Suggestion from lens 0.", "Suggestion from lens 1.", "Suggestion from lens 2.",
   ]);
@@ -570,11 +865,15 @@ test("a final review budget pause preserves completed lenses and resumes only th
   const f = await fixture(t);
   const objective = "Complete and review the Story";
   const markLens = (request: PiRunRequest) => /Lens: ([^.]+)\./.exec(request.prompt)?.[1] ?? "";
+  let unfinishedSession = "";
   const verdict = async (request: PiRunRequest) => {
     assert.equal(request.remainingBudget.maxModelCalls, 1);
     const lens = markLens(request);
     assert.ok(lens);
-    if (lens.startsWith("Voice")) return { tokens: 1, costUsd: 1, stoppedForBudget: "model_calls" } as const;
+    if (lens.startsWith("Voice")) {
+      unfinishedSession = request.sessionId;
+      return { tokens: 1, costUsd: 1, stoppedForBudget: "model_calls" } as const;
+    }
     await tool(request, "submit_review", { verdict: "pass", summary: lens, blockers: [], suggestions: [lens] });
   };
   const runtime = scripted(
@@ -594,6 +893,7 @@ test("a final review budget pause preserves completed lenses and resumes only th
   assert.equal(f.git("rev-parse", "HEAD"), f.base);
   const resumed = new StoryEngine({ ...f, roles, runtime: scripted(async (request) => {
     assert.match(markLens(request), /^Voice/);
+    assert.equal(request.sessionId, unfinishedSession);
     await passReview(request);
   }, complete) });
   t.after(() => resumed.close());

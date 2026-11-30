@@ -158,7 +158,7 @@ export function createTurnRuntime(
       update: {
         budget: state.budget ?? {}, usage: { ...state.usage, costUsd: state.usage.costUsd ?? 0 },
         ...update, rescueRef, cancelled: true, continueAt: null, pendingAuthorPrompt: null,
-        activeUnits: [], draftSha: null, draftRefs: [], writerSessionId: null, completedLenses: {}, lensResults: null,
+        activeUnits: [], draftSha: null, draftRefs: [], writerSessionId: null, reviewerSessionIds: {}, completedLenses: {}, lensResults: null,
       },
     });
   }

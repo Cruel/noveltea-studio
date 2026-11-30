@@ -53,6 +53,7 @@ export const plannerReset = {
 
 export const workUnitReset = {
   writerSessionId: null,
+  reviewerSessionIds: {},
   validationRetryCount: 0,
   reviewRound: 0,
   approvedProtectedDraftSha: null,
@@ -66,9 +67,17 @@ export type WorkNode = "intake_and_plan" | "author_unit" | "merge_and_validate" 
 
 export const emptyUsage: TurnUsage = { calls: 0, tokens: 0, costUsd: 0, elapsedMs: 0 };
 
+export interface ReviewerSession {
+  sessionId: string;
+  lastReviewedSha: string | null;
+  skillFingerprint: string;
+}
+export type ReviewerSessions = Partial<Record<"unit" | ReviewLens, ReviewerSession>>;
+
 export interface LensResult {
   lens: ReviewLens;
   feedback?: ReviewFeedback;
+  reviewerSession?: ReviewerSession;
   usage: TurnUsage;
   stoppedForBudget?: BudgetLimit;
   rescueRef?: string | null;
@@ -95,6 +104,7 @@ export const Turn = Annotation.Root({
   plannerSessionId: Annotation<string | null>(),
   plannerContext: Annotation<PlannerContext | null>(),
   writerSessionId: Annotation<string | null>(),
+  reviewerSessionIds: Annotation<ReviewerSessions>(),
   validationRetryCount: Annotation<number>(),
   validationFeedback: Annotation<ValidationFeedback | null>(),
   approvedProtectedDraftSha: Annotation<string | null>(),

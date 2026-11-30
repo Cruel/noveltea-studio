@@ -349,7 +349,8 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
       );
       await mkdir(threadSessionDir, { recursive: true });
 
-      const systemAddendum = request.plannerBoundary?.systemAddendum ?? await buildRoleSystemAddendum(request.role, request.skills);
+      const systemAddendum = request.plannerBoundary?.systemAddendum ?? request.systemAddendum
+        ?? await buildRoleSystemAddendum(request.role, request.skills);
       const fingerprint = createHash("sha256").update(systemAddendum).digest("hex");
       const fingerprintType = "noveltea-skill-fingerprint";
       const logicalSessionDir = join(threadSessionDir, safePathSegment(request.sessionId));
@@ -382,6 +383,7 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
         await rename(existingSessionPath!, join(archive, activeFiles[0]!));
         sessionManager = undefined;
       }
+      const freshSession = !sessionManager;
       if (!sessionManager) {
         // A logical writer session survives graph checkpoints, but a methodology revision
         // starts a genuinely new SDK session and cache identity.
@@ -531,7 +533,7 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
       let promptError: unknown;
       try {
         if (!request.signal.aborted) {
-          await session.prompt(request.prompt, { expandPromptTemplates: false });
+          await session.prompt(freshSession ? request.fullPromptFallback ?? request.prompt : request.prompt, { expandPromptTemplates: false });
         }
       } catch (error) {
         promptError = error;

@@ -8,7 +8,7 @@ export type PiWorkspaceToolProfile = "writer" | "read-only";
 
 export interface CreatePiWorkspaceToolsOptions {
   readonly profile: PiWorkspaceToolProfile;
-  readonly gitDiffRange?: { readonly baseSha: string; readonly targetSha: string };
+  readonly gitDiffRange?: { readonly baseSha: string; readonly targetSha: string; readonly incrementalBaseSha?: string };
 }
 
 const ReadScopeSchema = z.enum(["story", "attachedSources"]).optional();
@@ -310,19 +310,36 @@ function createGitDiffTool(backend: WorkspaceToolBackend, range?: CreatePiWorksp
     name: "git_diff",
     label: "Git Diff",
     description: range
-      ? "Inspect the Story diff between the host-pinned baseline and review target."
+      ? range.incrementalBaseSha
+        ? "Inspect host-pinned Story diffs: full Work unit/Turn diff (default), or incremental repair diff since the previous review."
+        : "Inspect the Story diff between the host-pinned baseline and review target."
       : "Inspect read-only Git diffs scoped to /story against a base commit SHA (or between baseSha and targetSha).",
     parameters: objectSchema({
       ...(!range && {
         baseSha: { type: "string", description: "Base commit SHA or HEAD." },
         targetSha: { type: "string", description: "Optional target commit SHA or HEAD (requires baseSha)." },
       }),
+      ...(range?.incrementalBaseSha && {
+        scope: { type: "string", enum: ["full", "incremental"], description: "Full Work unit/Turn diff (default), or incremental repair diff." },
+      }),
       path: { type: "string", description: "Optional Story-relative path to narrow the diff." },
       statOnly: { type: "boolean", description: "Return diffstat summary only." },
     }),
     async execute(_toolCallId, params) {
-      const parsed = GitDiffParamsSchema.parse(params ?? {});
-      const res = await backend.gitDiff({ ...parsed, ...range });
+      const request = params ?? {};
+      if (range) {
+        const parsed = z.strictObject({
+          path: z.string().optional(), statOnly: z.boolean().optional(),
+          ...(range.incrementalBaseSha && { scope: z.enum(["full", "incremental"]).optional() }),
+        }).parse(request);
+        const res = await backend.gitDiff({
+          path: parsed.path, statOnly: parsed.statOnly,
+          baseSha: "scope" in parsed && parsed.scope === "incremental" ? range.incrementalBaseSha! : range.baseSha,
+          targetSha: range.targetSha,
+        });
+        return textResult(res.diff);
+      }
+      const res = await backend.gitDiff(GitDiffParamsSchema.parse(request));
       return textResult(res.diff);
     },
   };

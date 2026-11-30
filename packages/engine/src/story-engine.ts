@@ -1,7 +1,7 @@
 import { realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { Command, END, START, StateGraph, isGraphInterrupt, type StateSnapshot, type BaseCheckpointSaver, type LangGraphRunnableConfig } from "@langchain/langgraph";
+import { Command, END, START, Overwrite, StateGraph, isGraphInterrupt, type StateSnapshot, type BaseCheckpointSaver, type LangGraphRunnableConfig } from "@langchain/langgraph";
 import { SqliteSaver } from "@langchain/langgraph-checkpoint-sqlite";
 import { z } from "zod";
 import {
@@ -27,7 +27,7 @@ import type { Destination, LensJob } from "./turn-node-runtime.js";
 import { needsEditorialReview } from "./turn-review-node.js";
 import {
   continueTurnSchema, emptyUsage, GraphState, startTurnSchema, threadIdSchema, threadKeySchema, Turn, TurnInput,
-  plannerReset, workUnitReset, type StartTurnInput, type PlanUnit, type TurnState, type UnitDispatch,
+  plannerReset, workUnitReset, type LensResult, type StartTurnInput, type PlanUnit, type TurnState, type UnitDispatch,
 } from "./turn-state.js";
 
 export type { StartTurnInput, PlanUnit, TurnState, UnitDispatch, LensResult } from "./turn-state.js";
@@ -492,35 +492,38 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
         kind: "resume",
         ...(checkpointId ? { checkpointId } : {}),
       };
-      if (snapshot.next.includes("await_author")) {
-        const prompt = snapshot.values?.pendingAuthorPrompt ?? null;
-        if (!prompt) return null;
-        const response = parseResumeResponse(prompt, input.response);
-        let resumeCheckpointId = checkpointId;
-        if (checkpointId) {
-          const latest = await this.graph.getState({ configurable: { thread_id: key } });
-          if (latest.config?.configurable?.checkpoint_id !== checkpointId) {
-            // Forking a superseded await_author checkpoint clears prior __resume__ pending writes.
-            await this.#settleSteering(key, { ownerId, threadId });
-            const forked = await this.graph.updateState(snapshot.config,
-              new Command({ update: { ...plannerReset, writerSessionId: null }, goto: "await_author" }), "intake_and_plan");
-            resumeCheckpointId = forked.configurable?.checkpoint_id ?? checkpointId;
-          }
-        }
-        return this.#invoke(key, new Command({ resume: response }), traceMeta, false, resumeCheckpointId);
-      }
-      if (input.response !== undefined) {
+      const awaitingAuthor = snapshot.next.includes("await_author");
+      const prompt = snapshot.values?.pendingAuthorPrompt ?? null;
+      if (awaitingAuthor && !prompt) return null;
+      if (!awaitingAuthor && input.response !== undefined) {
         throw new Error("Thread is not waiting for an author response.");
       }
+      const response = awaitingAuthor ? parseResumeResponse(prompt, input.response) : undefined;
+      let resumeCheckpointId = checkpointId;
       if (checkpointId) {
         const latest = await this.graph.getState({ configurable: { thread_id: key } });
         if (latest.config?.configurable?.checkpoint_id !== checkpointId) {
-          // Historical non-interrupt checkpoints can also be resumed. Apply the
-          // reset as graph input before executing their preserved pending tasks.
-          return this.#invoke(key, new Command({ update: plannerReset }), traceMeta, false, checkpointId);
+          // Rewind creates a new execution lineage. Explicitly reschedule the
+          // historical destination, without inheriting diverged Pi transcripts.
+          await this.#settleSteering(key, { ownerId, threadId });
+          const destinations = [...new Set(snapshot.next)];
+          const lensResults = (snapshot.values.lensResults as LensResult[] | undefined) ?? [];
+          const forked = await this.graph.updateState(snapshot.config, new Command({
+            update: {
+              ...plannerReset,
+              writerSessionId: null,
+              reviewerSessionIds: {},
+              ...(lensResults.length ? {
+                lensResults: new Overwrite(lensResults.map(({ reviewerSession: _session, ...result }) => result)),
+              } : {}),
+            },
+            goto: destinations,
+          }), awaitingAuthor ? "intake_and_plan" : "independent_review");
+          resumeCheckpointId = forked.configurable?.checkpoint_id ?? checkpointId;
         }
       }
-      return this.#invoke(key, null, traceMeta, false, checkpointId);
+      return this.#invoke(key, awaitingAuthor ? new Command({ resume: response }) : null,
+        traceMeta, false, resumeCheckpointId);
     });
     if (!result) {
       throw new Error(checkpointId
