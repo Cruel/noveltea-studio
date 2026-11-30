@@ -43,6 +43,10 @@ const responseScenarios = scenarios.filter(config => config.scenario === "discov
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
+// Snapshot revision provenance before any live work; a concurrent commit must not relabel a run.
+const studioRevision = enabled ? git(repoRoot, "rev-parse", "HEAD") : null;
+const skillsRevision = enabled ? git(skillsDir, "rev-parse", "HEAD") : null;
+
 function containsPin(repo: string, pin: string): boolean {
   try { return git(repo, "rev-parse", "--verify", pin + "^{commit}") === pin; }
   catch { return false; }
@@ -250,6 +254,8 @@ for (const config of [...scenarios, ...responseScenarios]) {
           changedPaths: git(repo, "diff", "--name-status", baseSha, finalSha).split("\n").filter(Boolean),
           numstat: git(repo, "diff", "--numstat", baseSha, finalSha),
           clean: !git(repo, "status", "--porcelain") };
+        // Preserve local prose/record evidence before removing the disposable Story clone.
+        await writeFile(join(runDir, label + ".diff"), execFileSync("git", ["diff", "--binary", baseSha], { cwd: repo }));
         if (!quality && config.pin && !git(repo, "status", "--porcelain")) {
           try { quality = await validation(fixture.storyRoot, baseSha); } catch { /* preserve original failure */ }
         }
@@ -263,8 +269,7 @@ for (const config of [...scenarios, ...responseScenarios]) {
         thinking: config.thinking, objective: config.objective, baseSha: fixture?.baseSha ?? config.pin ?? "unavailable",
         passed: passed && !telemetryError && metrics.modelCalls > 0 &&
           (phase !== "phase3" || (metrics.postControlCalls === 0 && metrics.cliErrors === 0)), error, telemetryError, startedAt, activeWallTimeMs,
-        metrics, runtimeReportedCalls: calls, engineUsage: state?.usage, studioRevision: git(repoRoot, "rev-parse", "HEAD"),
-        skillsRevision: (() => { try { return git(skillsDir, "rev-parse", "HEAD"); } catch { return null; } })(),
+        metrics, runtimeReportedCalls: calls, engineUsage: state?.usage, studioRevision, skillsRevision,
         cliVersion: (() => { try { return execFileSync(binary, ["--version"], { encoding: "utf8" }).trim(); } catch { return null; } })(),
         diff, initialQuality, quality,
         protectedCanon: quality?.summary?.protection ?? (config.pin ? null : { status: "not-applicable-empty-baseline" }),
@@ -348,7 +353,7 @@ Inspect actual authored prose and trace playable branches. Cite specific record 
   await mkdir(runDir, { recursive: true });
   const path = join(runDir, "result.json");
   await writeFile(path, JSON.stringify({ schemaVersion: 1, runId, phase, baseSha, model, thinking: config.thinking,
-    studioRevision: git(repoRoot, "rev-parse", "HEAD"), skillsRevision: git(skillsDir, "rev-parse", "HEAD"),
+    studioRevision, skillsRevision,
     objective: config.objective, arms }, null, 2) + "\n");
   console.log(`[efficiency] controlled review comparison=${path}`);
   assert.ok(arms.every(arm => arm.passed), "Both review arms must submit complete valid verdicts");
