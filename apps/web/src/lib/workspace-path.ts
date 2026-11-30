@@ -9,3 +9,12 @@ export function workspaceReturnPath(value: unknown): string {
   if (segments[0] !== '' || segments[1] !== 'stories' || ![3, 4].includes(segments.length)) return '/'
   return segments.slice(2).every(segment => id.safeParse(segment).success) ? value : '/'
 }
+
+/** Typed router destinations preserve client navigation and cached drafts. */
+export function workspaceDestination(value: unknown) {
+  const path = workspaceReturnPath(value)
+  const [, , storyId, threadId] = path.split('/')
+  if (storyId && threadId) return { to: '/stories/$storyId/$threadId' as const, params: { storyId, threadId } }
+  if (storyId) return { to: '/stories/$storyId' as const, params: { storyId } }
+  return { to: '/' as const }
+}

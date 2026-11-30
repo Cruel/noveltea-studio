@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from 'react'
-import { Link } from '@tanstack/react-router'
+import { Link, useLocation } from '@tanstack/react-router'
 import { useQueryClient } from '@tanstack/react-query'
 import { Avatar } from '@base-ui/react/avatar'
 import { Menu } from '@base-ui/react/menu'
 import { BookOpen, LogOut, Settings } from 'lucide-react'
+import { workspaceReturnPath } from '../lib/workspace-path'
 import { createAuthClient } from 'better-auth/react'
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from './ui/dropdown-menu'
 
@@ -14,6 +15,7 @@ export function StudioShell({ user, authMode, children }: {
   user: Identity; authMode: 'local' | 'oauth'; children: ReactNode
 }) {
   const queryClient = useQueryClient()
+  const returnTo = useLocation({ select: location => workspaceReturnPath(location.pathname) })
   const [signingOut, setSigningOut] = useState(false)
   const [error, setError] = useState('')
   const initials = user.name.trim().split(/\s+/).slice(0, 2).map(part => part.charAt(0)).join('').toUpperCase()
@@ -56,7 +58,7 @@ export function StudioShell({ user, authMode, children }: {
             <p className="truncate text-xs text-muted-foreground" title={authMode === 'oauth' ? user.email : undefined}>{authMode === 'local' ? 'Local workspace' : user.email}</p>
           </div>
           <DropdownMenuSeparator />
-          <Menu.LinkItem render={<Link to="/settings" />} className="flex items-center gap-1.5 rounded-md px-1.5 py-1 text-sm outline-none focus:bg-accent"><Settings className="size-4" />Settings</Menu.LinkItem>
+          <Menu.LinkItem render={<Link to="/settings" search={returnTo === '/' ? {} : { returnTo }} />} className="flex items-center gap-1.5 rounded-md px-1.5 py-1 text-sm outline-none focus:bg-accent"><Settings className="size-4" />Settings</Menu.LinkItem>
           {authMode === 'oauth' && <>
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" disabled={signingOut} onClick={() => void signOut()}><LogOut />Sign out</DropdownMenuItem>
