@@ -145,6 +145,10 @@ test('getStoryGraph maintains embedded and agent-worker RPC parity for scopes, h
   const root = await mkdtemp(join(tmpdir(), 'studio-graph-parity-'))
   const previousEnv = {
     STUDIO_DATA_DIR: process.env.STUDIO_DATA_DIR,
+    STUDIO_GIT_CACHE_DIR: process.env.STUDIO_GIT_CACHE_DIR,
+    STUDIO_AUTH_MODE: process.env.STUDIO_AUTH_MODE,
+    DATABASE_URL: process.env.DATABASE_URL,
+    NT_PI_CREDENTIAL_KEY: process.env.NT_PI_CREDENTIAL_KEY,
     NT_AGENT_RPC_URL: process.env.NT_AGENT_RPC_URL,
     NT_AGENT_RPC_TOKEN: process.env.NT_AGENT_RPC_TOKEN,
     PI_OFFLINE: process.env.PI_OFFLINE,
@@ -157,7 +161,13 @@ test('getStoryGraph maintains embedded and agent-worker RPC parity for scopes, h
 
   // 1. Embedded mode through callable server function getStoryGraph
   const embeddedDataDir = join(root, 'embedded-data')
+  // The real service loads the repo-root .env. Pin fixture configuration so
+  // local developer/Compose settings cannot change the mode or database.
   process.env.STUDIO_DATA_DIR = embeddedDataDir
+  process.env.STUDIO_GIT_CACHE_DIR = join(root, 'embedded-git')
+  process.env.STUDIO_AUTH_MODE = 'local'
+  process.env.DATABASE_URL = ''
+  process.env.NT_PI_CREDENTIAL_KEY = ''
   delete process.env.NT_AGENT_RPC_URL
   delete process.env.NT_AGENT_RPC_TOKEN
   process.env.PI_OFFLINE = '1'
@@ -350,6 +360,8 @@ test('getStoryGraph maintains embedded and agent-worker RPC parity for scopes, h
         ...process.env,
         STUDIO_DATA_DIR: workerDataDir,
         STUDIO_AUTH_MODE: 'oauth',
+        // Split web must never inherit the worker's credential encryption key.
+        NT_PI_CREDENTIAL_KEY: '',
         BETTER_AUTH_URL: oauthConfig.baseURL,
         BETTER_AUTH_SECRET: oauthConfig.secret,
         GITHUB_CLIENT_ID: oauthConfig.providers.github.clientId,
