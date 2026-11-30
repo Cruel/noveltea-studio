@@ -11,12 +11,13 @@ import { Field, FieldLabel } from './ui/field'
 
 type VerifiedCheckpoint = ThreadCheckpointSummary & { commitSha: string }
 type Props = {
+  readOnly?: boolean
   view: ThreadView
   openDiff: (sha: string) => void
   fork: (id: string, title: string) => Promise<void>
   rewind: (id: string, response: ResumeResponse) => Promise<void>
 }
-export function CheckpointTimeline({ view, openDiff, fork, rewind }: Props) {
+export function CheckpointTimeline({ view, openDiff, fork, rewind, readOnly = false }: Props) {
   const [selection, select] = useState<{ kind: 'fork' | 'rewind'; checkpoint: VerifiedCheckpoint }>()
   const [title, setTitle] = useState('')
   const [pending, setPending] = useState(false)
@@ -57,10 +58,10 @@ export function CheckpointTimeline({ view, openDiff, fork, rewind }: Props) {
         <div className="actions flex-wrap">
           {verified && <Button size="sm" variant="ghost" onClick={() => openDiff(verified.commitSha)}>Inspect commit diff</Button>}
           {checkpoint.draftSha && <Button size="sm" variant="ghost" onClick={() => openDiff(checkpoint.draftSha!)}>Inspect draft diff</Button>}
-          {verified && <Button size="sm" variant="secondary" disabled={pending} onClick={() => choose('fork', verified)}>Fork</Button>}
-          {verified && !current && authorPause && <Button size="sm" variant="secondary" disabled={active || pending} onClick={() => choose('rewind', verified)}>Rewind</Button>}
+          {!readOnly && verified && <Button size="sm" variant="secondary" disabled={pending} onClick={() => choose('fork', verified)}>Fork</Button>}
+          {!readOnly && verified && !current && authorPause && <Button size="sm" variant="secondary" disabled={active || pending} onClick={() => choose('rewind', verified)}>Rewind</Button>}
         </div>
-        {selection?.checkpoint.checkpointId === checkpoint.checkpointId && <Dialog open onOpenChange={open => { if (!open && !pending) select(undefined) }}><DialogContent showCloseButton={!pending} className="max-h-[90dvh] overflow-auto wrap-anywhere sm:max-w-lg">
+        {!readOnly && selection?.checkpoint.checkpointId === checkpoint.checkpointId && <Dialog open onOpenChange={open => { if (!open && !pending) select(undefined) }}><DialogContent showCloseButton={!pending} className="max-h-[90dvh] overflow-auto wrap-anywhere sm:max-w-lg">
           <DialogTitle>{selection.kind === 'fork' ? 'Fork Thread' : 'Rewind Thread'}</DialogTitle>
           <p>Checkpoint <code>{selection.checkpoint.checkpointId}</code></p>
           {selection.kind === 'fork' ? <form className="grid gap-3" onSubmit={e => { e.preventDefault(); if (title.trim() && !pending) void run(() => fork(selection.checkpoint.checkpointId, title.trim())) }}>

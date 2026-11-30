@@ -136,6 +136,13 @@ const view: ThreadView = {
   },
 }
 const noop = () => {}
+test('Archived Thread chat retains history without authoring or Turn controls', () => {
+  const html = renderToStaticMarkup(<ThreadChatView view={view} mode="collaborative"
+    setMode={noop} prompt="" setPrompt={noop} submit={noop} pending={false} connection="Live" control={noop} readOnly />)
+  assert.match(html, /Fix typo/)
+  assert.doesNotMatch(html, /aria-label="(?:Steering|Author prompt|Creative mode)"|>Pause<|>Cancel<|>Resume</)
+})
+
 test('Thread chat renders durable messages and reconnect activity without duplication', () => {
   let trace = newTrace('segment', 'start')
   trace = projectTrace(trace, { ...key, type: 'unit_dispatched', unit: { objective: 'Fix typo', draftStep: 'step', skills: [] }, plan: [] })

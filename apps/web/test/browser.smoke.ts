@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
 import { once } from 'node:events'
+import { randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -24,7 +25,7 @@ async function freePort() {
   return address.port
 }
 
-test('production Web shell creates, switches, renames, archives and deletes Threads; connects a local Story', { timeout: 60_000 }, async () => {
+test('production Web shell creates, switches, renames, archives and deletes Threads; connects a local Story', { timeout: 90_000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'studio-browser-'))
   const port = await freePort()
   const base = 'http://127.0.0.1:' + port
@@ -85,9 +86,9 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.getByRole('button', { name: 'New Story', exact: true }).click()
     await page.getByLabel('Title', { exact: true }).fill('My managed Story')
     await page.getByRole('button', { name: 'Create', exact: true }).click()
-    await page.getByRole('button', { name: 'My managed Story', exact: true }).waitFor()
-    assert.equal(await page.getByRole('button', { name: 'My managed Story', exact: true }).getAttribute('aria-description'), 'Studio-managed repository')
-    await page.getByRole('button', { name: 'Main', exact: true }).waitFor()
+    await page.getByRole('link', { name: 'My managed Story', exact: true }).waitFor()
+    assert.equal(await page.getByRole('link', { name: 'My managed Story', exact: true }).getAttribute('aria-description'), 'Studio-managed repository')
+    await page.getByRole('link', { name: 'Main', exact: true }).waitFor()
     // Actual production GET + SSE endpoints must be reachable.
     await page.getByText('Live', { exact: true }).waitFor()
     // The real workspace must preserve the composer through mobile navigation.
@@ -99,7 +100,7 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.getByRole('tab', { name: 'Chat', exact: true }).click()
     assert.equal(await composer.inputValue(), 'Unsent mobile draft')
     await page.getByRole('button', { name: 'Open Stories and Threads' }).click()
-    await page.getByRole('dialog', { name: 'Stories and Threads' }).getByRole('button', { name: 'Main', exact: true }).click()
+    await page.getByRole('dialog', { name: 'Stories and Threads' }).getByRole('link', { name: 'Main', exact: true }).click()
     assert.equal(await composer.inputValue(), 'Unsent mobile draft')
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth))
     await page.setViewportSize({ width: 1440, height: 900 })
@@ -129,8 +130,16 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.getByText('Live', { exact: true }).waitFor()
     assert.ok(await page.evaluate(() => document.documentElement.scrollHeight <= document.documentElement.clientHeight))
     const db = new Database(join(dir, 'data', 'studio.sqlite'), { readonly: true })
-    const threadId = (db.prepare('select id from threads').get() as { id: string }).id
+    const { id: threadId, storyId } = db.prepare('select id, story_id as storyId from threads').get() as { id: string; storyId: string }
     db.close()
+    const storyPath = '/stories/' + storyId
+    const mainPath = storyPath + '/' + threadId
+    assert.equal(new URL(page.url()).pathname, mainPath)
+    const access = (id: string) => {
+      const reader = new Database(join(dir, 'data', 'studio.sqlite'), { readonly: true })
+      try { return (reader.prepare('select last_accessed_at as at from threads where id = ?').get(id) as { at: string | null }).at }
+      finally { reader.close() }
+    }
     const initial = await page.evaluate(async id => (await fetch('/api/threads/' + id + '/turn')).json(), threadId)
     assert.deepEqual(initial.messages, [])
     assert.equal(initial.inspection, null)
@@ -420,18 +429,49 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.getByRole('button', { name: 'New Thread', exact: true }).click()
     await page.getByLabel('Title', { exact: true }).fill('Alternate')
     await page.getByRole('button', { name: 'Create', exact: true }).click()
-    await page.getByRole('button', { name: 'Alternate', exact: true }).waitFor()
-    await page.getByRole('button', { name: 'Alternate', exact: true }).click()
+    await page.getByRole('link', { name: 'Alternate', exact: true }).waitFor()
+    const alternatePath = (await page.getByRole('link', { name: 'Alternate', exact: true }).getAttribute('href'))!
+    const alternateId = alternatePath.split('/').at(-1)!
+    await page.waitForURL(base + alternatePath)
+    await page.goBack()
+    await page.waitForURL(base + mainPath)
+    await page.goForward()
+    await page.waitForURL(base + alternatePath)
+    await page.reload()
+    await page.waitForURL(base + alternatePath)
+    const otherDevice = await browser.newPage()
+    try {
+      await otherDevice.goto(base + storyPath)
+      await otherDevice.waitForURL(base + alternatePath)
+      await otherDevice.goto(base + storyPath + '/' + randomUUID())
+      await otherDevice.getByRole('alert').filter({ hasText: 'Thread not found or inaccessible' }).waitFor()
+      await otherDevice.goto(base + '/stories/' + randomUUID() + '/' + alternateId)
+      await otherDevice.getByRole('alert').filter({ hasText: 'Thread not found or inaccessible' }).waitFor()
+    } finally { await otherDevice.close() }
+    const accessedBeforeRename = access(alternateId)
+    assert.ok(accessedBeforeRename)
     await page.getByRole('button', { name: 'Rename Thread' }).click()
     await page.getByLabel('Title', { exact: true }).fill('Revision')
     await page.getByRole('button', { name: 'Save', exact: true }).click()
-    await page.getByRole('button', { name: 'Revision', exact: true }).waitFor()
+    await page.getByRole('link', { name: 'Revision', exact: true }).waitFor()
+    await page.getByRole('dialog', { name: 'Rename Thread' }).waitFor({ state: 'hidden' })
+    assert.equal(access(alternateId), accessedBeforeRename)
     await page.getByRole('button', { name: 'Archive Thread' }).click()
-    await page.getByRole('button', { name: 'Revision', exact: true }).waitFor({ state: 'detached' })
-    await page.getByRole('button', { name: 'Main', exact: true }).click()
+    await page.getByRole('link', { name: 'Revision', exact: true }).waitFor({ state: 'detached' })
+    await page.waitForURL(base + mainPath)
+    await page.goto(base + alternatePath)
+    await page.getByRole('button', { name: 'Restore Thread' }).waitFor()
+    assert.equal(await page.getByLabel('Author prompt', { exact: true }).count(), 0)
+    await page.getByRole('button', { name: 'Restore Thread' }).click()
+    await page.getByRole('button', { name: 'Archive Thread' }).waitFor()
+    await page.getByRole('button', { name: 'Archive Thread' }).click()
+    await page.waitForURL(base + mainPath)
+    await page.getByRole('link', { name: 'Main', exact: true }).click()
     await page.getByRole('button', { name: 'Delete Thread', exact: true }).click()
     await page.getByRole('alertdialog').getByRole('button', { name: 'Delete Thread' }).click()
-    await page.getByRole('button', { name: 'Main', exact: true }).waitFor({ state: 'detached' })
+    await page.getByRole('link', { name: 'Main', exact: true }).waitFor({ state: 'detached' })
+    await page.waitForURL(base + storyPath)
+    await page.getByRole('button', { name: 'Create a Thread' }).waitFor()
 
     const local = join(dir, 'local')
     await mkdir(join(local, 'story', 'characters'), { recursive: true })
@@ -463,9 +503,9 @@ End of character record.
     await page.getByLabel('Absolute repository path').fill(local)
     await page.getByLabel('Story subdirectory (optional)').fill('story')
     await page.getByRole('button', { name: 'Create', exact: true }).click()
-    await page.getByRole('button', { name: 'Connected Story', exact: true }).waitFor()
-    assert.equal(await page.getByRole('button', { name: 'Connected Story', exact: true }).getAttribute('aria-description'), 'Connected local repository')
-    await page.getByRole('button', { name: 'Main', exact: true }).waitFor()
+    await page.getByRole('link', { name: 'Connected Story', exact: true }).waitFor()
+    assert.equal(await page.getByRole('link', { name: 'Connected Story', exact: true }).getAttribute('aria-description'), 'Connected local repository')
+    await page.getByRole('link', { name: 'Main', exact: true }).waitFor()
     const inspector = page.getByRole('region', { name: 'Story inspector' })
     await inspector.getByRole('button', { name: /^Original Ada/ }).click()
     await inspector.getByRole('heading', { name: 'Original Ada', exact: true }).waitFor()
@@ -628,7 +668,7 @@ End of character record.
     await inspector.getByText('+title: Original Ada', { exact: true }).waitFor()
     assert.notEqual(priorSha, initialSha)
     await page.reload()
-    await page.getByRole('button', { name: 'Connected Story', exact: true }).waitFor()
+    await page.getByRole('link', { name: 'Connected Story', exact: true }).waitFor()
     assert.equal(await readFile(join(local, 'story', 'characters', 'ada.md'), 'utf8'), 'dirty')
     assert.equal(git('branch', '--show-current').trim(), 'main')
     assert.deepEqual(errors, [])

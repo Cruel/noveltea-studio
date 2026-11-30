@@ -133,8 +133,8 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .navigation span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .navigation svg { flex-shrink: 0; }
 .nav-badge { display: inline-flex; align-items: center; gap: 3px; margin-left: auto; flex-shrink: 0; color: var(--muted-foreground); font-size: 10px; }
-.navigation:hover, .navigation[aria-current=true] { background: var(--muted); }
-.navigation[aria-current=true] { color: var(--primary); }
+.navigation:hover, .navigation:is([aria-current=true], [aria-current=page]) { background: var(--muted); }
+.navigation:is([aria-current=true], [aria-current=page]) { color: var(--primary); }
 .chat { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: auto; }
 .chat-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding: 13px 16px; border-bottom: 1px solid var(--border); }
 .actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }

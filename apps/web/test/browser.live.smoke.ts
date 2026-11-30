@@ -52,7 +52,7 @@ test('Live local Pi browser smoke: Discovery, Foundation, authoring, Diff and Th
     await page.getByRole('button', { name: 'New Story', exact: true }).click()
     await page.getByLabel('Title', { exact: true }).fill('The Silent Beacon')
     await page.getByRole('button', { name: 'Create', exact: true }).click()
-    await page.getByRole('button', { name: 'Main', exact: true }).waitFor()
+    await page.getByRole('link', { name: 'Main', exact: true }).waitFor()
     await page.getByText('Live', { exact: true }).waitFor()
     const threadPath = async () => {
       const response = page.waitForResponse(r => /\/api\/threads\/[^/]+\/turn$/.test(r.url()) && r.request().method() === 'GET')
@@ -127,11 +127,13 @@ test('Live local Pi browser smoke: Discovery, Foundation, authoring, Diff and Th
     const forkResponse = page.waitForResponse(r => new URL(r.url()).pathname === endpoint && r.request().method() === 'POST' && r.status() === 201)
     await dialog.getByRole('button', { name: 'Create fork' }).click()
     const { threadId } = await (await forkResponse).json() as { threadId: string }
-    const forkButton = page.getByRole('button', { name: 'Alternate Beacon', exact: true })
+    const forkButton = page.getByRole('link', { name: 'Alternate Beacon', exact: true })
     await forkButton.waitFor()
-    await forkButton.and(page.locator('[aria-current="true"]')).waitFor()
+    await forkButton.and(page.locator('[aria-current="page"]')).waitFor()
     assert.equal(await forkButton.getAttribute('aria-description'), 'Forked Thread')
     await forkButton.getByText('Fork', { exact: true }).waitFor()
+    assert.equal(new URL(page.url()).pathname, await forkButton.getAttribute('href'))
+    assert.ok(new URL(page.url()).pathname.endsWith('/' + threadId))
     const source = endpoint
     endpoint = '/api/threads/' + encodeURIComponent(threadId) + '/turn'
     assert.notEqual(endpoint, source)

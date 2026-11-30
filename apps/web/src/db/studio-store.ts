@@ -3,6 +3,8 @@ import { studioWorkspaceDir } from './options'
 import type { QueryExecutor, SharedDatabase, WriteGuard } from './kysely-connection'
 import type { StudioDb, Stories, Repositories, Threads, Users, ThreadMessages, ThreadSteering, Publications } from './studio-db'
 import type { OwnerSettings as OwnerPreferences, ThreadSettings } from '../lib/settings'
+import { WorkspaceNavigation } from './workspace-navigation'
+import type { StudioDb as CurrentStudioDb } from './studio-db'
 import { storedStudioJson, studioTimestamp } from './kysely-values'
 
 const now = () => studioTimestamp(new Date())
@@ -34,6 +36,10 @@ export function assertNonoverlap(path: string, others: readonly string[]) {
 
 export class StudioStore {
   constructor(private readonly db: SharedDatabase<StudioDb>) {}
+
+  // #54 aligns the entire runtime to CurrentStudioDb. This service deliberately
+  // targets the approved current schema, not a parallel legacy recency path.
+  get navigation() { return new WorkspaceNavigation(this.db as unknown as SharedDatabase<CurrentStudioDb>) }
 
   async ensureUser(input: Pick<Users, 'id' | 'email' | 'name' | 'role'>) {
     return this.db.withWriteTransaction([guard(input.id, 'owner', input.id)], async tx => {

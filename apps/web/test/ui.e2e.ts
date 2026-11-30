@@ -355,7 +355,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await page.getByRole('combobox', { name: 'Repository' }).click()
     await page.getByRole('option', { name: 'org/repo' }).click()
     await page.getByRole('button', { name: 'Create', exact: true }).click()
-    if (!mobile) await page.getByRole('button', { name: 'Harbor', exact: true }).waitFor()
+    if (!mobile) await page.getByRole('link', { name: 'Harbor', exact: true }).waitFor()
     await page.getByText('Live', { exact: true }).waitFor()
     const [story] = await store.listStories(user.id)
     assert.ok(story)
@@ -584,7 +584,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     // Managed Story: real discovery, selective Foundation protection and historical rewind/fork.
     async function navigation(name: string) {
       if (mobile) await page.getByRole('button', { name: 'Open Stories and Threads' }).click()
-      await page.getByRole('button', { name, exact: true }).click()
+      await page.getByRole(name === 'New Story' || name === 'New Thread' ? 'button' : 'link', { name, exact: true }).click()
     }
     await navigation('New Story')
     await page.getByLabel('Title', { exact: true }).fill('Foundation Story')
@@ -770,7 +770,7 @@ for (const mobile of [false, true]) {
       }
       async function nav(name: string) {
         if (mobile) await page.getByRole('button', { name: 'Open Stories and Threads' }).click()
-        await page.getByRole('button', { name, exact: true }).click()
+        await page.getByRole(name === 'New Story' || name === 'New Thread' ? 'button' : 'link', { name, exact: true }).click()
       }
       const header = page.locator('.chat-header')
       const composer = page.getByLabel('Author prompt')

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { createAuthClient } from 'better-auth/react'
 import type { GitProvider } from '../lib/auth-config'
+import { workspaceReturnPath } from '../lib/workspace-path'
 import { oauthErrorMessage } from '../lib/oauth-error'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from './ui/card'
 import { Button } from './ui/button'
@@ -10,13 +11,15 @@ import { GitProviderIcon } from './git-provider-icon'
 const auth = createAuthClient()
 const names = { github: 'GitHub', gitlab: 'GitLab' } as const
 
-export function LoginView({ providers, callbackError }: { providers: GitProvider[]; callbackError?: string }) {
+export function LoginView({ providers, callbackError, returnTo }: { providers: GitProvider[]; callbackError?: string; returnTo?: string }) {
   const [error, setError] = useState(() => oauthErrorMessage(callbackError) ?? '')
   const [busy, setBusy] = useState(false)
   async function signIn(provider: GitProvider) {
     setBusy(true); setError('')
     try {
-      const result = await auth.signIn.social({ provider, callbackURL: '/', errorCallbackURL: '/login' })
+      const callbackURL = workspaceReturnPath(returnTo)
+      const errorCallbackURL = callbackURL === '/' ? '/login' : '/login?returnTo=' + encodeURIComponent(callbackURL)
+      const result = await auth.signIn.social({ provider, callbackURL, errorCallbackURL })
       if (result.error) setError('Unable to sign in. Try again.')
     } catch { setError('Unable to sign in. Try again.') }
     finally { setBusy(false) }

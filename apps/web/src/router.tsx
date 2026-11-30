@@ -8,8 +8,12 @@ export function getRouter() {
   const queryClient = new QueryClient({ defaultOptions: {
     queries: { staleTime: 30_000, retry: 1, refetchOnWindowFocus: true },
   } })
-  const router = createRouter({ routeTree, context: { queryClient },
+  // Route entry is distinct from an invalidation of the current path, even
+  // when the next URL matches the same route definition with different IDs.
+  let resolvedPath: () => string | undefined = () => undefined
+  const router = createRouter({ routeTree, context: { queryClient, resolvedPath: () => resolvedPath() },
     scrollRestoration: true, defaultPreload: 'intent', defaultPreloadStaleTime: 0 })
+  resolvedPath = () => router.state.resolvedLocation?.pathname
   setupRouterSsrQueryIntegration({ router, queryClient })
   return router
 }

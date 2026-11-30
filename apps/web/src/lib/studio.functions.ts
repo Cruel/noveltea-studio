@@ -28,12 +28,10 @@ export const storyInput = z.discriminatedUnion('sourceKind', [
 
 export const getWorkspace = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).handler(async () => {
   const { user, store, config, gitAuthorization } = await studioContext()
-  const stories = (await store.listStories(user.id)).filter(s => config.mode === 'local' || s.sourceKind !== 'local')
-  const threads = (await Promise.all(stories.map(story => store.listThreads(user.id, story.id)))).flat()
+  const catalog = await store.navigation.catalog(user.id, config.mode === 'local')
   const gitConnections = (await gitAuthorization?.connections.list(user.id) ?? []).filter(c => c.state === 'connected')
   const gitHosts = [...new Set(gitConnections.map(c => c.provider))]
-  return { gitHosts, gitConnections, authMode: config.mode, stories: stories.map(({ id, title, sourceKind, storySubdir }) => ({ id, title, sourceKind, storySubdir })),
-    threads: threads.map(({ id, storyId, title, defaultMode, parentThreadId }) => ({ id, storyId, title, defaultMode, parentThreadId })) }
+  return { gitHosts, gitConnections, authMode: config.mode, ...catalog }
 })
 
 export const getRemoteRepositories = createServerFn({ method: 'GET' }).middleware([ownerBoundary])

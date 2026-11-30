@@ -31,10 +31,10 @@ function MessageSummary({ message }: { message: ThreadView['messages'][number] }
   } catch { return null }
 }
 
-export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit, pending, error, connection, control, respond, openDiff, ...navigation }:
+export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit, pending, error, connection, control, respond, openDiff, readOnly = false, ...navigation }:
   TraceNavigation & { view?: ThreadView; mode: CreativeMode; setMode: (mode: CreativeMode) => void
     prompt: string; setPrompt: (prompt: string) => void; submit: () => void; pending: boolean; error?: string
-    connection: string; respond?: (checkpointId: string, response: ResumeResponse) => void; openDiff?: (diff: StagedDiff | string) => void; control: (action: 'pause' | 'cancel' | 'resume') => void }) {
+    connection: string; readOnly?: boolean; respond?: (checkpointId: string, response: ResumeResponse) => void; openDiff?: (diff: StagedDiff | string) => void; control: (action: 'pause' | 'cancel' | 'resume') => void }) {
   const inspection = view?.inspection
   const approval = inspection?.checkpointId && inspection.pendingAuthorPrompt && 'draftSha' in inspection.pendingAuthorPrompt
     ? { checkpointId: inspection.checkpointId, commitSha: inspection.commitSha, draftSha: inspection.pendingAuthorPrompt.draftSha } : undefined
@@ -43,7 +43,7 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
   const active = view?.busy || inspection?.status === 'active'
   const resumable = inspection?.status === 'paused' || inspection?.status === 'interrupted'
   const canContinue = resumable && !inspection?.pendingAuthorPrompt
-  const canCompose = Boolean(view) && (!resumable || active)
+  const canCompose = !readOnly && Boolean(view) && (!resumable || active)
   const historicalTraces = new Map(view?.messages.flatMap(message => {
     const trace = message.kind === 'turn_summary' ? readTrace(message.payloadJson) : undefined
     return trace ? [[message.id, trace] as const] : []
@@ -58,7 +58,7 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
   useEffect(() => { if (!active && !resumable) setConfirmCancel(false) }, [active, resumable])
   function send() { if (prompt.trim() && canCompose && !pending) submit() }
   function onSubmit(event: FormEvent) { event.preventDefault(); send() }
-  const controls = (active || resumable) && <div className="mt-2 flex flex-wrap items-center gap-2">
+  const controls = !readOnly && (active || resumable) && <div className="mt-2 flex flex-wrap items-center gap-2">
     {active && inspection?.pauseRequested && <span className="text-xs text-muted-foreground">Pause requested · waiting for the active node to finish</span>}
     {inspection?.draftSha && openDiff && <Button variant="ghost" size="sm" onClick={() => {
       if (inspection.checkpointId && inspection.pendingAuthorPrompt && 'draftSha' in inspection.pendingAuthorPrompt)
@@ -92,13 +92,13 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
         <p>Describe the Story you want to develop or a change to make.</p></div>}
       {trace && <ThreadTrace key={trace.id} trace={trace} active approval={approval} pin={pin} onPinChange={setPin} {...navigation}>{controls}</ThreadTrace>}
       {!trace && (active || resumable) && <div className="rounded-lg bg-muted/40 p-3">{active && <strong>Turn running</strong>}{controls}</div>}
-      {inspection?.pendingAuthorPrompt && !active && resumable && respond && <AuthorPromptCard
+      {inspection?.pendingAuthorPrompt && !active && resumable && respond && !readOnly && <AuthorPromptCard
         key={inspection.checkpointId} inspection={inspection} disabled={pending} openDiff={openDiff}
         submit={response => respond(inspection.checkpointId!, response)} />}
       {!view && <PanelSkeleton label="Loading Thread…" />}
     </div>
     {error && <Alert variant="destructive">{error}</Alert>}
-    <form className="composer" onSubmit={onSubmit}>
+    {!readOnly && <form className="composer" onSubmit={onSubmit}>
       <Textarea aria-label={active ? 'Steering' : 'Author prompt'} value={prompt} onChange={e => setPrompt(e.target.value)}
         onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) { e.preventDefault(); send() } }}
         placeholder={active ? 'Steer remaining work…' : 'Describe what to develop…'} disabled={!canCompose || pending} maxLength={100_000}
@@ -113,11 +113,11 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
         <span className="ml-auto text-xs text-muted-foreground">Ctrl/⌘ + Enter to send</span>
         <Button type="submit" disabled={!canCompose || pending || !prompt.trim()}>{active ? 'Send Steering' : 'Send'}</Button>
       </div>
-    </form>
+    </form>}
   </>
 }
 
-export function ThreadChat({ threadId, openDiff, onHighlight, onNavigate, graphAvailable }: TraceNavigation & { threadId: string; openDiff?: (diff: StagedDiff | string) => void }) {
+export function ThreadChat({ threadId, openDiff, onHighlight, onNavigate, graphAvailable, readOnly = false }: TraceNavigation & { threadId: string; readOnly?: boolean; openDiff?: (diff: StagedDiff | string) => void }) {
   const client = useQueryClient()
   const queryKey = ['thread', threadId]
   const [connection, setConnection] = useState<ConnectionState>('connecting')
@@ -164,7 +164,7 @@ export function ThreadChat({ threadId, openDiff, onHighlight, onNavigate, graphA
     },
     onSettled: () => client.invalidateQueries({ queryKey }),
   })
-  return <ThreadChatView view={query.data} mode={mode} setMode={setMode} prompt={prompt}
+  return <ThreadChatView readOnly={readOnly} view={query.data} mode={mode} setMode={setMode} prompt={prompt}
     setPrompt={setPrompt} submit={() => mutation.mutate('send')} pending={mutation.isPending}
     error={mutation.error?.message ?? query.error?.message} connection={connectionLabel} control={action => mutation.mutate(action)}
     respond={(checkpointId, response) => mutation.mutate({ checkpointId, response })} openDiff={openDiff}

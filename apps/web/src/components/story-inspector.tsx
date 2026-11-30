@@ -156,9 +156,9 @@ const tabs = [
   { id: 'diff', name: 'Diff', Icon: GitCompare },
   { id: 'timeline', name: 'Timeline', Icon: History },
 ] as const
-type InspectorProps = { storyId?: string; threadId?: string; selection?: InspectorSelection; traceHighlight?: TraceHighlight; onFocusGraph?: (recordId: string) => void; onForked?: (id: string) => Promise<void> }
-export function Inspector({ storyId, threadId, selection, traceHighlight, onFocusGraph, onForked }: InspectorProps = {}) {
-  return threadId ? <ConnectedInspector key={threadId} storyId={storyId} threadId={threadId} selection={selection?.threadId === threadId ? selection : undefined} traceHighlight={traceHighlight?.threadId === threadId ? traceHighlight : undefined} onFocusGraph={onFocusGraph} onForked={onForked} /> :
+type InspectorProps = { readOnly?: boolean; storyId?: string; threadId?: string; selection?: InspectorSelection; traceHighlight?: TraceHighlight; onFocusGraph?: (recordId: string) => void; onForked?: (id: string) => Promise<void> }
+export function Inspector({ storyId, threadId, selection, traceHighlight, onFocusGraph, onForked, readOnly }: InspectorProps = {}) {
+  return threadId ? <ConnectedInspector key={threadId} storyId={storyId} threadId={threadId} selection={selection?.threadId === threadId ? selection : undefined} traceHighlight={traceHighlight?.threadId === threadId ? traceHighlight : undefined} onFocusGraph={onFocusGraph} onForked={onForked} readOnly={readOnly} /> :
     <InspectorTabs tab="outline" setTab={() => {}}><div className="empty">Select a Thread to inspect its Story.</div></InspectorTabs>
 }
 function InspectorTabs({ tab, setTab, children }: { tab: InspectorTab; setTab: (tab: InspectorTab) => void; children: React.ReactNode }) {
@@ -170,7 +170,7 @@ function InspectorTabs({ tab, setTab, children }: { tab: InspectorTab; setTab: (
 }
 
 /** One catalog query and transient activity overlay, independent of tab presentation. */
-function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFocusGraph, onForked }: InspectorProps & { threadId: string }) {
+function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFocusGraph, onForked, readOnly }: InspectorProps & { threadId: string }) {
   const client = useQueryClient()
   const [tab, setTab] = useState<InspectorTab>('outline')
   const [selected, select] = useState<string>()
@@ -328,7 +328,7 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
   const error = tab === 'timeline' ? timeline.error : (tab === 'graph' && historicalGraph) || (tab === 'explorer' && pinnedFile) ? null : query.error ?? (tab === 'diff' ? diff.error : null)
   return <InspectorTabs tab={tab} setTab={setTab}>
     {error && <p className="error" role="alert">{error instanceof Error ? error.message : 'Unable to load Story information.'}</p>}
-    {tab === 'timeline' ? timeline.data ? <CheckpointTimeline view={timeline.data}
+    {tab === 'timeline' ? timeline.data ? <CheckpointTimeline view={timeline.data} readOnly={readOnly}
       openDiff={sha => { setRevision(sha); setTab('diff') }}
       fork={async (checkpointId, title) => {
         const result = await postFork(threadId, checkpointId, title)
