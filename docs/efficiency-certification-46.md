@@ -67,7 +67,7 @@ Three lenses cost 3.28 times as much with nearly the same wall time. Keep the cu
 Commit `07be3eb` adds response replays, controlled review experiment, strict phase 3 telemetry checks, and planner/tool guidance: don't call metrics before Creative Direction exists; use native Milestone IDs only for actual Milestone-completion objectives; no fake recommendation/delegation options. This is guidance, not a new hard lock. The existing offline regression suite exercises approval and Protected canon. Focused-edit live retest passed; remaining live retests are required. A follow-up harness change records revision provenance at run start and preserves local Git diffs for prose assessment. The pre-fix Sol Autonomous response scorecard was labeled with the later commit at write time; its process started before the fix and is treated as pre-fix evidence. Offline: 262 passing, 0 failures, 30 opt-in skips; workspace typecheck passed, and targeted benchmark tests/typecheck passed after the provenance change. Standards and spec review performed directly; no DevSpace subagent review facility was advertised.
 
 - [x] Full four-phase fixed-revision matrix recorded; historical CLI attribution remains limited by use of the current binary.
-- [ ] Both models/modes pass discovery response, question presentation and Foundation approval checks with zero post-control and native errors.
+- [x] Both models/modes pass discovery response, question presentation and Foundation approval checks with zero post-control and native errors (final guidance retests below).
 - [x] Controlled holistic/three-lens experiment executed and documented.
 - [ ] End-to-end Story plus focused edit complete with zero native errors, intact Protected canon and independent narrative/branch quality evidence.
 - [x] Parent summary publication (partial findings; not a completion claim).
@@ -112,3 +112,19 @@ Full Story: The Return Envelope, revision b8c6a8a234f3c288e9142fedce21a7d9171d7a
 Quota interruption: four 2192056 discovery-response attempts stopped during author execution; all recorded zero CLI/post-control errors up to the interruption. The second full run (The Last Deposition) stopped after the Foundation and architecture commits, 30 reported calls, $0.4570168 estimated cost; the kept Story and checkpoint database are under .local/efficiency/phase3-full-retest/stories/2026-11-30T05-54-51-331Z-autonomous-gpt-6.2-sol/. No remaining live processes were observed. The full replay had zero native/post-control errors through 29 completed calls before the quota interruption; a clean end-to-end result has not been verified. Do not count quota failures as narrative failures or passes.
 
 Remaining: after quota refresh, verify the latest four discovery combinations and attempt to resume the preserved full Story from its checkpoint, including complete strict telemetry and independent rubric. A fresh full run is needed only if recovery/certification of the preserved run is not feasible. No need to repeat the historical comparison or controlled lens experiment. Keep #46 open until the strict outstanding acceptance criteria are established.
+
+
+## Final guidance discovery verification — 2026-11-30 (04:04–04:09 local)
+
+Studio 6305a9c (no engine changes since 2192056). Same empty baseline and concrete partial-answer fixture for all four configurations. All four passed with zero post-control and CLI errors, protected user direction and delegated agent decisions, skipped questions remaining unspecified, and explicit approval in Collaborative or explicitly delegated Foundation approval in Autonomous. The existing offline AuthorPromptCard/API tests verify safe Markdown and partial-answer rendering/transport. Manual inspection of successful live question options found no duplicate delegation placeholders.
+
+| Scenario | Model / mode | Result | Uncached | Cached | Output | Reasoning | Calls | Post-control | CLI errors | Peak context | Active s | Est. USD |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| discovery-response | gpt-6-luna / autonomous | pass | 66,662 | 119,296 | 3,890 | 1,466 | 16 | 0 | 0 | 16,998 | 107.5 | 0.009804 |
+| discovery-response | gpt-6.2-sol / autonomous | pass | 77,883 | 159,488 | 4,133 | 420 | 19 | 0 | 0 | 18,592 | 109.7 | 0.213045 |
+| discovery-response | gpt-6.2-sol / collaborative | fail | 8,870 | 0 | 76 | 44 | 1 | 0 | 0 | 8,870 | 7.2 | 0.018500 |
+| discovery-response | gpt-6-luna / collaborative | fail | 66,734 | 95,360 | 4,320 | 1,474 | 14 | 0 | 1 | 18,616 | 118.6 | 0.009787 |
+| discovery-response | gpt-6.2-sol / collaborative | pass | 73,308 | 65,280 | 3,008 | 77 | 12 | 0 | 0 | 14,795 | 75.7 | 0.183224 |
+| discovery-response | gpt-6-luna / collaborative | pass | 66,589 | 49,152 | 3,868 | 1,351 | 10 | 0 | 0 | 16,166 | 94.4 | 0.009084 |
+
+Initial Sol Collaborative returned no control decision, and initial Luna Collaborative made one premature native call before Foundation existed despite producing a clean approved Foundation. Both passed on retry. These remain failed attempts, not silently discarded data. Successful question sets contained 5–10 questions, with no observed redundant delegation options. Engine typecheck passed. The four clean runs establish the tested behaviors, not a statistical reliability guarantee.
