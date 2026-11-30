@@ -19,7 +19,8 @@ export function NewStoryForm({ repositories, onCreate, onCancel, busy }: {
   const choices = repositories.filter(r => !r.archivedAt && (r.sourceKind !== 'remote' || r.connectionState === 'connected'))
   const selected = choices.find(r => r.id === repositoryId)
   const items = [{ value: 'new-managed', label: 'New Studio-managed repository' }, ...choices.map(r => ({ value: r.id, label: r.remoteFullName ?? r.localRepoPath ?? 'Studio-managed ' + r.id.slice(0, 8) }))]
-  const ready = !!title.trim() && (repositoryId === 'new-managed' || !!selected && (selected.sourceKind === 'local' || !!storySubdir.trim()))
+  const remote = selected?.sourceKind === 'remote'
+  const ready = !remote && !!title.trim() && (repositoryId === 'new-managed' || !!selected && (selected.sourceKind === 'local' || !!storySubdir.trim()))
   return <Card size="sm"><CardContent><form className="grid gap-3" onSubmit={event => {
     event.preventDefault()
     if (!ready || busy) return
@@ -33,7 +34,8 @@ export function NewStoryForm({ repositories, onCreate, onCancel, busy }: {
       </Select>
       <a href="/repos/add" className="text-sm text-primary">Add a repository</a>
     </Field>
-    {selected && <Field><FieldLabel htmlFor="story-subdir">Story subdirectory{selected.sourceKind === 'local' ? ' (optional)' : ''}</FieldLabel>
+    {remote && <p className="text-sm text-muted-foreground">To import an existing Story, <a className="text-primary" href={'/repos/' + selected.id}>open the Repository</a> and select a detected Story at its verified revision.</p>}
+    {selected && !remote && <Field><FieldLabel htmlFor="story-subdir">Story subdirectory{selected.sourceKind === 'local' ? ' (optional)' : ''}</FieldLabel>
       <Input id="story-subdir" value={storySubdir} onChange={e => setStorySubdir(e.target.value)} /></Field>}
     <div className="actions"><Button type="submit" disabled={busy || !ready}>{busy ? 'Saving…' : 'Create'}</Button>
       <Button type="button" variant="ghost" disabled={busy} onClick={onCancel}>Cancel</Button></div>

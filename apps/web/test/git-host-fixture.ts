@@ -38,6 +38,8 @@ export async function gitHostFixture(httpGit = false, storyFiles?: Record<string
   const requests: string[] = []
   const gitAuth: string[] = []
   let denyGit = false
+  let fullName = 'org/repo'
+  let defaultBranch = 'main'
   const reviews = new Map<string, { number: number; branch: string; target: string; open: boolean; draft: boolean; merged?: boolean }>()
   let createCount = 0
   let loseCreateResponse = false
@@ -52,8 +54,10 @@ export async function gitHostFixture(httpGit = false, storyFiles?: Record<string
         res.writeHead(401); res.end('provider-private-token=' + token); return
       }
       gitAuth.push(Buffer.from(auth.slice(6), 'base64').toString().split(':')[0]!)
+      const prefix = '/git/' + fullName + '.git'
+      if (!url.pathname.startsWith(prefix + '/')) { res.writeHead(404); res.end(); return }
       const child = spawn('git', ['http-backend'], { env: { PATH: process.env.PATH, GIT_PROJECT_ROOT: origin,
-        GIT_HTTP_EXPORT_ALL: '1', PATH_INFO: url.pathname.slice(4), QUERY_STRING: url.search.slice(1),
+        GIT_HTTP_EXPORT_ALL: '1', PATH_INFO: '/org/repo.git' + url.pathname.slice(prefix.length), QUERY_STRING: url.search.slice(1),
         REQUEST_METHOD: req.method, CONTENT_TYPE: req.headers['content-type'], CONTENT_LENGTH: req.headers['content-length'],
         HTTP_GIT_PROTOCOL: String(req.headers['git-protocol'] ?? '') }, stdio: ['pipe', 'pipe', 'ignore'] })
       req.pipe(child.stdin)
@@ -76,20 +80,23 @@ export async function gitHostFixture(httpGit = false, storyFiles?: Record<string
       return
     }
     if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(401); res.end(); return }
-    const path = new URL(req.url!, 'http://localhost').pathname
-    const githubRef = path === '/repos/org/repo/git/ref/heads/main'
+    const requestedPath = new URL(req.url!, 'http://localhost').pathname
+    const path = requestedPath.startsWith('/repos/' + fullName + '/')
+      ? requestedPath.replace('/repos/' + fullName + '/', '/repos/org/repo/') : requestedPath
+    if (fullName !== 'org/repo' && requestedPath.startsWith('/repos/org/repo/')) { res.writeHead(404); res.end(); return }
+    const githubRef = path === '/repos/org/repo/git/ref/heads/' + encodeURIComponent(defaultBranch)
     const githubCommit = /^\/repos\/org\/repo\/git\/commits\/([a-f0-9]{40})$/.exec(path)
     const githubTree = /^\/repos\/org\/repo\/git\/trees\/([a-f0-9]{40})$/.exec(path)
-    const gitlabBranch = path === '/api/v4/projects/10/repository/branches/main'
+    const gitlabBranch = path === '/api/v4/projects/10/repository/branches/' + encodeURIComponent(defaultBranch)
     const gitlabTree = path === '/api/v4/projects/10/repository/tree'
     if (githubRef || githubCommit || githubTree || gitlabBranch || gitlabTree) {
       void (async () => {
         const query = new URL(req.url!, 'http://localhost').searchParams
-        const sha = await git(bare, 'rev-parse', 'refs/heads/main')
+        const sha = await git(bare, 'rev-parse', 'refs/heads/' + defaultBranch)
         let result: unknown
-        if (githubRef) result = { ref: 'refs/heads/main', object: { type: 'commit', sha } }
+        if (githubRef) result = { ref: 'refs/heads/' + defaultBranch, object: { type: 'commit', sha } }
         else if (githubCommit) result = { sha: githubCommit[1], tree: { sha: await git(bare, 'rev-parse', githubCommit[1] + '^{tree}') } }
-        else if (gitlabBranch) result = { name: 'main', commit: { id: sha } }
+        else if (gitlabBranch) result = { name: defaultBranch, commit: { id: sha } }
         else {
           const ref = githubTree?.[1] ?? query.get('ref')
           if (!ref || !/^[a-f0-9]{40}$/.test(ref)) throw new Error('Missing immutable revision')
@@ -136,9 +143,9 @@ export async function gitHostFixture(httpGit = false, storyFiles?: Record<string
         }
         const records = await Promise.all(existing.map(async r => {
           const sha = await git(bare, 'rev-parse', 'refs/heads/' + r.branch)
-          return kind === 'github' ? { number: r.number, html_url: (localReviewURL ? apiURL + '/git' : 'https://github.com') + '/org/repo/pull/' + r.number, state: r.open ? 'open' : 'closed', merged: r.merged ?? false, draft: r.draft,
+          return kind === 'github' ? { number: r.number, html_url: (localReviewURL ? apiURL + '/git' : 'https://github.com') + '/' + fullName + '/pull/' + r.number, state: r.open ? 'open' : 'closed', merged: r.merged ?? false, draft: r.draft,
             head: { ref: r.branch, sha, repo: { id: 10 } }, base: { ref: r.target, repo: { id: 10 } } }
-            : { iid: r.number, web_url: (localReviewURL ? apiURL + '/git' : 'https://gitlab.com') + '/org/repo/-/merge_requests/' + r.number, state: r.merged ? 'merged' : r.open ? 'opened' : 'closed', draft: r.draft,
+            : { iid: r.number, web_url: (localReviewURL ? apiURL + '/git' : 'https://gitlab.com') + '/' + fullName + '/-/merge_requests/' + r.number, state: r.merged ? 'merged' : r.open ? 'opened' : 'closed', draft: r.draft,
               source_branch: r.branch, target_branch: r.target, source_project_id: 10, target_project_id: 10, sha }
         }))
         if (reviewAPI[2] && !records.length) { res.writeHead(404); res.end(); return }
@@ -150,15 +157,15 @@ export async function gitHostFixture(httpGit = false, storyFiles?: Record<string
     const body = path === '/user/installations' ? { total_count: 3, installations: [
       { id: 1, permissions: { contents: 'write', pull_requests: 'write' } }, { id: 2, permissions: { contents: 'read' } }, { id: 3, permissions: { contents: 'write', pull_requests: 'read' } },
     ] } : path === '/user/installations/1/repositories' ? { total_count: 2, repositories: [
-      { id: 10, full_name: 'org/repo', default_branch: 'main', permissions: { push: true } },
+      { id: 10, full_name: fullName, default_branch: defaultBranch, permissions: { push: true } },
       { id: 11, full_name: 'org/no-push', default_branch: 'main', permissions: { push: false } },
-    ] } : path === '/repositories/10' ? { id: 10, full_name: 'org/repo', default_branch: 'main', permissions: { push: true } }
+    ] } : path === '/repositories/10' ? { id: 10, full_name: fullName, default_branch: defaultBranch, permissions: { push: true } }
     : path === '/repositories/11' ? { id: 11, full_name: 'org/no-push', default_branch: 'main', permissions: { push: false } }
-    : path === '/api/v4/projects/10' ? { id: 10, path_with_namespace: 'org/repo', default_branch: 'main', permissions: { project_access: { access_level: 30 } } }
+    : path === '/api/v4/projects/10' ? { id: 10, path_with_namespace: fullName, default_branch: defaultBranch, permissions: { project_access: { access_level: 30 } } }
     : path === '/api/v4/projects/11' ? { id: 11, path_with_namespace: 'org/archived', default_branch: 'main', archived: true, permissions: { project_access: { access_level: 30 } } }
     : path === '/api/v4/projects/12' ? { id: 12, path_with_namespace: 'org/reporter', default_branch: 'main', permissions: { project_access: { access_level: 20 } } }
     : path === '/api/v4/projects' ? [
-      { id: 10, path_with_namespace: 'org/repo', default_branch: 'main' },
+      { id: 10, path_with_namespace: fullName, default_branch: defaultBranch },
       { id: 11, path_with_namespace: 'org/archived', default_branch: 'main', archived: true },
     ] : undefined
     if (!body) { res.writeHead(404); res.end(); return }
@@ -172,6 +179,7 @@ export async function gitHostFixture(httpGit = false, storyFiles?: Record<string
   const providers = { github: new GitHubHostingProvider({ apiURL, gitURL, ...(localReviewURL ? { reviewURL: gitURL } : {}) }),
     gitlab: new GitLabHostingProvider({ apiURL: apiURL + '/api/v4', gitURL, ...(localReviewURL ? { reviewURL: gitURL } : {}) }) }
   return { dir, source, bare, workspace, token, apiURL, gitURL, providers, firstSha, requests, gitAuth, reviews, get createCount() { return createCount }, loseCreateResponse() { loseCreateResponse = true },
+    setDefaultBranch(branch: string) { defaultBranch = branch }, renameRepository(name: string) { fullName = name },
     holdReviewLookup() {
       let started!: () => void, release!: () => void
       const ready = new Promise<void>(resolve => { started = resolve })

@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { mkdir, rm, writeFile, readFile, stat, symlink, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
+import { randomBytes } from 'node:crypto'
 import { openCurrentTestDatabase as openMigratedDatabase, seedGitConnections } from './current-schema-fixture'
 import { StudioStore } from '../src/db/studio-store'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
@@ -15,6 +16,7 @@ import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite'
 import { PublicationService } from '../src/lib/publication.server'
 import { threadPublicationResponse } from '../src/lib/publication-http.server'
 import { diskBytes } from '../src/lib/remote-cache.server'
+import { resolveSandboxMount } from '../src/lib/sandbox-controller.server'
 import { PiVault } from '../src/lib/pi-credentials.server'
 import { workerFixture } from './worker-fixture'
 import { gitHostFixture } from './git-host-fixture'
@@ -78,6 +80,35 @@ test('GitHub App and GitLab discovery attach real remotes, pin the base per Thre
       assert.equal(await readFile(join(thread.worktreePath, 'story', 'record.md'), 'utf8'), kind)
     }
   } finally { await f.close() }
+})
+
+test('verified import rejects stale and non-candidate selections, retains invalid Story diagnostics and opens existing Story', async () => {
+  const f = await fixture(true)
+  try {
+    for (const kind of ['github', 'gitlab'] as const) {
+      const repo = await f.store.registerRemote('alice', kind, (await f.store.gitConnection('alice', kind))!.id,
+        { id: '10', fullName: 'org/repo', defaultBranch: 'main' })
+      const input = { sourceKind: kind, remoteRepoId: '10', repositoryId: repo.id, storySubdir: 'story', title: 'Imported', importPin: { commit: await git(f.source, 'rev-parse', 'HEAD'), branch: 'main' } }
+      if (kind === 'github') await assert.rejects(f.manager.createStory('alice', input), status(400))
+      await mkdir(join(f.source, 'story/characters'), { recursive: true })
+      await writeFile(join(f.source, 'story/characters/broken.md'), '---\ninvalid: [' + kind + '\n---\n')
+      const head = await commit(f.source)
+      await git(f.source, 'push', f.bare, 'main')
+      await assert.rejects(f.manager.createStory('alice', input), status(409))
+      const selected = { ...input, importPin: { commit: head, branch: 'main' } }
+      await git(f.bare, 'update-ref', 'refs/heads/alternate', head)
+      f.setDefaultBranch('alternate')
+      await assert.rejects(f.manager.createStory('alice', selected), status(409))
+      f.setDefaultBranch('main')
+      const imported = await f.manager.createStory('alice', selected)
+      assert.ok(imported.importDiagnostics?.length)
+      const [thread] = await f.store.listThreads('alice', imported.id)
+      assert.equal(thread!.baseSha, head)
+      assert.equal(thread!.publicationTargetBranch, 'main')
+      assert.equal((await f.manager.createStory('alice', selected)).id, imported.id)
+      assert.equal((await f.store.listThreads('alice', imported.id)).length, 1)
+    }
+  } catch (error) { if (error instanceof Response) throw new Error(await error.text()); throw error } finally { await f.close() }
 })
 
 test('remote quotas reject oversize and unsafe trees; managed Stories remain durable', async () => {
@@ -229,6 +260,88 @@ scope: One evening on the quay.
 ---
 Mara keeps watch.
 `
+
+test('pinned Draft Publication survives default and name changes and preserves unrelated monorepo trees across owners', async () => {
+  for (const kind of ['github', 'gitlab'] as const) {
+    const f = await fixture(true)
+    const saver = SqliteSaver.fromConnString(':memory:')
+    try {
+      await rm(join(f.source, 'story/record.md'))
+      await mkdir(join(f.source, 'story/creative-direction'))
+      await writeFile(join(f.source, 'story/creative-direction/harbor.md'), direction())
+      await mkdir(join(f.source, 'sibling'))
+      await writeFile(join(f.source, 'sibling/large.bin'), randomBytes(4 * 1024 * 1024))
+      await writeFile(join(f.source, 'README.md'), 'Unrelated root file')
+      const base = await commit(f.source)
+      await git(f.source, 'push', f.bare, 'main')
+      const unrelated = await git(f.bare, 'ls-tree', base, 'sibling', 'README.md')
+      const turns = new EmbeddedTurnService(f.store, f.manager, new SettingsService(f.store), {
+        runtime: { async run() { throw new Error('Unexpected agent invocation') } },
+        checkpointer: saver, steeringStore: new KyselySteeringStore(f.db.shared),
+      })
+      const service = new PublicationService(f.store, f.manager, turns, f.hosting)
+      const imported = []
+      for (const owner of ['alice', 'bob']) {
+        const repo = await f.store.registerRemote(owner, kind, (await f.store.gitConnection(owner, kind))!.id,
+          { id: '10', fullName: 'org/repo', defaultBranch: 'main' })
+        const story = await f.manager.createStory(owner, { sourceKind: kind, remoteRepoId: '10', repositoryId: repo.id,
+          storySubdir: 'story', title: owner, importPin: { commit: base, branch: 'main' } })
+        const [thread] = await f.store.listThreads(owner, story.id)
+        const mount = await resolveSandboxMount(f.db.db, f.workspace, { ownerId: owner, threadId: thread!.id, mode: 'rw' })
+        assert.equal(mount.storyRoot, join(thread!.worktreePath, 'story'))
+        assert.equal(mount.subpath, `remotes/${owner}/${story.repositoryId}/worktrees/${thread!.id}/story`)
+        await assert.rejects(resolveSandboxMount(f.db.db, f.workspace, { ownerId: owner === 'alice' ? 'bob' : 'alice', threadId: thread!.id, mode: 'rw' }), /Thread not found/)
+        await assert.rejects(stat(join(mount.storyRoot, '.git')), { code: 'ENOENT' })
+        await assert.rejects(stat(join(thread!.worktreePath, 'sibling')), { code: 'ENOENT' })
+        await writeFile(join(thread!.worktreePath, 'story/creative-direction/harbor.md'), direction('Setting chosen by ' + owner + '.'))
+        const head = await commit(thread!.worktreePath)
+        imported.push({ owner, story, thread: thread!, head })
+      }
+      const alice = imported[0]!
+      const linkedBefore = await service.publish({ ownerId: alice.owner, threadId: alice.thread.id }, { commitSha: alice.head, confirmProtectedCanon: true })
+      assert.ok(linkedBefore.linked)
+      await git(f.source, 'checkout', '-b', 'release')
+      await writeFile(join(f.source, 'README.md'), 'New default')
+      const release = await commit(f.source)
+      await git(f.source, 'push', f.bare, 'release')
+      f.setDefaultBranch('release')
+      f.renameRepository('org/renamed')
+      for (const { owner, story, thread, head } of imported) {
+        const key = { ownerId: owner, threadId: thread.id }
+        const preview = await service.preview(key)
+        assert.equal(preview.targetBranch, 'main')
+        assert.equal(preview.protection, 'checked')
+        assert.deepEqual(preview.blockers, [])
+        const result = await service.publish(key, { commitSha: head, confirmProtectedCanon: true })
+        assert.equal(result.linked?.headSha, head)
+        if (owner === 'alice') assert.equal(result.linked?.number, linkedBefore.linked.number)
+        assert.equal(f.reviews.get(kind + ':' + thread.branchName)?.target, 'main')
+        assert.equal(await git(f.bare, 'ls-tree', head, 'sibling', 'README.md'), unrelated)
+        const cached = await git(story.repoPath, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)')
+        const largeOid = await git(f.bare, 'rev-parse', base + ':sibling/large.bin')
+        assert.ok(!cached.split('\n').includes(largeOid))
+        assert.equal(await git(story.repoPath, 'remote', 'get-url', 'origin'), f.gitURL + '/org/renamed.git')
+        assert.equal((await f.store.getStory(owner, story.id)).remoteFullName, 'org/renamed')
+        const independent = await f.manager.createThread(owner, story.id, 'Independent')
+        assert.equal(independent.baseSha, release)
+        assert.equal(independent.publicationTargetBranch, 'release')
+        assert.equal((await f.store.getThread(owner, thread.id)).publicationTargetBranch, 'main')
+        assert.equal((await service.publish(key, { commitSha: head, confirmProtectedCanon: true })).linked?.number, result.linked?.number)
+      }
+      assert.notEqual(imported[0]!.thread.branchName, imported[1]!.thread.branchName)
+      assert.equal(await git(f.bare, 'rev-parse', 'refs/heads/main'), base)
+      // Git's ordinary merge machinery sees a conflict; Studio imposed no cross-owner collision gate.
+      await assert.rejects(git(f.bare, 'merge-tree', '--write-tree', imported[0]!.head, imported[1]!.head), /merge-tree/)
+      await git(f.bare, 'update-ref', '-d', 'refs/heads/main')
+      for (const { owner, thread, head } of imported) {
+        await assert.rejects(service.publish({ ownerId: owner, threadId: thread.id }, { commitSha: head, confirmProtectedCanon: true }), status(409))
+        assert.equal((await f.store.getPublication(owner, thread.id))?.targetBranch, 'main')
+        assert.equal(await git(f.bare, 'rev-parse', thread.branchName), head)
+      }
+    } catch (error) { if (error instanceof Response) throw new Error(await error.text()); throw error }
+    finally { saver.db.close(); await f.close() }
+  }
+})
 
 test('Draft Publication reconciles an ambiguous create and republishes the same review after explicit confirmation', async () => {
   const f = await fixture(true)
@@ -406,7 +519,11 @@ test('Worker RPC attaches remote Git Stories, refreshes Threads and publishes a 
     await commit(f.source)
     await git(f.source, 'push', f.bare, 'main')
     for (const kind of ['github', 'gitlab'] as const) {
-      const story = await worker.repos.createStory('alice', { sourceKind: kind, title: kind, remoteRepoId: '10', storySubdir: 'story' })
+      const repo = await f.store.registerRemote('alice', kind, (await f.store.gitConnection('alice', kind))!.id,
+        { id: '10', fullName: 'org/repo', defaultBranch: 'main' })
+      const story = await worker.repos.createStory('alice', { sourceKind: kind, title: kind, remoteRepoId: '10', storySubdir: 'story',
+        repositoryId: repo.id, importPin: { commit: await git(f.bare, 'rev-parse', 'main'), branch: 'main' } })
+      assert.deepEqual(story.importDiagnostics?.filter(d => d.severity === 'error'), [])
       const initial = (await f.store.listThreads('alice', story.id))[0]!
       const key = { ownerId: 'alice', threadId: initial.id }
       await assert.rejects(worker.inspector.catalog({ ...key, ownerId: 'bob' }), status(404))

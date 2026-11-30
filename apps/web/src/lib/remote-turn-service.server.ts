@@ -143,7 +143,7 @@ export function remoteWorkerClients(rpc: AgentRpcClient, store: StudioStore, hos
           if (existing && input.connectionId !== undefined && input.connectionId !== existing.connectionId)
             throw authError(409, 'Repository uses a different Git identity. Rebind it explicitly in Settings.')
           remote = await resolveRemoteAccess(hosting, store, ownerId, input.sourceKind, input.remoteRepoId,
-            existing ? existing.connectionId : input.connectionId)
+            existing ? existing.connectionId : input.connectionId, input.importPin)
         }
         return rpc.call('createStory', ownerId, input, remote)
       },

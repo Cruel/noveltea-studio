@@ -38,7 +38,7 @@ async function catalogDiscovery(t: TestContext, options: DatabaseOptions) {
     assert.equal(result.commit, sha)
     assert.deepEqual(result.candidates.map(c => c.path), ['', 'nested/one', 'nested/two'])
     assert.equal(result.candidates[0]?.selection, null)
-    assert.deepEqual(result.candidates[1]?.selection, { repositoryId: repo.id, commit: sha, storySubdir: 'nested/one' })
+    assert.deepEqual(result.candidates[1]?.selection, { repositoryId: repo.id, commit: sha, branch: 'main', storySubdir: 'nested/one' })
     await catalog.storyDiscovery('alice', repo.id)
     assert.equal(seen.filter(p => p.includes('/git/trees/')).length, 1)
     assert.equal((await catalog.storyDiscovery('alice', repo.id, 'd'.repeat(40)))?.status, 'stale')

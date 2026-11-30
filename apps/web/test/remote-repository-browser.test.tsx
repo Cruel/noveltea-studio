@@ -35,19 +35,16 @@ test('managed Story creates an implicit repository and offers quick add', async 
   await user.click(screen.getByRole('button', { name: 'Create' }))
   assert.deepEqual(requests, [{ title: 'Managed Story', sourceKind: 'managed' }])
 })
-test('New Story only offers active authorized registered repositories and submits a Studio ID', async () => {
+test('New Story redirects existing remote Story imports to the registered Repository', async () => {
   const { user, requests } = setup()
   await user.type(screen.getByLabelText('Title'), 'Connected Story')
   await user.click(screen.getByRole('combobox', { name: 'Repository' }))
   assert.equal(screen.queryByRole('option', { name: 'org/revoked' }), null)
   assert.equal(screen.queryByRole('option', { name: 'org/archived' }), null)
   await user.click(await screen.findByRole('option', { name: 'org/registered' }))
-  const subdir = screen.getByLabelText('Story subdirectory')
-  await user.clear(subdir)
+  assert.equal(screen.getByRole('link', { name: 'open the Repository' }).getAttribute('href'), '/repos/registered-github')
   assert.equal((screen.getByRole('button', { name: 'Create' }) as HTMLButtonElement).disabled, true)
-  await user.type(subdir, 'nested/story')
-  await user.click(screen.getByRole('button', { name: 'Create' }))
-  assert.deepEqual(requests, [{ title: 'Connected Story', repositoryId: 'registered-github', storySubdir: 'nested/story' }])
+  assert.deepEqual(requests, [])
 })
 test('registered local repository permits a root Story', async () => {
   const { user, requests } = setup()
@@ -80,26 +77,27 @@ test('Add Repository searches and pages candidates and requires a choice for mul
   assert.equal(screen.queryByText('org/project-25'), null)
 })
 
-test('Repository detail combines retained Stories and detected paths without an unimplemented Import action', async () => {
+test('Repository detail combines retained Stories and detected paths with an actionable pinned Import selection', async () => {
   const { RepositoryStoryList } = await import('../src/components/repository-story-list')
   const commit = 'a'.repeat(40)
   const user = userEvent.setup()
   const continued: string[] = []
+  const imports: unknown[] = []
   render(<RepositoryStoryList stories={[
     { id: 'registered', title: 'Registered Story', storySubdir: 'existing', archivedAt: null },
     { id: 'unpublished', title: 'Unpublished Story', storySubdir: 'local-only', archivedAt: null },
   ]} discovery={{ status: 'incomplete', commit, branch: 'main', canContinue: true, candidates: [
     { path: '', selection: null },
-    { path: 'existing', selection: { repositoryId: 'repo', commit, storySubdir: 'existing' } },
-    { path: 'nested/new', selection: { repositoryId: 'repo', commit, storySubdir: 'nested/new' } },
-  ] }} busy={false} onContinue={sha => continued.push(sha)} onRefresh={() => {}} renderOpen={story => <a href={'/stories/' + story.id}>Open</a>} />)
+    { path: 'existing', selection: { repositoryId: 'repo', commit, branch: 'main', storySubdir: 'existing' } },
+    { path: 'nested/new', selection: { repositoryId: 'repo', commit, branch: 'main', storySubdir: 'nested/new' } },
+  ] }} busy={false} onContinue={sha => continued.push(sha)} onRefresh={() => {}} onImport={selection => imports.push(selection)} renderOpen={story => <a href={'/stories/' + story.id}>Open</a>} />)
   assert.equal(screen.getAllByRole('link', { name: 'Open' }).length, 2)
   assert.equal(screen.getAllByText('existing').length, 1)
   assert.ok(screen.getByText('Unpublished Story'))
   assert.ok(screen.getByText('nested/new'))
   assert.ok(screen.getByText('Root-level import unsupported'))
-  assert.ok(screen.getByText('Import not yet available'))
-  assert.equal(screen.queryByRole('button', { name: 'Import' }), null)
+  await user.click(screen.getByRole('button', { name: 'Import' }))
+  assert.deepEqual(imports, [{ repositoryId: 'repo', commit, branch: 'main', storySubdir: 'nested/new' }])
   assert.match(screen.getByRole('alert').textContent!, /incomplete/)
   await user.click(screen.getByRole('button', { name: 'Continue discovery' }))
   assert.deepEqual(continued, [commit])

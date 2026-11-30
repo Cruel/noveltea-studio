@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import type { StoryDiscovery } from '../lib/story-discovery'
+import type { StoryDiscovery, StoryImportSelection } from '../lib/story-discovery'
 import { Button } from './ui/button'
 
 type RegisteredStory = { id: string; title: string; storySubdir: string; archivedAt: string | null }
@@ -12,12 +12,13 @@ const messages = {
   stale: 'The default-branch revision or Repository binding changed. Refresh discovery.',
 }
 
-export function RepositoryStoryList({ stories, discovery, busy, onContinue, onRefresh, renderOpen }: {
+export function RepositoryStoryList({ stories, discovery, busy, onContinue, onRefresh, renderOpen, onImport }: {
   stories: RegisteredStory[]
   discovery: StoryDiscovery | null
   busy: boolean
   onContinue: (commit: string) => void
   onRefresh: () => void
+  onImport?: (selection: StoryImportSelection) => void
   renderOpen: (story: RegisteredStory) => ReactNode
 }) {
   const registered = new Set(stories.map(s => s.storySubdir))
@@ -46,7 +47,7 @@ export function RepositoryStoryList({ stories, discovery, busy, onContinue, onRe
         {row.candidate && <p className="text-xs text-muted-foreground">Detected from record paths only · not validated</p>}
       </div>
       {row.story ? renderOpen(row.story) : row.candidate?.selection
-        ? <span className="text-xs text-muted-foreground text-right">Import not yet available</span>
+        ? <Button size="sm" variant="outline" disabled={busy || !onImport} onClick={() => onImport?.(row.candidate!.selection!)}>Import</Button>
         : <span className="text-xs text-muted-foreground text-right">{row.path ? 'Unsupported Story directory' : 'Root-level import unsupported'}</span>}
     </div>)}
   </section>

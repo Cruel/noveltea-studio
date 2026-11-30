@@ -7,7 +7,7 @@ import type { EmbeddedTurnService } from './embedded-turn-service.server'
 import { defaultGitProvider, assertRemoteAccess, resolveRemoteAccess, type RemoteAccess, type GitHosting } from './git-hosting.server'
 import type { DraftReview, PublicationPreview, PublishRequest } from './publication'
 import { authError } from './session.server'
-import { commitShaSchema, pinnedHead, preflightRevision, pushPublication, verifyRemoteBranch } from './publication-git.server'
+import { commitShaSchema, pinnedHead, preflightRevision, pushPublication, verifyRemoteBranch, verifyPublicationTarget } from './publication-git.server'
 
 const conflict = (message: string) => authError(409, message)
 function assertDraft(link: DraftReview | null) {
@@ -39,17 +39,18 @@ export class PublicationService {
           this.store, key.ownerId, story.sourceKind, story.remoteRepoId, story.connectionId)
         const { repo, token } = authorized
         const provider = access ? this.remoteProvider(authorized.kind) : (await this.hosting.access(key.ownerId, authorized.kind, authorized.connectionId)).provider
-        if (repo.defaultBranch !== thread.publicationTargetBranch)
-          throw conflict('Repository default branch changed. Resolve the pinned Publication target before publishing.')
+        const targetBranch = thread.publicationTargetBranch
         const credentials = { provider: provider.kind, cloneURL: authorized.cloneURL, token }
+        await this.repos.refreshPublicationRemote(key.ownerId, story, authorized)
+        await verifyPublicationTarget(revision, credentials, targetBranch)
         const prior = await this.store.getPublication(key.ownerId, key.threadId)
-        if (prior && (prior.provider !== provider.kind || prior.remoteBranch !== thread.branchName || prior.targetBranch !== repo.defaultBranch ||
+        if (prior && (prior.provider !== provider.kind || prior.remoteBranch !== thread.branchName || prior.targetBranch !== targetBranch ||
           (prior.phase === 'linked' && prior.number === null)))
           throw conflict('Stored Publication identity differs from the connected repository.')
-        let linked = await provider.findDraftReview(token, repo, thread.branchName, prior?.number ?? undefined)
+        let linked = await provider.findDraftReview(token, repo, thread.branchName, targetBranch, prior?.number ?? undefined)
         const view: PublicationPreview = {
           provider: provider.kind, commitSha, baseSha: revision.baseSha, remoteBranch: thread.branchName,
-          targetBranch: repo.defaultBranch, linked, ...await preflightRevision(revision, commitSha),
+          targetBranch: targetBranch, linked, ...await preflightRevision(revision, commitSha),
         }
         if (linked && (!linked.open || !linked.draft)) view.blockers.push('Linked review is closed, merged or no longer a Draft.')
         try {
@@ -67,31 +68,32 @@ export class PublicationService {
           throw conflict('Explicitly confirm the Protected canon changes before Publication.')
 
         const intent = { id: prior?.id ?? randomUUID(), threadId: key.threadId, provider: provider.kind,
-          remoteBranch: thread.branchName, targetBranch: repo.defaultBranch, headSha: commitSha }
+          remoteBranch: thread.branchName, targetBranch: targetBranch, headSha: commitSha }
         const save = (phase: 'pending' | 'linked', review: DraftReview | null) =>
           this.store.savePublication(key.ownerId, { ...intent, phase, number: review?.number ?? null, url: review?.url ?? null })
         // Refresh linked status immediately before mutation, since validation and
         // remote ancestry inspection may take time. A provider-side state change
         // racing the Git push cannot be made atomic across both systems.
         if (linked) {
-          linked = await provider.findDraftReview(token, repo, thread.branchName, linked.number)
+          linked = await provider.findDraftReview(token, repo, thread.branchName, targetBranch, linked.number)
           if (!linked) throw conflict('Linked Draft review no longer exists.')
           assertDraft(linked)
         }
         // Commit intent before any side effect, including a re-publication.
+        await verifyPublicationTarget(revision, credentials, targetBranch)
         await save('pending', linked)
         await pushPublication(revision, credentials, commitSha)
         if (!linked) {
           // A previous request could have reached the provider despite timing
           // out. Reconcile again before attempting creation.
-          linked = await provider.findDraftReview(token, repo, thread.branchName)
+          linked = await provider.findDraftReview(token, repo, thread.branchName, targetBranch)
           assertDraft(linked)
-          if (!linked) linked = await provider.createDraftReview(token, repo, thread.branchName, 'NovelTea Studio: ' + thread.title)
+          if (!linked) linked = await provider.createDraftReview(token, repo, thread.branchName, targetBranch, 'NovelTea Studio: ' + thread.title)
           await save('pending', linked)
         }
         // A normal branch push automatically updates the existing review; no
         // metadata mutation can reopen it or toggle its Draft status.
-        linked = await provider.findDraftReview(token, repo, thread.branchName, linked.number)
+        linked = await provider.findDraftReview(token, repo, thread.branchName, targetBranch, linked.number)
         assertDraft(linked)
         if (!linked || linked.headSha !== commitSha)
           throw conflict('Draft review has not yet confirmed the pushed revision; retry to reconcile.')

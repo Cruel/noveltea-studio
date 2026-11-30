@@ -1,5 +1,5 @@
 // Metadata only: this is a handoff for verified import, not a validation result.
-export type StoryImportSelection = { repositoryId: string; commit: string; storySubdir: string }
+export type StoryImportSelection = { repositoryId: string; commit: string; branch: string; storySubdir: string }
 export type StoryCandidate = { path: string; selection: StoryImportSelection | null }
 export type StoryDiscovery = {
   status: 'complete' | 'incomplete' | 'denied' | 'rate-limited' | 'unavailable' | 'stale'
@@ -31,9 +31,9 @@ export function candidateRoot(path: unknown, mode: unknown, type: unknown): stri
   if (!file.endsWith('.md') || file.length <= 3 || !recordDirectories.has(parts.pop() ?? '')) return
   return parts.join('/')
 }
-export function importSelection(repositoryId: string, commit: string, path: string): StoryImportSelection | null {
+export function importSelection(repositoryId: string, commit: string, branch: string, path: string): StoryImportSelection | null {
   if (!safeTreePath(path) || path.length > 1024 || path.split('/').some(p => p.startsWith('.') || /[,=]/.test(p))) return null
-  return { repositoryId, commit, storySubdir: path }
+  return { repositoryId, commit, branch, storySubdir: path }
 }
 
 export function discoveryFailure(status: number): StoryDiscovery {

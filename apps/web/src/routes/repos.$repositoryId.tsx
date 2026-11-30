@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { z } from 'zod'
 import { getAuthStatus } from '../lib/auth.functions'
-import { getRepositoryDetails, rebindRepository, changeCatalogLifecycle } from '../lib/studio.functions'
+import { getRepositoryDetails, importStory, rebindRepository, changeCatalogLifecycle } from '../lib/studio.functions'
 import { StudioShell } from '../components/studio-shell'
 import { repositoryName } from '../components/repository-catalog'
 import { RepositoryDirectoryBrowser } from '../components/repository-directory-browser'
@@ -11,6 +11,7 @@ import { RepositoryStoryList } from '../components/repository-story-list'
 import { PanelSkeleton } from '../components/ui/panel-skeleton'
 import { DeleteThreadDialog } from '../components/delete-thread-dialog'
 import { Button } from '../components/ui/button'
+import type { StoryImportSelection } from '../lib/story-discovery'
 
 export const Route = createFileRoute('/repos/$repositoryId')({
   beforeLoad: async ({ location }) => {
@@ -48,7 +49,19 @@ function RepositoryDetails() {
     mutationFn: (expectedCommit: string) => getRepositoryDetails({ data: { repositoryId, expectedCommit } }),
     onSuccess: result => client.setQueryData(['repository-detail', repositoryId, user.id], result),
   })
-  const busy = query.isFetching || continuation.isPending || mutation.isPending || lifecycle.isPending
+  const importing = useMutation({
+    mutationFn: async (selection: StoryImportSelection) => {
+      const result = await importStory({ data: selection })
+      if (!result.ok) throw new Error(result.error)
+      return result
+    },
+    onSuccess: async result => {
+      await Promise.all([client.invalidateQueries({ queryKey: ['repository-detail', repositoryId] }),
+        client.invalidateQueries({ queryKey: ['workspace'] }), client.invalidateQueries({ queryKey: ['dashboard'], refetchType: 'none' })])
+      if (!result.diagnostics.length) await navigate({ to: '/stories/$storyId', params: { storyId: result.id } })
+    },
+  })
+  const busy = query.isFetching || continuation.isPending || mutation.isPending || lifecycle.isPending || importing.isPending
   return <StudioShell user={user} authMode={authMode}><main className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6"><div className="mx-auto grid max-w-3xl gap-4">
     <Link to="/repos" className="text-sm text-primary">Back to repositories</Link>
     {query.isPending ? <PanelSkeleton label="Loading repository…" /> : !data || query.isError ? <p role="alert">Repository not found or inaccessible.</p> : <>
@@ -74,7 +87,15 @@ function RepositoryDetails() {
       <RepositoryStoryList stories={data.stories} discovery={data.discovery} busy={busy}
         onContinue={commit => continuation.mutate(commit)}
         onRefresh={() => void query.refetch()}
+        onImport={selection => importing.mutate(selection)}
         renderOpen={story => <Link to="/stories/$storyId" preload={false} params={{ storyId: story.id }} className="text-primary text-sm">Open</Link>} />
+      {importing.error && <p role="alert" className="text-destructive">{importing.error.message}</p>}
+      {importing.data && importing.data.diagnostics.length > 0 && <div className="grid gap-2" role="status">
+        <p>Story imported. Review native validation diagnostics and repair the Story in its Main Thread.</p>
+        <ul className="text-sm text-muted-foreground">{importing.data.diagnostics.map((d, i) =>
+          <li key={i} className="break-all">{d.path ? d.path + ': ' : ''}{d.message}</li>)}</ul>
+        <Link to="/stories/$storyId" params={{ storyId: importing.data.id }} className="text-primary">Open imported Story</Link>
+      </div>}
       {data.discovery?.commit && <RepositoryDirectoryBrowser key={data.discovery.commit + ':' + data.repository.connectionId + ':' + data.repository.updatedAt} repositoryId={repositoryId} ownerId={user.id} commit={data.discovery.commit} />}
       {continuation.error && <p role="alert">Unable to continue discovery. Refresh and retry.</p>}
     </>}

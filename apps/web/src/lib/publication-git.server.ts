@@ -18,6 +18,7 @@ const exec = promisify(execFile)
 export const commitShaSchema = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/)
 const sha = commitShaSchema
 const diagnostic = z.object({ code: z.string(), message: z.string(), severity: z.string(), path: z.string().optional() })
+export type ImportDiagnostic = z.infer<typeof diagnostic>
 const decision = z.object({ statement: z.string(), origin: z.enum(['user', 'agent']), authority: z.enum(['user-protected', 'delegated']) })
 const finding = z.object({
   decisionId: z.string(), category: z.string(), message: z.string(), baselineSha: sha,
@@ -110,6 +111,19 @@ async function withCommittedStory<T>(revision: PublicationRevision, head: string
   } finally { await rm(snapshot, { recursive: true, force: true }) }
 }
 
+export async function validateImportedStory(revision: PublicationRevision, head: string): Promise<ImportDiagnostic[]> {
+  await assertClean(revision, head)
+  try {
+    const result = await withCommittedStory(revision, head, storyRoot =>
+      runNovelteaNarrative({ subcommand: 'validate', args: ['--summary'] }, { storyRoot, maxOutputBytes: 16 * 1024 * 1024 }))
+    if (!result.truncated) {
+      const report = reportSchema.omit({ summary: true }).parse(JSON.parse(result.stdout))
+      if (report.exitCode === result.exitCode && report.success === (result.exitCode === 0)) return report.diagnostics
+    }
+  } catch { /* Never silently claim that native validation completed. */ }
+  throw authError(409, 'Native Story validation could not complete. Check the installed NovelTea CLI and retry import.')
+}
+
 export async function preflightRevision(revision: PublicationRevision, commitSha: string): Promise<Pick<PublicationPreview, 'diagnostics' | 'protection' | 'protectedFindings' | 'blockers'>> {
   await assertClean(revision, commitSha)
   const blockers: string[] = []
@@ -144,14 +158,19 @@ export async function preflightRevision(revision: PublicationRevision, commitSha
   return { diagnostics, protection: checked ? 'checked' : 'unverified', protectedFindings, blockers }
 }
 
-async function remoteHead(revision: PublicationRevision, credentials: PublicationCredentials) {
-  const ref = 'refs/heads/' + revision.remoteBranch
+async function remoteHead(revision: PublicationRevision, credentials: PublicationCredentials, branch = revision.remoteBranch) {
+  const ref = 'refs/heads/' + branch
   const result = await remoteGit(revision.worktreePath, credentials.provider, credentials.token,
     'ls-remote', '--heads', '--', credentials.cloneURL, ref)
   if (!result) return null
   const [head, remoteRef, ...extra] = result.split(/\s+/)
   if (remoteRef !== ref || extra.length || !sha.safeParse(head).success) throw conflict('Remote branch identity could not be verified.')
   return head!
+}
+
+export async function verifyPublicationTarget(revision: PublicationRevision, credentials: PublicationCredentials, targetBranch: string) {
+  if (!await remoteHead(revision, credentials, targetBranch))
+    throw conflict('Pinned Publication target branch no longer exists. Resolve it explicitly on the Git host; Studio will not retarget this Thread.')
 }
 
 export async function verifyRemoteBranch(revision: PublicationRevision, credentials: PublicationCredentials, head: string) {

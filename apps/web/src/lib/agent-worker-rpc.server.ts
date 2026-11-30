@@ -41,7 +41,7 @@ const remoteAccess = (providerFor: typeof defaultGitProvider) => z.strictObject(
 }, 'Invalid remote access URL')
 const story = z.discriminatedUnion('sourceKind', [
   z.strictObject({ sourceKind: z.literal('managed'), title, repositoryId: z.string().uuid().optional(), storySubdir: z.string().max(1024).optional() }),
-  z.strictObject({ sourceKind: z.enum(['github', 'gitlab']), title, remoteRepoId: z.string().regex(/^\d+$/), repositoryId: z.string().uuid().optional(), connectionId: z.string().min(1).max(200).optional(), storySubdir: z.string().max(1024) }),
+  z.strictObject({ sourceKind: z.enum(['github', 'gitlab']), title, remoteRepoId: z.string().regex(/^\d+$/), repositoryId: z.string().uuid().optional(), connectionId: z.string().min(1).max(200).optional(), storySubdir: z.string().max(1024), importPin: z.strictObject({ commit: commitShaSchema, branch: z.string().min(1).max(1024) }).optional() }),
 ])
 const envelope = z.strictObject({ ownerId: owner, args: z.array(z.unknown()).max(5) })
 const key = (ownerId: string, threadId: string) => ({ ownerId, threadId })

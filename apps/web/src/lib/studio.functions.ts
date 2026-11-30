@@ -4,7 +4,7 @@ import { getRequest, setResponseStatus } from '@tanstack/react-start/server'
 import { NoResultError } from 'kysely'
 import { authError, StudioClientError } from './session.server'
 import { readAuthorizedStoryGraph, studioContext } from './studio.server'
-import { gitObjectId, discoveryFailure, type StoryDiscovery } from './story-discovery'
+import { gitObjectId, discoveryFailure, importSelection, type StoryDiscovery } from './story-discovery'
 import { RepositoryCatalog } from './repository-catalog.server'
 import { ownerSettingsSchema, threadSettingsSchema } from './settings'
 
@@ -125,7 +125,7 @@ export const createStory = createServerFn({ method: 'POST' }).middleware([ownerB
     const r = await store.getRepository(user.id, data.repositoryId)
     if (!r || r.archivedAt || (r.sourceKind === 'local' && config.mode !== 'local')) throw authError(404, 'Active Repository not found.')
     if (r.sourceKind === 'remote' && r.connectionId && r.remoteRepoId && (r.provider === 'github' || r.provider === 'gitlab'))
-      input = { repositoryId: r.id, sourceKind: r.provider, remoteRepoId: r.remoteRepoId, connectionId: r.connectionId, title: data.title, storySubdir: data.storySubdir }
+      throw authError(409, 'To import an existing remote Story, open its Repository and select Import at a verified revision.')
     else if (r.sourceKind === 'managed')
       input = { sourceKind: 'managed', repositoryId: r.id, title: data.title, storySubdir: data.storySubdir }
     else if (r.sourceKind === 'local' && r.localRepoPath)
@@ -135,6 +135,35 @@ export const createStory = createServerFn({ method: 'POST' }).middleware([ownerB
   const story = await repos.createStory(user.id, input)
   return { id: story.id }
 })
+
+export const importStory = createServerFn({ method: 'POST' }).middleware([ownerBoundary])
+  .validator(z.strictObject({ repositoryId: id, commit: z.string().regex(gitObjectId), branch: z.string().min(1).max(1024), storySubdir: z.string().max(1024) }))
+  .handler(async ({ data }) => {
+    const { user, repos, store, config } = await studioContext()
+    try {
+      const selection = importSelection(data.repositoryId, data.commit, data.branch, data.storySubdir)
+      if (!selection) throw authError(400, 'Select a supported Story directory.')
+      const r = await store.getRepository(user.id, data.repositoryId)
+      if (!r || r.archivedAt || r.sourceKind !== 'remote' || config.mode !== 'oauth')
+        throw authError(404, 'Active remote Repository not found.')
+      const existing = (await store.repositoryStories(user.id, r.id)).find(s => s.storySubdir === data.storySubdir)
+      if (existing) return { ok: true as const, id: existing.id, diagnostics: [] }
+      if (!r.connectionId || !r.remoteRepoId || (r.provider !== 'github' && r.provider !== 'gitlab'))
+        throw authError(409, 'Check the bound Git connection before importing.')
+      const story = await repos.createStory(user.id, {
+        repositoryId: r.id, sourceKind: r.provider, remoteRepoId: r.remoteRepoId, connectionId: r.connectionId,
+        title: data.storySubdir.split('/').at(-1)!.slice(0, 200).trim() || 'Imported Story',
+        storySubdir: data.storySubdir, importPin: { commit: data.commit, branch: data.branch },
+      })
+      return { ok: true as const, id: story.id, diagnostics: story.importDiagnostics ?? [] }
+    } catch (error) {
+      // Only the service's deliberately public errors cross this boundary.
+      const body = error instanceof Response ? await error.json().catch(() => null) : null
+      const message = error instanceof StudioClientError ? error.message : typeof body?.error === 'string' ? body.error
+        : 'Story import could not be verified. Refresh discovery and check the Git connection or workspace storage before retrying.'
+      return { ok: false as const, error: message }
+    }
+  })
 
 export const createThread = createServerFn({ method: 'POST' }).middleware([ownerBoundary]).validator(z.object({ storyId: id, title })).handler(async ({ data }) => {
   const { user, repos } = await studioContext()
