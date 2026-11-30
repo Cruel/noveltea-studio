@@ -308,7 +308,7 @@ export class GitConnectionService {
     await this.db.withWriteTransaction([...guards(ownerId, connectionId), { kind: 'repository', ownerId, id: repositoryId }], async tx => {
       const current = await this.row(ownerId, connectionId, tx)
       if (current.state !== 'connected' || current.revision !== access.revision) throw reconnect()
-      const changed = await tx.updateTable('repositories').set({ connectionId, bindingState: 'bound', updatedAt: timestamp() })
+      const changed = await tx.updateTable('repositories').set({ connectionId, bindingState: 'bound', remoteFullName: remote.fullName, defaultBranch: remote.defaultBranch || null, updatedAt: timestamp() })
         .where('ownerId', '=', ownerId).where('id', '=', repositoryId).where('provider', '=', candidate.provider)
         .where('remoteRepoId', '=', remote.id).where('connectionId', repository.connectionId === null ? 'is' : '=', repository.connectionId)
         .executeTakeFirst()

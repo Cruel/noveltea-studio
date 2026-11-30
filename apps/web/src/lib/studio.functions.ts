@@ -4,6 +4,7 @@ import { getRequest, setResponseStatus } from '@tanstack/react-start/server'
 import { NoResultError } from 'kysely'
 import { authError, StudioClientError } from './session.server'
 import { readAuthorizedStoryGraph, studioContext } from './studio.server'
+import { RepositoryCatalog } from './repository-catalog.server'
 import { ownerSettingsSchema, threadSettingsSchema } from './settings'
 
 export const ownerBoundary = createMiddleware({ type: 'function' }).server(async ({ next }) => {
@@ -20,25 +21,61 @@ function requestSignal() {
 }
 const id = z.string().uuid()
 const title = z.string().trim().min(1).max(200)
-export const storyInput = z.discriminatedUnion('sourceKind', [
-  z.object({ sourceKind: z.literal('managed'), title }),
-  z.object({ sourceKind: z.literal('local'), title, repoPath: z.string().min(1), storySubdir: z.string().optional() }),
-  z.object({ sourceKind: z.enum(['github', 'gitlab']), title, remoteRepoId: z.string().regex(/^\d+$/), connectionId: z.string().min(1).max(200), storySubdir: z.string().max(1024) }),
+export const storyInput = z.union([
+  z.strictObject({ sourceKind: z.literal('managed'), title }),
+  z.strictObject({ repositoryId: id, title, storySubdir: z.string().max(1024) }),
 ])
 
 export const getWorkspace = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).handler(async () => {
-  const { user, store, config, gitAuthorization } = await studioContext()
+  const { user, store, config } = await studioContext()
   const catalog = await store.navigation.catalog(user.id, config.mode === 'local')
-  const gitConnections = (await gitAuthorization?.connections.list(user.id) ?? []).filter(c => c.state === 'connected')
-  const gitHosts = [...new Set(gitConnections.map(c => c.provider))]
-  return { gitHosts, gitConnections, authMode: config.mode, ...catalog }
+  return { authMode: config.mode, ...catalog, repositories: await store.listRepositories(user.id, config.mode === 'local') }
 })
 
-export const getRemoteRepositories = createServerFn({ method: 'GET' }).middleware([ownerBoundary])
-  .validator(z.object({ provider: z.enum(['github', 'gitlab']), connectionId: z.string().min(1).max(200) })).handler(async ({ data }) => {
-    const { user, hosting } = await studioContext()
-    return hosting.list(user.id, data.provider, data.connectionId)
+export const getRepositoryCatalog = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).handler(async () => {
+  const { user, store, config } = await studioContext()
+  return store.listRepositories(user.id, config.mode === 'local')
+})
+export const discoverRepositories = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).handler(async () => {
+  const { user, store, hosting, gitAuthorization, config } = await studioContext()
+  const connections = await gitAuthorization?.connections.list(user.id) ?? []
+  const githubApps = connections.filter(c => c.provider === 'github' && c.state === 'connected').flatMap(c => {
+    const slug = c.authorizationSource === 'independent' ? process.env.GITHUB_GIT_APP_SLUG : process.env.GITHUB_APP_SLUG
+    return config.mode === 'oauth' && slug && /^[a-z0-9][a-z0-9-]{0,99}$/.test(slug)
+      ? [{ connectionId: c.id, label: c.displayIdentity ?? c.providerAccountId, url: 'https://github.com/apps/' + slug + '/installations/new' }] : []
   })
+  return { ...await new RepositoryCatalog(store, hosting).discover(user.id, connections), githubApps }
+
+})
+export const registerRepository = createServerFn({ method: 'POST' }).middleware([ownerBoundary]).validator(z.discriminatedUnion('sourceKind', [
+  z.strictObject({ sourceKind: z.literal('remote'), provider: z.enum(['github', 'gitlab']), remoteId: z.string().regex(/^\d+$/), connectionId: z.string().min(1).max(200) }),
+  z.strictObject({ sourceKind: z.literal('local'), path: z.string().min(1).max(4096) }),
+])).handler(async ({ data }) => {
+  const { user, store, hosting, config, repos } = await studioContext()
+  if (data.sourceKind === 'local') {
+    if (config.mode !== 'local' || !('registerLocalRepository' in repos)) throw authError(403, 'Local repositories are disabled.')
+    return repos.registerLocalRepository(user.id, data.path)
+  }
+  if (config.mode !== 'oauth') throw authError(403, 'Remote Git authorization is unavailable.')
+  return new RepositoryCatalog(store, hosting).register(user.id, data.provider, data.remoteId, data.connectionId)
+})
+export const getRepositoryDetails = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).validator(id).handler(async ({ data }) => {
+  const { user, store, hosting, config, gitAuthorization } = await studioContext()
+  const catalog = new RepositoryCatalog(store, hosting)
+  let repository = await catalog.get(user.id, data, config.mode === 'local')
+  let warning: string | null = null
+  if (repository.sourceKind === 'remote') {
+    try { repository = await catalog.refresh(user.id, data) }
+    catch { warning = 'Unable to verify remote access. Check the bound Git connection or retry. Retained Stories remain available.' }
+  }
+  return { repository, warning, stories: await store.repositoryStories(user.id, data),
+    connections: (await gitAuthorization?.connections.list(user.id) ?? []).filter(c => c.provider === repository.provider && c.state === 'connected') }
+})
+export const rebindRepository = createServerFn({ method: 'POST' }).middleware([ownerBoundary]).validator(z.object({ repositoryId: id, connectionId: z.string().min(1).max(200) })).handler(async ({ data }) => {
+  const { user, gitAuthorization } = await studioContext()
+  if (!gitAuthorization) throw authError(403, 'Git authorization unavailable.')
+  await gitAuthorization.rebind(user.id, data.repositoryId, data.connectionId)
+})
 
 export const getMessages = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).validator(id).handler(async ({ data }) => {
   const { user, turns } = await studioContext()
@@ -46,8 +83,21 @@ export const getMessages = createServerFn({ method: 'GET' }).middleware([ownerBo
 })
 
 export const createStory = createServerFn({ method: 'POST' }).middleware([ownerBoundary]).validator(storyInput).handler(async ({ data }) => {
-  const { user, repos } = await studioContext()
-  const story = await repos.createStory(user.id, data)
+  const { user, repos, store, config } = await studioContext()
+  let input: import('./story-repo.server').CreateStory
+  if ('sourceKind' in data) input = data
+  else {
+    const r = await store.getRepository(user.id, data.repositoryId)
+    if (!r || r.archivedAt || (r.sourceKind === 'local' && config.mode !== 'local')) throw authError(404, 'Active Repository not found.')
+    if (r.sourceKind === 'remote' && r.connectionId && r.remoteRepoId && (r.provider === 'github' || r.provider === 'gitlab'))
+      input = { repositoryId: r.id, sourceKind: r.provider, remoteRepoId: r.remoteRepoId, connectionId: r.connectionId, title: data.title, storySubdir: data.storySubdir }
+    else if (r.sourceKind === 'managed')
+      input = { sourceKind: 'managed', repositoryId: r.id, title: data.title, storySubdir: data.storySubdir }
+    else if (r.sourceKind === 'local' && r.localRepoPath)
+      input = { repositoryId: r.id, sourceKind: 'local', repoPath: r.localRepoPath, title: data.title, storySubdir: data.storySubdir }
+    else throw authError(409, 'This Repository cannot currently create a Story. Check its connection.')
+  }
+  const story = await repos.createStory(user.id, input)
   return { id: story.id }
 })
 

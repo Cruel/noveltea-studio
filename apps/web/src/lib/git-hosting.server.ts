@@ -21,15 +21,15 @@ export class GitHostAuthorizationError extends Response {
   }
 }
 function reconnect(kind: GitProvider) { return new GitHostAuthorizationError(kind) }
-type GitHubRepo = { id: number; full_name: string; default_branch: string; archived?: boolean; permissions?: { push?: boolean } }
+type GitHubRepo = { id: number; full_name: string; default_branch: string | null; archived?: boolean; permissions?: { push?: boolean } }
 type Installation = { id: number; suspended_at?: string; permissions?: { contents?: string; pull_requests?: string } }
-type GitLabRepo = { id: number; path_with_namespace: string; default_branch: string; archived?: boolean; empty_repo?: boolean;
+type GitLabRepo = { id: number; path_with_namespace: string; default_branch: string | null; archived?: boolean; empty_repo?: boolean;
   permissions?: { project_access?: { access_level?: number } | null; group_access?: { access_level?: number } | null } }
-function repository(id: number, fullName: string, defaultBranch: string): RemoteRepository | undefined {
+function repository(id: number, fullName: string, defaultBranch: string | null): RemoteRepository | undefined {
   if (!Number.isSafeInteger(id) || id <= 0 || typeof fullName !== 'string' ||
       !fullName.split('/').every(p => /^[A-Za-z0-9_.-]+$/.test(p) && p !== '.' && p !== '..') ||
-      !fullName.includes('/') || typeof defaultBranch !== 'string' || !defaultBranch || defaultBranch.startsWith('-')) return
-  return { id: String(id), fullName, defaultBranch }
+      !fullName.includes('/') || (defaultBranch !== null && (typeof defaultBranch !== 'string' || defaultBranch.startsWith('-') || /[\x00-\x20\x7f~^:?*\[\\]/.test(defaultBranch) || defaultBranch.includes('..') || defaultBranch.includes('@{') || defaultBranch.split('/').some(p => !p || p.startsWith('.') || p.endsWith('.lock'))))) return
+  return { id: String(id), fullName, defaultBranch: defaultBranch ?? '' }
 }
 async function request<T>(kind: GitProvider, base: string, token: string, path: string, body?: object): Promise<{ body: T; next: string | null }> {
   try {
@@ -125,10 +125,16 @@ export class GitHubHostingProvider implements GitHostingProvider {
     const all = new Map<string, RemoteRepository>()
     for (let page = 1; page <= 100; page++) {
       const { body } = await get<{ installations: Installation[]; total_count: number }>('/user/installations?per_page=100&page=' + page)
+      if (!Array.isArray(body.installations) || !Number.isSafeInteger(body.total_count) || body.total_count < 0 ||
+          (page * 100 < body.total_count && !body.installations.length))
+        throw authError(502, 'GitHub returned an incomplete installation listing.')
       for (const installation of body.installations) {
         if (installation.suspended_at || installation.permissions?.contents !== 'write' || installation.permissions?.pull_requests !== 'write' || !Number.isSafeInteger(installation.id)) continue
         for (let p = 1; p <= 100; p++) {
           const { body: repos } = await get<{ repositories: GitHubRepo[]; total_count: number }>('/user/installations/' + installation.id + '/repositories?per_page=100&page=' + p)
+          if (!Array.isArray(repos.repositories) || !Number.isSafeInteger(repos.total_count) || repos.total_count < 0 ||
+              (p * 100 < repos.total_count && !repos.repositories.length))
+            throw authError(502, 'GitHub returned an incomplete repository listing.')
           for (const raw of repos.repositories) {
             const repo = repository(raw.id, raw.full_name, raw.default_branch)
             if (repo && raw.permissions?.push && !raw.archived) all.set(repo.id, repo)
@@ -173,9 +179,9 @@ export class GitLabHostingProvider implements GitHostingProvider {
     try {
       const { body: raw } = await request<GitLabRepo>(this.kind, this.api, token, '/projects/' + id)
       const accessLevel = Math.max(raw.permissions?.project_access?.access_level ?? 0, raw.permissions?.group_access?.access_level ?? 0)
-      const hasWrite = raw.permissions ? accessLevel >= 30 : true
+      const hasWrite = accessLevel >= 30
       const repo = repository(raw.id, raw.path_with_namespace, raw.default_branch)
-      return repo && repo.id === id && hasWrite && !raw.archived && !raw.empty_repo ? repo : null
+      return repo && repo.id === id && hasWrite && !raw.archived ? repo : null
     } catch (error) {
       if (error instanceof Response && error.status === 404) return null
       throw error
@@ -186,9 +192,11 @@ export class GitLabHostingProvider implements GitHostingProvider {
     for (let page = 1; page <= 100; page++) {
       const { body, next } = await request<GitLabRepo[]>(this.kind, this.options.apiURL ?? 'https://gitlab.com/api/v4', token,
         '/projects?membership=true&min_access_level=30&simple=false&per_page=100&order_by=id&sort=asc&page=' + page)
+      if (!Array.isArray(body) || (next && (next !== String(page + 1) || !body.length)))
+        throw authError(502, 'GitLab returned an invalid repository page.')
       for (const raw of body) {
         const repo = repository(raw.id, raw.path_with_namespace, raw.default_branch)
-        if (repo && !raw.archived && !raw.empty_repo) all.set(repo.id, repo)
+        if (repo && !raw.archived && (!raw.permissions || Math.max(raw.permissions.project_access?.access_level ?? 0, raw.permissions.group_access?.access_level ?? 0) >= 30)) all.set(repo.id, repo)
       }
       if (!next && body.length < 100) return [...all.values()]
     }
@@ -237,7 +245,7 @@ export class GitHosting {
     const access = await this.accessResolved(ownerId, kind, connectionId)
     const repo = await this.verified(ownerId, access, () => access.provider.getRepository(access.token, id))
     if (!repo || repo.id !== id) throw authError(404, 'Repository is not accessible.')
-    return { repo, provider: access.provider, token: access.token }
+    return { repo, provider: access.provider, token: access.token, revision: access.revision }
   }
 }
 export function createGitHosting(config: AuthConfig, store: StudioStore, connections?: GitConnectionService) {
@@ -252,9 +260,12 @@ export function createGitHosting(config: AuthConfig, store: StudioStore, connect
 export type RemoteAccess = { ownerId: string; connectionId: string; kind: GitProvider; repo: RemoteRepository; cloneURL: string; token: string }
 export async function resolveRemoteAccess(hosting: GitHosting, store: StudioStore, ownerId: string, kind: GitProvider, id: string, binding?: string | null): Promise<RemoteAccess> {
   if (binding === null) throw reconnect(kind)
-  const connection = await store.gitConnection(ownerId, kind, binding)
+  const registered = await store.findRepository(ownerId, { sourceKind: kind, remoteRepoId: id })
+  if (registered && (!registered.connectionId || (binding !== undefined && registered.connectionId !== binding))) throw reconnect(kind)
+  const connection = await store.gitConnection(ownerId, kind, registered?.connectionId ?? binding)
   if (!connection) throw reconnect(kind)
-  const { repo, provider, token } = await hosting.select(ownerId, kind, id, connection.id)
+  const { repo, provider, token, revision } = await hosting.select(ownerId, kind, id, connection.id)
+  if (registered) await store.refreshRepository(ownerId, registered.id, connection.id, kind, repo, revision)
   return { ownerId, connectionId: connection.id, kind, repo, cloneURL: provider.cloneURL(repo), token }
 }
 export async function assertRemoteAccess(access: RemoteAccess, store: StudioStore, ownerId: string, kind: GitProvider, id: string, binding?: string | null) {

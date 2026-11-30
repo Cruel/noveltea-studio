@@ -1,4 +1,6 @@
 import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { StudioClientError } from '../lib/session.server'
 import { studioWorkspaceDir } from './options'
 import type { QueryExecutor, SharedDatabase, WriteGuard } from './kysely-connection'
 import type { StudioDb, Stories, Repositories, Threads, Users, ThreadMessages, ThreadSteering, Publications } from './studio-db'
@@ -78,6 +80,75 @@ export class StudioStore {
     return q.executeTakeFirst()
   }
 
+  listRepositories(ownerId: string, allowLocal: boolean) {
+    return this.db.read.selectFrom('repositories as r')
+      .leftJoin('gitConnections as c', join => join.onRef('c.id', '=', 'r.connectionId').onRef('c.ownerId', '=', 'r.ownerId'))
+      .selectAll('r').select(['c.state as connectionState', 'c.displayIdentity as displayIdentity'])
+      .where('r.ownerId', '=', ownerId).$if(!allowLocal, q => q.where('r.sourceKind', '!=', 'local'))
+      .orderBy('r.createdAt').orderBy('r.id').execute()
+  }
+
+  getRepository(ownerId: string, id: string) {
+    return this.db.read.selectFrom('repositories').selectAll().where('ownerId', '=', ownerId).where('id', '=', id).executeTakeFirst()
+  }
+
+  async registerRemote(ownerId: string, provider: 'github' | 'gitlab', connectionId: string, remote: { id: string; fullName: string; defaultBranch: string }, expectedRevision?: number) {
+    return this.db.withWriteTransaction([guard(ownerId, 'owner', ownerId), guard(ownerId, 'connection', connectionId)], async tx => {
+      const connection = await tx.selectFrom('gitConnections').selectAll().where('ownerId', '=', ownerId)
+        .where('provider', '=', provider).where('id', '=', connectionId).executeTakeFirst()
+      if (!connection || connection.state !== 'connected' || (expectedRevision !== undefined && connection.revision !== expectedRevision))
+        throw new StudioClientError(409, 'Git connection changed. Reauthorize or retry.')
+      const existing = await tx.selectFrom('repositories').selectAll().where('ownerId', '=', ownerId)
+        .where('provider', '=', provider).where('remoteRepoId', '=', remote.id).executeTakeFirst()
+      if (existing) {
+        if (existing.connectionId !== connectionId) throw new StudioClientError(409, 'Repository is already registered. Rebind it explicitly.')
+        if (existing.remoteFullName === remote.fullName && existing.defaultBranch === (remote.defaultBranch || null)) return existing
+        return tx.updateTable('repositories').set({ remoteFullName: remote.fullName, defaultBranch: remote.defaultBranch || null, updatedAt: now() })
+          .where('ownerId', '=', ownerId).where('id', '=', existing.id).returningAll().executeTakeFirstOrThrow()
+      }
+      const timestamp = now()
+      return tx.insertInto('repositories').values({ id: randomUUID(), ownerId, sourceKind: 'remote', provider,
+        remoteRepoId: remote.id, remoteFullName: remote.fullName, defaultBranch: remote.defaultBranch || null,
+        connectionId, bindingState: 'bound', localRepoPath: null, localCommonDir: null, archivedAt: null,
+        createdAt: timestamp, updatedAt: timestamp }).returningAll().executeTakeFirstOrThrow()
+    })
+  }
+
+  async registerLocal(ownerId: string, path: string, commonDir: string) {
+    return this.db.withWriteTransaction([guard(ownerId, 'owner', ownerId)], async tx => {
+      const existing = await tx.selectFrom('repositories').selectAll().where('ownerId', '=', ownerId)
+        .where('sourceKind', '=', 'local').where(eb => eb.or([eb('localRepoPath', '=', path), eb('localCommonDir', '=', commonDir)])).executeTakeFirst()
+      if (existing) {
+        if (existing.localRepoPath !== path || existing.localCommonDir !== commonDir) throw new StudioClientError(409, 'Local repository identity differs from its registered checkout.')
+        return existing
+      }
+      const timestamp = now()
+      return tx.insertInto('repositories').values({ id: randomUUID(), ownerId, sourceKind: 'local', provider: null,
+        remoteRepoId: null, remoteFullName: null, defaultBranch: null, connectionId: null, bindingState: null,
+        localRepoPath: path, localCommonDir: commonDir, archivedAt: null,
+        createdAt: timestamp, updatedAt: timestamp }).returningAll().executeTakeFirstOrThrow()
+    })
+  }
+
+  async refreshRepository(ownerId: string, repositoryId: string, connectionId: string, provider: 'github' | 'gitlab',
+    remote: { id: string; fullName: string; defaultBranch: string }, expectedRevision?: number) {
+    return this.db.withWriteTransaction([guard(ownerId, 'owner', ownerId), guard(ownerId, 'connection', connectionId), guard(ownerId, 'repository', repositoryId)], async tx => {
+      const connection = await tx.selectFrom('gitConnections').select(['state', 'revision']).where('ownerId', '=', ownerId)
+        .where('provider', '=', provider).where('id', '=', connectionId).executeTakeFirst()
+      if (!connection || connection.state !== 'connected' || (expectedRevision !== undefined && connection.revision !== expectedRevision))
+        throw new StudioClientError(409, 'Git connection changed. Reauthorize or retry.')
+      const current = await tx.selectFrom('repositories').selectAll().where('ownerId', '=', ownerId).where('id', '=', repositoryId)
+        .where('provider', '=', provider).where('connectionId', '=', connectionId).where('remoteRepoId', '=', remote.id).executeTakeFirst()
+      if (!current) throw new StudioClientError(409, 'Repository binding changed. Retry.')
+      if (current.remoteFullName === remote.fullName && current.defaultBranch === (remote.defaultBranch || null)) return current
+      const result = await tx.updateTable('repositories').set({ remoteFullName: remote.fullName, defaultBranch: remote.defaultBranch || null, updatedAt: now() })
+        .where('ownerId', '=', ownerId).where('id', '=', repositoryId).where('provider', '=', provider)
+        .where('connectionId', '=', connectionId).where('remoteRepoId', '=', remote.id).returningAll().executeTakeFirst()
+      if (!result) throw new StudioClientError(409, 'Repository binding changed. Retry.')
+      return result
+    })
+  }
+
   async repositoryStories(ownerId: string, repositoryId: string) {
     return this.db.read.selectFrom('stories').selectAll().where('ownerId', '=', ownerId).where('repositoryId', '=', repositoryId).execute()
   }
@@ -97,7 +168,7 @@ export class StudioStore {
           createdAt: timestamp, updatedAt: timestamp, archivedAt: null,
         }).execute()
       } else if (repository.archivedAt || repository.sourceKind !== (remote ? 'remote' : input.sourceKind) ||
-          (remote && (repository.provider !== input.sourceKind || repository.remoteRepoId !== input.remoteRepoId)) ||
+          (remote && (repository.provider !== input.sourceKind || repository.remoteRepoId !== input.remoteRepoId || repository.connectionId !== (input.connectionId ?? null))) ||
           (input.sourceKind === 'local' && (repository.localRepoPath !== input.repoPath || repository.localCommonDir !== input.localCommonDir))) {
         throw new Error('Repository identity mismatch')
       }

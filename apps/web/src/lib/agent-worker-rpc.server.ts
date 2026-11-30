@@ -33,15 +33,15 @@ const checkpoint = z.string().min(1).max(256)
 const remoteAccess = (providerFor: typeof defaultGitProvider) => z.strictObject({
   ownerId: owner, connectionId: z.string().min(1).max(256),
   kind: z.enum(['github', 'gitlab']),
-  repo: z.strictObject({ id: z.string().regex(/^\d+$/), fullName: z.string().min(1).max(1024), defaultBranch: z.string().min(1).max(1024) }),
+  repo: z.strictObject({ id: z.string().regex(/^\d+$/), fullName: z.string().min(1).max(1024), defaultBranch: z.string().max(1024) }),
   cloneURL: z.string().url(), token: z.string().min(1).max(16384),
 }).refine(value => {
   const provider = providerFor(value.kind)
   try { return value.cloneURL === provider.cloneURL(value.repo) } catch { return false }
 }, 'Invalid remote access URL')
 const story = z.discriminatedUnion('sourceKind', [
-  z.strictObject({ sourceKind: z.literal('managed'), title }),
-  z.strictObject({ sourceKind: z.enum(['github', 'gitlab']), title, remoteRepoId: z.string().regex(/^\d+$/), connectionId: z.string().min(1).max(200).optional(), storySubdir: z.string().max(1024) }),
+  z.strictObject({ sourceKind: z.literal('managed'), title, repositoryId: z.string().uuid().optional(), storySubdir: z.string().max(1024).optional() }),
+  z.strictObject({ sourceKind: z.enum(['github', 'gitlab']), title, remoteRepoId: z.string().regex(/^\d+$/), repositoryId: z.string().uuid().optional(), connectionId: z.string().min(1).max(200).optional(), storySubdir: z.string().max(1024) }),
 ])
 const envelope = z.strictObject({ ownerId: owner, args: z.array(z.unknown()).max(5) })
 const key = (ownerId: string, threadId: string) => ({ ownerId, threadId })

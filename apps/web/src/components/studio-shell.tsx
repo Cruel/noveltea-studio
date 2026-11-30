@@ -44,6 +44,7 @@ export function StudioShell({ user, authMode, children }: {
       <Link to="/" className="flex min-w-0 items-center gap-2 rounded-sm font-semibold no-underline text-foreground" aria-label="NovelTea Studio home">
         <BookOpen className="size-5 shrink-0" aria-hidden="true" /><span className="truncate">NovelTea Studio</span>
       </Link>
+      <Link to="/repos" className="ml-auto text-sm text-muted-foreground hover:text-foreground">Repositories</Link>
       <DropdownMenu>
         <DropdownMenuTrigger aria-label="Account" disabled={signingOut}
           className="shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background">

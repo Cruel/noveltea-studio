@@ -39,8 +39,8 @@ export class PublicationService {
           this.store, key.ownerId, story.sourceKind, story.remoteRepoId, story.connectionId)
         const { repo, token } = authorized
         const provider = access ? this.remoteProvider(authorized.kind) : (await this.hosting.access(key.ownerId, authorized.kind, authorized.connectionId)).provider
-        if (repo.fullName !== story.remoteFullName || repo.defaultBranch !== thread.publicationTargetBranch)
-          throw conflict('Repository identity or default branch changed. Reconnect the Story.')
+        if (repo.defaultBranch !== thread.publicationTargetBranch)
+          throw conflict('Repository default branch changed. Resolve the pinned Publication target before publishing.')
         const credentials = { provider: provider.kind, cloneURL: authorized.cloneURL, token }
         const prior = await this.store.getPublication(key.ownerId, key.threadId)
         if (prior && (prior.provider !== provider.kind || prior.remoteBranch !== thread.branchName || prior.targetBranch !== repo.defaultBranch ||

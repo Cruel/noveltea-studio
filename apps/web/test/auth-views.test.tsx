@@ -40,13 +40,15 @@ test('separate login and Git views render exact identities and protect the final
   assert.match(git, /Authorize independently/)
 })
 
-test('OAuth return target permits only canonical internal Story and Thread paths', async () => {
+test('OAuth return target permits only canonical internal workspace paths', async () => {
   const { workspaceReturnPath } = await import('../src/lib/workspace-path')
   const story = '10ec2fce-6bda-4df4-a35c-836c7ef311a9'
   const thread = '346d1b89-0674-4395-8bf1-01ba5cbd8a62'
   assert.equal(workspaceReturnPath('/stories/' + story), '/stories/' + story)
   assert.equal(workspaceReturnPath('/stories/' + story + '/' + thread), '/stories/' + story + '/' + thread)
-  for (const target of ['//attacker.example', 'https://attacker.example', '/stories/../../login',
+  assert.equal(workspaceReturnPath('/repos/add'), '/repos/add')
+  assert.equal(workspaceReturnPath('/repos/' + story), '/repos/' + story)
+  for (const target of ['/repos/../login', '/repos/add?redirect=https://attacker.example', '//attacker.example', 'https://attacker.example', '/stories/../../login',
     '/stories/' + story + '?redirect=https://attacker.example', '/stories/' + story + '/%2F%2Fattacker.example', '/stories/' + story + '/' + thread + '/extra']) {
     assert.equal(workspaceReturnPath(target), '/')
   }
