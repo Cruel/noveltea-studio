@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
+import { piSessionPathSegment } from '@noveltea/engine'
 import type { Kysely } from 'kysely'
 import type { CatalogPlan } from '../migrations/catalog-plan'
 import type { ThreadRootMapping } from './checkpoints'
@@ -12,8 +13,8 @@ const object = (v: unknown): Dict => {
   return v as Dict
 }
 const segment = (v: unknown) => {
-  if (typeof v !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(v)) fail('unsafe retained identity')
-  return v
+  if (typeof v !== 'string' || !v) fail('invalid retained identity')
+  return piSessionPathSegment(v)
 }
 export function retainedHistory(catalog: CatalogPlan, data: string) {
   const paths = new Map(catalog.evidence.threads.map(t => [t.id, t.sourceWorktreePath]))
@@ -37,7 +38,9 @@ export function retainedHistory(catalog: CatalogPlan, data: string) {
   }
   function session(root: ThreadRootMapping, id: unknown) {
     if (id == null) return []
-    const path = join(data, 'pi-sessions', segment(root.ownerId), segment(root.threadId), segment(id))
+    return transcriptsAt(join(data, 'pi-sessions', segment(root.ownerId), segment(root.threadId), segment(id)))
+  }
+  function transcriptsAt(path: string) {
     const known = sessions.get(path)
     if (known) return known
     if (!existsSync(path) || realpathSync(path) !== path || !lstatSync(path).isDirectory()) fail('missing retained Pi session')
@@ -72,6 +75,16 @@ export function retainedHistory(catalog: CatalogPlan, data: string) {
       for (const p of await db.selectFrom('publications').select(['threadId','headSha']).execute()) commit(p.threadId, p.headSha)
     },
     observe(root: ThreadRootMapping, channel: string, value: unknown) {
+      if (channel === '__retained_state__') {
+        const state = object(value)
+        if (state.plannerSessionId && state.plannerContext) {
+          const c = object(state.plannerContext)
+          const entries = session(root, state.plannerSessionId)
+          if (!entries.some(transcript => transcript.some(e => e.type === 'custom' && e.customType === 'noveltea-planner-boundary' && e.data === c.boundaryId)))
+            fail('planner boundary does not belong to retained logical session')
+        }
+        return
+      }
       if (['commitSha','turnBaseSha','draftSha','approvedProtectedDraftSha','approvedFoundationDraftSha'].includes(channel)) commit(root.threadId, value)
       else if (['branchRef','rescueRef'].includes(channel)) ref(root.threadId, value)
       else if (channel === 'draftRefs') {
@@ -87,7 +100,7 @@ export function retainedHistory(catalog: CatalogPlan, data: string) {
         const found = readdirSync(base).some(id => {
           const directory = join(base, id)
           if (!lstatSync(directory).isDirectory() || !/^[a-zA-Z0-9_-]+$/.test(id)) return false
-          return session(root, id).some(entries => entries.some(e => e.type === 'custom' && e.customType === 'noveltea-planner-boundary' && e.data === anchor))
+          return transcriptsAt(directory).some(entries => entries.some(e => e.type === 'custom' && e.customType === 'noveltea-planner-boundary' && e.data === anchor))
         })
         if (!found) fail('missing retained planner boundary')
       } else if (channel === 'reviewerSessionIds' && value != null) {

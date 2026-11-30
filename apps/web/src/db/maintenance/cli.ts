@@ -50,9 +50,9 @@ async function main() {
   if (await hashMaintenanceFile(design) !== '8a1f3bc15732c2b9d51e29795a7438a00022dd51876f1f436f994dca42c73414')
     throw new Error('Maintenance design does not match maintainer-approved revision')
   if (config.deployment.kind === 'compose') {
-    if (paths.data !== '/data' || paths.workspace !== '/cache' || paths.journalPath !== '/maintenance/journal.json' ||
+    if (config.deployment.namespace !== process.env.NT_MAINTENANCE_NAMESPACE || paths.data !== '/data' || paths.workspace !== '/cache' || paths.journalPath !== '/maintenance/journal.json' ||
       config.deployment.lifecycleLock !== '/run/noveltea/controller.lock') throw new Error('Compose cutover requires canonical deployment mounts')
-  } else if (paths.journalPath !== join(paths.data, 'migrations', 'journal.json')) throw new Error('Local cutover requires canonical journal path')
+  } else if (process.env.NT_INIT_MANAGED === '1' || paths.journalPath !== join(paths.data, 'migrations', 'journal.json')) throw new Error('Local cutover requires canonical journal path')
   mkdirSync(dirname(paths.journalPath), { recursive: true, mode: 0o750 })
   for (const dir of [paths.dataStage, paths.gitStage, paths.backup]) {
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 })

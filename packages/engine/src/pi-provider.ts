@@ -77,7 +77,7 @@ export function parseModelSpec(
   return { provider: defaultProvider, modelId: raw };
 }
 
-function safePathSegment(value: string): string {
+export function piSessionPathSegment(value: string): string {
   const clean = value.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48) || "default";
   const hash = createHash("sha256").update(value).digest("hex").slice(0, 12);
   return `${clean}-${hash}`;
@@ -344,8 +344,8 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
 
       const threadSessionDir = join(
         sessionsBaseDir,
-        safePathSegment(request.ownerId),
-        safePathSegment(request.threadId),
+        piSessionPathSegment(request.ownerId),
+        piSessionPathSegment(request.threadId),
       );
       await mkdir(threadSessionDir, { recursive: true });
 
@@ -353,7 +353,7 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
         ?? await buildRoleSystemAddendum(request.role, request.skills);
       const fingerprint = createHash("sha256").update(systemAddendum).digest("hex");
       const fingerprintType = "noveltea-skill-fingerprint";
-      const logicalSessionDir = join(threadSessionDir, safePathSegment(request.sessionId));
+      const logicalSessionDir = join(threadSessionDir, piSessionPathSegment(request.sessionId));
       await mkdir(logicalSessionDir, { recursive: true });
       const activeFiles = (await readdir(logicalSessionDir)).filter(name => name.endsWith(".jsonl"));
       if (activeFiles.length > 1) throw new Error("Multiple active Pi transcripts for one logical session.");

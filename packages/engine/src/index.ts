@@ -71,6 +71,7 @@ export type { DraftDiagnostic, MilestoneReadiness, ProtectedDecisionFinding, Val
 export { createMixedRoleConfigs, type PiRole, type PiRoleConfig, type PiRoleConfigs, type RoleScope, type RoleProfiles, type PiRunRequest, type PiRunResult, type PiRuntimeProvider } from "./pi-runtime.js";
 export {
   createPiRuntimeProvider,
+  piSessionPathSegment,
   isOwnerPiAuth,
   parseModelSpec,
   type PiRuntimeProviderOptions,

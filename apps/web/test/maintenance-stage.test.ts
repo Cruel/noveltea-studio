@@ -1,4 +1,5 @@
 import { test } from 'node:test'
+import { piSessionPathSegment } from '@noveltea/engine'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rm, writeFile, readFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
@@ -56,10 +57,16 @@ for (const local of [false, true]) for (const interruption of [null, 'SQL_ACTIVE
         threads: [{ id: 'thread', sourceWorktreePath: worktree, worktreePath: final, verifiedTarget: null }], selectedAccounts: [],
       } })
     } finally { await connection.shared.close() }
+    const transcriptDir = join(data, 'pi-sessions', ...['owner', 'thread', 'planner-session'].map(piSessionPathSegment))
+    const transcript = join(transcriptDir, 'session.jsonl')
+    const transcriptBytes = JSON.stringify({ type: 'session', version: 3, id: 'session', cwd: join(transcriptDir, '..') }) + '\n' +
+      JSON.stringify({ type: 'custom', id: 'anchor', parentId: null, customType: 'noveltea-planner-boundary', data: 'boundary' }) + '\n'
+    await mkdir(transcriptDir, { recursive: true })
+    await writeFile(transcript, transcriptBytes)
     const checkpoint = new Database(join(data, 'checkpoints.sqlite'))
     const saver = new SqliteSaver(checkpoint)
     const config = await saver.put({ configurable: { thread_id: JSON.stringify(['owner', 'thread']), checkpoint_ns: '' } },
-      { v: 4, id: 'checkpoint', ts: now, channel_values: { storyRoot: worktree, objective: worktree, commitSha: sha }, channel_versions: { storyRoot: 1 }, versions_seen: {} },
+      { v: 4, id: 'checkpoint', ts: now, channel_values: { storyRoot: worktree, objective: worktree, commitSha: sha, plannerSessionId: 'planner-session', plannerContext: { boundaryId: 'boundary', commitSha: sha, draftSha: null } }, channel_versions: { storyRoot: 1 }, versions_seen: {} },
       { source: 'input', step: 0, parents: {} })
     checkpoint.close()
     const inventory = inventoryOwnedStorage(catalog, { data, workspace, stage: gitStage })
@@ -92,6 +99,7 @@ for (const local of [false, true]) for (const interruption of [null, 'SQL_ACTIVE
       run('restore')
       assert.equal((await readMaintenanceJournal(journalPath)).phase, 'RESTORED_LEGACY')
       assert.equal(git(worktree, 'rev-parse', 'HEAD'), sha)
+      assert.equal(await readFile(transcript, 'utf8'), transcriptBytes)
       return
     }
     const planSha256 = await writeMaintenanceEvidence(manifestPath, manifest, 0o600)
@@ -145,5 +153,6 @@ for (const local of [false, true]) for (const interruption of [null, 'SQL_ACTIVE
       finally { active.db.close() }
     }
 
+    assert.equal(await readFile(transcript, 'utf8'), transcriptBytes)
   } finally { await rm(root, { recursive: true, force: true }) }
 })

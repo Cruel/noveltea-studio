@@ -66,6 +66,7 @@ function transformer(roots: readonly ThreadRootMapping[], observe?: RetainedObse
       if (!record(value)) fail('malformed machine state')
       if (own(value, 'ownerId') && value.ownerId !== root!.ownerId) fail('machine state owner mismatch')
       if (own(value, 'threadId') && value.threadId !== root!.threadId) fail('machine state Thread mismatch')
+      observe?.(root!, '__retained_state__', value)
       return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, channel(k, v)]))
     }
     function send(value: unknown): unknown {

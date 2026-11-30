@@ -161,6 +161,7 @@ services:
       target: maintenance
     environment:
       NT_INIT_MANAGED: "1"
+      NT_MAINTENANCE_NAMESPACE: ${COMPOSE_PROJECT_NAME}
       NT_PI_CREDENTIAL_KEY: ${NT_PI_CREDENTIAL_KEY:?Set NT_PI_CREDENTIAL_KEY}
       DOCKER_HOST: unix:///run/docker.sock
     volumes:
