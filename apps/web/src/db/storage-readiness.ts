@@ -9,7 +9,7 @@ import { assertCheckpointerReady } from '../lib/checkpointer.server'
 
 type Receipt = StorageGeneration & { singleton: number }
 type Downstream = () => Promise<StorageGeneration>
-async function assertCheckpointGeneration(options: DatabaseOptions, data: string, expected: StorageGeneration) {
+export async function assertCheckpointGeneration(options: DatabaseOptions, data: string, expected: StorageGeneration) {
   await assertCheckpointerReady(options, data)
   const query = 'select singleton, generation_id as "generationId", manifest_sha256 as "manifestSha256", schema_version as "schemaVersion" from '
   let rows: Receipt[]

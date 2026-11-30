@@ -65,6 +65,15 @@ COPY --link deploy/compose-init.mjs /app/deploy/compose-init.mjs
 CMD ["sh", "-ec", "flock -n -E 75 /run/noveltea/controller.lock node --import ./apps/web/node_modules/tsx/dist/loader.mjs deploy/compose-init.mjs || { code=$?; if [ \"$code\" = 75 ]; then exec node --import ./apps/web/node_modules/tsx/dist/loader.mjs deploy/compose-init.mjs --verify-only; else exit \"$code\"; fi; }"]
 
 FROM docker:29-cli AS docker-cli
+FROM lifecycle-tools AS maintenance
+RUN apt-get update && apt-get install -y --no-install-recommends git lsof ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --link --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --link --from=dependencies /app/ /app/
+COPY --link --from=server-files /app/ /app/
+COPY --link docs/milestone-4-cutover-design.md /app/docs/milestone-4-cutover-design.md
+WORKDIR /app/apps/web
+ENTRYPOINT ["node", "--import", "tsx", "src/db/maintenance/cli.ts"]
+
 FROM lifecycle-tools AS controller
 COPY --link --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --link --from=dependencies /app/ /app/

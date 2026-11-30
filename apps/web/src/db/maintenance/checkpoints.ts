@@ -32,16 +32,17 @@ const historicalChannels = new Set([
   'validationFeedback', 'plannerContext', 'completedLenses', 'lensResults',
 ])
 function containsOldRoot(value: unknown, roots: readonly ThreadRootMapping[], seen = new Set<object>()): boolean {
-  if (typeof value === 'string') return roots.some(root => value.includes(root.oldRoot))
+  if (typeof value === 'string') return roots.some(root => root.oldRoot !== root.newRoot && value.includes(root.oldRoot))
   if (value === null || typeof value !== 'object' || seen.has(value)) return false
   seen.add(value)
   if (value instanceof Map) return [...value].some(([k, v]) => containsOldRoot(k, roots, seen) || containsOldRoot(v, roots, seen))
   if (value instanceof Set) return [...value].some(v => containsOldRoot(v, roots, seen))
-  if (value instanceof Uint8Array) return roots.some(root => Buffer.from(value).includes(root.oldRoot))
+  if (value instanceof Uint8Array) return roots.some(root => root.oldRoot !== root.newRoot && Buffer.from(value).includes(root.oldRoot))
   return Object.entries(value).some(([k, v]) => containsOldRoot(k, roots, seen) || containsOldRoot(v, roots, seen))
 }
 
-function transformer(roots: readonly ThreadRootMapping[]) {
+export type RetainedObserver = (root: ThreadRootMapping, channel: string, value: unknown) => void
+function transformer(roots: readonly ThreadRootMapping[], observe?: RetainedObserver) {
   const mappings = new Map<string, ThreadRootMapping>()
   const oldRoots = new Set<string>(), newRoots = new Set<string>()
   for (const root of roots) {
@@ -76,6 +77,7 @@ function transformer(roots: readonly ThreadRootMapping[]) {
       return { ...value, args: { ...args, state: state(taskState) } }
     }
     function channel(name: string, value: unknown): unknown {
+      observe?.(root!, name, value)
       if (name === 'storyRoot') return path(value)
       if (name === 'turn') return value === null ? value : state(value)
       // The pinned StateGraph writes the initial graph input to __start__
@@ -150,8 +152,8 @@ async function tuple(saver: Saver, row: RowKey): Promise<Tuple> {
 
 /** Run only on a quiesced disposable staging DB; all physical rows and the
  * receipt are updated in one transaction. No graph updateState/put calls. */
-export async function convertSqliteCheckpoints(db: Database.Database, roots: readonly ThreadRootMapping[], generation: StorageGeneration, createdAt: string) {
-  const forThread = transformer(roots)
+export async function convertSqliteCheckpoints(db: Database.Database, roots: readonly ThreadRootMapping[], generation: StorageGeneration, createdAt: string, observe?: RetainedObserver) {
+  const forThread = transformer(roots, observe)
   const saver = new SqliteSaver(db)
   const receipt = receiptValues(generation, createdAt)
   if (!db.prepare("select name from pragma_table_info('writes') where name = 'task_path'").get())
@@ -190,8 +192,8 @@ export async function convertSqliteCheckpoints(db: Database.Database, roots: rea
 
 /** Postgres uses one physical blob per channel/version, shared across tuples.
  * The supplied pool must target an isolated staging database, not production. */
-export async function convertPostgresCheckpoints(pool: Pool, roots: readonly ThreadRootMapping[], generation: StorageGeneration, createdAt: string) {
-  const forThread = transformer(roots)
+export async function convertPostgresCheckpoints(pool: Pool, roots: readonly ThreadRootMapping[], generation: StorageGeneration, createdAt: string, observe?: RetainedObserver) {
+  const forThread = transformer(roots, observe)
   const receipt = receiptValues(generation, createdAt)
   const client = await pool.connect()
   // The pinned saver reads with pool.query. Bind public tuple reads to the

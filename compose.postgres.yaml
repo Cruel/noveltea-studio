@@ -30,6 +30,7 @@ services:
       DATABASE_URL: postgres://studio_controller:${STUDIO_CONTROLLER_PASSWORD:?Set STUDIO_CONTROLLER_PASSWORD}@postgres:5432/studio
     volumes: !override
       - noveltea-cache:/cache:ro
+      - noveltea-maintenance:/maintenance:ro
       - sandbox-runtime:/run/noveltea
       - type: bind
         source: ${NT_DOCKER_SOCKET:?Set rootless NT_DOCKER_SOCKET}
@@ -41,6 +42,13 @@ services:
     environment: *app-db
   web:
     environment: *app-db
-    volumes: !reset []
+    volumes: !override
+      - noveltea-maintenance:/maintenance:ro
+  maintenance:
+    environment:
+      <<: *app-db
+      NT_MAINTENANCE_ADMIN_URL: postgres://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/postgres
+    volumes:
+      - postgres-data:/postgres-storage:ro
 volumes:
   postgres-data:

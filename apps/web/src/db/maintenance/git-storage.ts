@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import {
   closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync,
-  readdirSync, readlinkSync, realpathSync, writeFileSync,
+  readdirSync, readlinkSync, realpathSync, writeFileSync, fsyncSync, renameSync,
 } from 'node:fs'
 import { dirname, isAbsolute, join, normalize, relative, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -62,7 +62,7 @@ function hashFile(path: string) {
 function names(path: string): string[] {
   return readdirSync(path, { encoding: 'buffer' }).map(string).sort()
 }
-function fileManifest(root: string, excludeGit = false) {
+export function fileManifest(root: string, excludeGit = false) {
   const inodes = new Map<string, string>()
   const entries: { path: string; mode: number; kind: string; data: string }[] = []
   function walk(dir: string) {
@@ -201,7 +201,7 @@ function inventory(source: StorySource, kind: RepositoryGroup['kind']) {
     fail('unowned or duplicate worktree registrations')
   git(source.repo, 'fsck', '--full', '--no-dangling')
   return { ...source, common, head, headFile, files, administrativeFiles, scaffold, configuration, worktrees,
-    refs: refs(source.repo), objects: objects(source.repo) }
+    refs: refs(source.repo), objects: objects(source.repo), reachableCommits: lines(git(source.repo, 'rev-list', '--all')).sort() }
 }
 type SourceInventory = ReturnType<typeof inventory>
 function isOrigin(ref: Ref) { return ref.name.startsWith('refs/remotes/origin/') }
@@ -242,6 +242,9 @@ function mergedRefs(sources: SourceInventory[], kind: RepositoryGroup['kind']) {
     // moving any canonical observation, retaining the original logs as evidence.
     const logRoots = [join(source.common, 'logs'), ...source.worktrees.map(w => join(w.admin, 'logs'))]
     const commits = new Set(source.objects.filter(object => object.endsWith(' commit')).map(object => object.slice(0, 40)))
+    const reachable = new Set(source.reachableCommits)
+    for (const sha of commits) if (!reachable.has(sha))
+      add({ name: 'refs/noveltea/migration/' + source.storyId + '/' + sha, sha, symbolic: '' })
     for (const root of logRoots) for (const entry of (existsSync(root) ? fileManifest(root).filter(e => e.kind === 'file') : [])) {
       for (const line of readFileSync(join(root, entry.path), 'utf8').split('\n').filter(Boolean)) {
         const [old, next] = line.split(' ')
@@ -375,4 +378,118 @@ export function stageRepositoryGroup(group: RepositoryGroup, approvedInventorySh
     fail('staged primary checkout differs')
   git(repo, 'fsck', '--full', '--no-dangling')
   return { sources, refs: [...desired.values()], objects: [...actualObjects].sort(), stageSha256: manifestDigest(fileManifest(group.stage)) }
+}
+
+/** Called only after the staged namespace has been atomically moved to its
+ * approved canonical destination. No Git operation runs with stale links. */
+export function activateRepositoryLinks(target: string, approved: ReturnType<typeof inventoryRepositoryGroup>, expectedObjects: string[]) {
+  canonical(target)
+  const repo = join(target, 'repo')
+  const common = join(repo, '.git')
+  for (const source of approved.sources) for (const worktree of source.worktrees) {
+    const checkout = join(target, 'worktrees', worktree.threadId)
+    const admin = join(common, 'worktrees', worktree.threadId)
+    links(checkout, admin)
+    if (text(checkout, 'rev-parse', '--path-format=absolute', '--git-common-dir') !== common ||
+      !isDeepStrictEqual(worktreeState(checkout), worktree.state)) fail('activated Thread state differs')
+  }
+  if (!isDeepStrictEqual(refs(repo), approved.refs) ||
+    !isDeepStrictEqual(objects(repo), [...expectedObjects].sort()) ||
+    !isDeepStrictEqual(fileManifest(repo, true), approved.sources[0]!.files) ||
+    text(repo, 'rev-parse', 'HEAD') !== approved.sources[0]!.head) fail('activated Repository state differs')
+  git(repo, 'fsck', '--full', '--no-dangling')
+  return manifestDigest(fileManifest(target))
+}
+
+/** A local Repository is external and must not be consolidated or replaced.
+ * Only the registered Thread checkout and its two link records are movable. */
+export interface LocalWorktreeSource {
+  ownerId: string; threadId: string; repositoryId: string; repo: string
+  common: string; path: string; target: string
+}
+export function inventoryLocalRepository(repo: string, common: string) {
+  canonical(repo); canonical(common)
+  // External config can contain arbitrary user settings. Do not execute
+  // configured filters, hooks or helpers or expose its values in evidence.
+  for (const configPath of [join(common, 'config'), join(common, 'config.worktree')].filter(existsSync)) {
+    const keys = lines(git(repo, 'config', '--no-includes', '--file', configPath, '--name-only', '--list'))
+    if (keys.some(key => /^(include|filter\.|diff\.|core\.(worktree|attributesfile)|extensions\.(?!worktreeconfig$))/i.test(key)))
+      fail('unreviewed external local Git configuration')
+  }
+  checkAdmin(common)
+  if (text(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir') !== common ||
+      text(repo, 'rev-parse', '--show-object-format') !== 'sha1') fail('external Repository identity mismatch')
+  git(repo, 'fsck', '--full', '--no-dangling')
+  return { repo, common, commonFiles: fileManifest(common), sourceFiles: fileManifest(repo, true) }
+}
+export function inventoryLocalWorktree(source: LocalWorktreeSource) {
+  canonical(source.path)
+  safeId(source.ownerId); safeId(source.threadId); safeId(source.repositoryId)
+  const repository = inventoryLocalRepository(source.repo, source.common)
+  if (text(source.path, 'rev-parse', '--path-format=absolute', '--git-common-dir') !== source.common ||
+    !lstatSync(join(source.path, '.git')).isFile()) fail('external worktree registration mismatch')
+  const admin = text(source.path, 'rev-parse', '--absolute-git-dir')
+  if (dirname(admin) !== join(source.common, 'worktrees') ||
+    readFileSync(join(admin, 'gitdir'), 'utf8').trimEnd() !== join(source.path, '.git') ||
+    existsSync(join(admin, 'locked')) || existsSync(join(admin, 'config.worktree')))
+    fail('unsupported external worktree administrative state')
+  return { ...source, ...repository, admin, adminFiles: fileManifest(admin), state: worktreeState(source.path),
+    gitfile: readFileSync(join(source.path, '.git'), 'utf8'), gitdir: readFileSync(join(admin, 'gitdir'), 'utf8') }
+}
+export type LocalWorktreeInventory = ReturnType<typeof inventoryLocalWorktree>
+export function stageLocalWorktree(source: LocalWorktreeInventory, stage: string) {
+  if (!isDeepStrictEqual(inventoryLocalWorktree(source), source)) fail('external worktree inventory changed')
+  if (source.path === source.target) return { ...source, stage: null, stageSha256: null }
+  mkdirSync(dirname(stage), { recursive: true, mode: 0o700 })
+  copy(source.path, stage)
+  return { ...source, stage, stageSha256: manifestDigest(fileManifest(stage)) }
+}
+export function activateLocalWorktree(source: LocalWorktreeInventory) {
+  if (source.path !== source.target) {
+    // Only the back pointer changes; the checkout's gitfile still points to
+    // its original external admin directory.
+    if (readFileSync(join(source.target, '.git'), 'utf8') !== source.gitfile ||
+      readFileSync(join(source.admin, 'gitdir'), 'utf8') !== source.gitdir) fail('external admin links changed')
+    replaceLocalGitdir(source, join(source.target, '.git') + '\n')
+  }
+  if (text(source.target, 'rev-parse', '--absolute-git-dir') !== source.admin ||
+    !isDeepStrictEqual(worktreeState(source.target), source.state)) fail('activated local Thread differs')
+  return manifestDigest(fileManifest(source.target))
+}
+
+/** Atomic replacement of the sole mutable external administrative file. */
+export function replaceLocalGitdir(source: LocalWorktreeInventory, value: string) {
+  const path = join(source.admin, 'gitdir')
+  const temp = join(source.admin, '.noveltea-cutover-gitdir')
+  const mode = lstatSync(path).mode & 0o777
+  const fd = openSync(temp, 'wx', mode)
+  try { writeFileSync(fd, value); fsyncSync(fd) } finally { closeSync(fd) }
+  renameSync(temp, path)
+  const directory = openSync(source.admin, 'r')
+  try { fsyncSync(directory) } finally { closeSync(directory) }
+}
+
+export function repositoryIdentity(path: string) {
+  canonical(path)
+  if (text(path, 'rev-parse', '--show-toplevel') !== path) fail('source is not the canonical Repository checkout')
+  const common = text(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+  canonical(common)
+  return { root: path, common }
+}
+
+/** Validate a typed retained commit, not arbitrary user-authored text. */
+export function verifyRetainedCommit(repo: string, sha: string) {
+  if (!/^[a-f0-9]{40}$/.test(sha) || text(repo, 'cat-file', '-t', sha) !== 'commit')
+    fail('invalid retained commit')
+  git(repo, 'rev-parse', '--verify', sha + '^{tree}')
+}
+export function verifyRetainedRef(repo: string, ref: string, historicalDraft = false) {
+  if (!ref.startsWith('refs/')) fail('invalid retained ref')
+  git(repo, 'check-ref-format', ref)
+  // Draft slots are mutable and are intentionally deleted when committed;
+  // their historical commit SHAs are checked independently.
+  const retained = refs(repo).find(r => r.name === ref)
+  if (!retained && historicalDraft && ref.startsWith('refs/noveltea/drafts/')) return
+  if (!retained?.sha) fail('missing retained ref')
+  verifyRetainedCommit(repo, retained.sha)
 }

@@ -1,8 +1,8 @@
 import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs'
-import { isAbsolute, join, normalize } from 'node:path'
+import { dirname, isAbsolute, join, normalize } from 'node:path'
 import { manifestDigest, type CatalogPlan } from '../migrations/catalog-plan'
 import type { ThreadRootMapping } from './checkpoints'
-import { inventoryRepositoryGroup, stageRepositoryGroup, type RepositoryGroup } from './git-storage'
+import { inventoryRepositoryGroup, stageRepositoryGroup, type RepositoryGroup, inventoryLocalRepository, inventoryLocalWorktree, stageLocalWorktree, type LocalWorktreeSource } from './git-storage'
 
 interface Roots { data: string; workspace: string; stage: string }
 interface Group extends RepositoryGroup {
@@ -23,7 +23,8 @@ function root(path: string) {
 function within(a: string, b: string) { return a === b || b.startsWith(a + '/') }
 function checkRoots(roots: Roots) {
   const paths = Object.values(roots).map(root)
-  if (paths.some((a, i) => paths.some((b, j) => i !== j && within(a, b)))) fail('overlapping storage roots')
+  if (paths.some((a, i) => paths.some((b, j) => i !== j && within(a, b) &&
+    !(a === roots.workspace && b === roots.stage && dirname(b) === a && b.split('/').at(-1)!.startsWith('.cutover-'))))) fail('overlapping storage roots')
 }
 function checkChildren(path: string, allowed: readonly string[]) {
   if (!existsSync(path)) return
@@ -58,13 +59,38 @@ function layout(catalog: CatalogPlan, roots: Roots) {
     worktrees.set(target.storyId, [...(worktrees.get(target.storyId) ?? []), thread])
   }
   const groups = new Map<string, Group>()
+  const localThreads: LocalWorktreeSource[] = []
+  const localRepositories = new Map<string, { repo: string; common: string }>()
+  const localNamespace = new Map<string, string[]>()
   for (const mapping of catalog.storyMappings) {
     const owner = id(mapping.ownerId)
     const storyId = id(mapping.id)
     const repositoryId = id(mapping.repositoryId)
     const story = stories.get(storyId)
     if (!story) fail('Story mapping is incomplete')
-    if (mapping.sourceKind === 'local') fail('external local Repository relocation requires a separate verified admin-link plan')
+    if (mapping.sourceKind === 'local') {
+      if (!story.canonicalRoot || !story.canonicalCommonDir || story.canonicalRoot !== story.sourceRepoPath ||
+        Object.values(roots).some(root => within(root, story.canonicalRoot!) || within(root, story.canonicalCommonDir!) ||
+          within(story.canonicalRoot!, root) || within(story.canonicalCommonDir!, root)))
+        fail('external local Repository identity overlaps owned storage')
+      localRepositories.set(story.canonicalRoot, { repo: story.canonicalRoot, common: story.canonicalCommonDir })
+      for (const thread of worktrees.get(storyId) ?? []) {
+        const threadId = id(thread.id)
+        const expected = join(roots.workspace, 'worktrees', owner, threadId)
+        const legacyPath = join(roots.data, 'worktrees', owner, threadId)
+        if (thread.worktreePath !== expected || ![expected, legacyPath].includes(thread.sourceWorktreePath))
+          fail('local Thread source or destination differs from approved layout')
+        if (thread.sourceWorktreePath === legacyPath) {
+          if (existsSync(expected)) fail('local Thread destination already exists')
+          addNamespace(historicalWorktrees, owner, threadId)
+        } else addNamespace(localNamespace, owner, threadId)
+        localThreads.push({ ownerId: owner, threadId, repositoryId, repo: story.canonicalRoot,
+          common: story.canonicalCommonDir, path: thread.sourceWorktreePath, target: expected })
+        threadRoots.push({ ownerId: owner, threadId, oldRoot: join(thread.sourceWorktreePath, story.storySubdir),
+          newRoot: join(expected, story.storySubdir) })
+      }
+      continue
+    }
     const kind = mapping.sourceKind === 'managed' ? 'managed'
       : ['github', 'gitlab'].includes(mapping.sourceKind) ? 'remote' : fail('unknown Repository source')
     const namespace = kind === 'remote' ? 'remotes' : 'managed'
@@ -111,11 +137,13 @@ function layout(catalog: CatalogPlan, roots: Roots) {
     threadRoots.length !== catalog.evidence.threads.length) fail('unmapped Thread inventory')
   checkNamespace(join(roots.workspace, 'managed'), managed)
   checkNamespace(join(roots.workspace, 'remotes'), remote)
-  checkNamespace(join(roots.workspace, 'worktrees'), new Map())
+  checkNamespace(join(roots.workspace, 'worktrees'), localNamespace)
   checkNamespace(join(roots.data, 'repos'), historicalRepos)
   checkNamespace(join(roots.data, 'worktrees'), historicalWorktrees)
   return {
     groups: [...groups.values()].sort((a, b) => a.repositoryId.localeCompare(b.repositoryId)),
+    localRepositories: [...localRepositories.values()].sort((a,b) => a.repo.localeCompare(b.repo)),
+    locals: localThreads.sort((a,b) => a.threadId.localeCompare(b.threadId)),
     threadRoots: threadRoots.sort((a, b) => a.threadId.localeCompare(b.threadId)),
   }
 }
@@ -127,6 +155,8 @@ export function inventoryOwnedStorage(catalog: CatalogPlan, roots: Roots) {
       ownerId: group.ownerId, repositoryId: group.repositoryId, target: group.target,
       inventory: inventoryRepositoryGroup(group),
     })),
+    localRepositories: plan.localRepositories.map(source => inventoryLocalRepository(source.repo, source.common)),
+    locals: plan.locals.map(inventoryLocalWorktree),
     threadRoots: plan.threadRoots,
   }
 }
@@ -144,4 +174,8 @@ export function stageOwnedStorage(catalog: CatalogPlan, roots: Roots, approved: 
     return { ownerId: group.ownerId, repositoryId: group.repositoryId,
       stage: group.stage, target: group.target, objects: staged.objects, refs: staged.refs, stageSha256: staged.stageSha256 }
   })
+}
+
+export function stageLocalStorage(roots: Roots, approved: OwnedStorageInventory) {
+  return approved.locals.map(source => stageLocalWorktree(source, join(roots.stage, 'local', source.ownerId, source.threadId)))
 }

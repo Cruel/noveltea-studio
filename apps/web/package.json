@@ -21,6 +21,7 @@
     "test:auth:http": "tsx --test test/auth-http.smoke.ts",
     "agent-worker": "tsx src/lib/agent-worker-cli.ts",
     "test:ui": "unshare -Urn sh -c \"ip link set lo up && exec tsx --test test/ui.e2e.ts\"",
+    "maintenance:cutover": "tsx src/db/maintenance/cli.ts",
     "cert:migrations": "node --import tsx test/migration-certification/cli.ts"
   },
   "dependencies": {

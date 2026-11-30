@@ -37,9 +37,9 @@ export async function backupSqliteFile(source: string, destination: string) {
   // Reserve a protected destination before SQLite opens it.
   const reserved = await open(destination, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
   await reserved.close()
-  const db = new Database(source, { readonly: true, fileMustExist: true })
+  const db = new Database(source, { fileMustExist: true })
   try { await db.backup(destination) } finally { db.close() }
-  const copy = new Database(destination, { readonly: true, fileMustExist: true })
+  const copy = new Database(destination, { fileMustExist: true })
   try {
     const rows = copy.pragma('integrity_check') as { integrity_check: string }[]
     if (rows.length !== 1 || rows[0]?.integrity_check !== 'ok') throw new Error('SQLite backup integrity check failed')

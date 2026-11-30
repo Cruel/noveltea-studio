@@ -32,6 +32,7 @@ const journalSchema = z.strictObject({
   planSha256: sha256.nullable(),
   backupRef: opaque.nullable(),
   backupSha256: sha256.nullable(),
+  stageSha256: sha256.optional(),
   phase: z.enum(['QUIESCING', 'BACKED_UP', 'STAGED', 'ACTIVATING', 'COMPLETE', 'RESTORED_LEGACY']),
   steps,
 })
@@ -75,11 +76,15 @@ export async function readCompleteGeneration(path: string): Promise<StorageGener
     throw new Error('Maintenance journal is COMPLETE without all activation evidence')
   return generation
 }
-export async function readApprovedCutoverManifest(manifestPath: string, journalPath: string) {
+export async function readPreparedCutoverManifest(manifestPath: string, journalPath: string) {
   const journal = await readMaintenanceJournal(journalPath)
-  if (!['BACKED_UP', 'STAGED', 'ACTIVATING'].includes(journal.phase))
-    throw new Error('SQL cutover requires a verified maintenance-stage journal')
-  const generation = verifiedFields(journal)
+  if (!['QUIESCING', 'BACKED_UP', 'STAGED', 'ACTIVATING'].includes(journal.phase))
+    throw new Error('SQL cutover requires a maintenance-stage journal')
+  const generation = storageGeneration.parse({
+    generationId: journal.generationId, manifestSha256: journal.manifestSha256, schemaVersion: journal.schemaVersion,
+  })
+  if (!journal.planRef || !journal.planSha256 || !journal.sourceSchemaSha256)
+    throw new Error('Maintenance journal lacks plan evidence')
   const bytes = await readProtectedFile(manifestPath, false)
   if (createHash('sha256').update(bytes).digest('hex') !== journal.planSha256)
     throw new Error('Cutover manifest file does not match the journal plan hash')
@@ -91,6 +96,12 @@ export async function readApprovedCutoverManifest(manifestPath: string, journalP
     JSON.stringify(manifest.catalog.sourceSchemaHistory) !== JSON.stringify(journal.sourceSchemaHistory))
     throw new Error('Cutover manifest source migration history does not match the journal')
   return { manifest, generation, journal }
+}
+export async function readApprovedCutoverManifest(manifestPath: string, journalPath: string) {
+  const prepared = await readPreparedCutoverManifest(manifestPath, journalPath)
+  if (prepared.journal.phase === 'QUIESCING') throw new Error('SQL cutover requires a verified maintenance-stage journal')
+  verifiedFields(prepared.journal)
+  return prepared
 }
 export function assertMatchingGeneration(actual: StorageGeneration, expected: StorageGeneration) {
   const value = storageGeneration.parse(actual)

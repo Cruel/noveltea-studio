@@ -17,6 +17,7 @@ services:
       STUDIO_DATA_DIR: /data
     volumes:
       - noveltea-data:/data
+      - noveltea-maintenance:/maintenance
       - sandbox-runtime:/run/noveltea
       - noveltea-skills:/opt/noveltea-skills
       - type: bind
@@ -52,6 +53,7 @@ services:
     volumes:
       - noveltea-data:/data
       - noveltea-cache:/cache:ro
+      - noveltea-maintenance:/maintenance:ro
       - sandbox-runtime:/run/noveltea
       - type: bind
         source: ${NT_DOCKER_SOCKET:?Set rootless NT_DOCKER_SOCKET}
@@ -101,6 +103,7 @@ services:
     volumes:
       - noveltea-data:/data
       - noveltea-cache:/cache
+      - noveltea-maintenance:/maintenance:ro
       - noveltea-skills:/opt/noveltea-skills:ro
       - sandbox-runtime:/run/noveltea:ro
     networks: [default, database]
@@ -141,6 +144,7 @@ services:
       STUDIO_TRUSTED_PROXIES: ${STUDIO_TRUSTED_PROXIES:-}
     volumes:
       - noveltea-data:/data
+      - noveltea-maintenance:/maintenance:ro
     ports:
       - "${STUDIO_BIND_ADDRESS:-127.0.0.1}:${STUDIO_PORT:-3000}:3000"
     networks: [default, database]
@@ -149,11 +153,38 @@ services:
       interval: 2s
       timeout: 5s
       retries: 30
+  maintenance:
+    profiles: [maintenance]
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+      target: maintenance
+    environment:
+      NT_INIT_MANAGED: "1"
+      NT_PI_CREDENTIAL_KEY: ${NT_PI_CREDENTIAL_KEY:?Set NT_PI_CREDENTIAL_KEY}
+      DOCKER_HOST: unix:///run/docker.sock
+    volumes:
+      - noveltea-data:/data
+      - noveltea-cache:/cache
+      - noveltea-maintenance:/maintenance
+      - sandbox-runtime:/run/noveltea
+      - type: bind
+        source: ${NT_MAINTENANCE_DIR:-./.local/maintenance}
+        target: /offline
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${NT_DOCKER_SOCKET:?Set rootless NT_DOCKER_SOCKET}
+        target: /run/docker.sock
+        bind:
+          create_host_path: false
+    networks: [database]
 networks:
   database:
     internal: true
 volumes:
   noveltea-data:
+  noveltea-maintenance:
   noveltea-cache:
   noveltea-skills:
   sandbox-runtime:
