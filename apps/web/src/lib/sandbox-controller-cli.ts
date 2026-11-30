@@ -4,10 +4,12 @@ import { Pool } from 'pg'
 import { chmod, lstat, mkdir, readFile, realpath, unlink } from 'node:fs/promises'
 import { dirname, isAbsolute, sep } from 'node:path'
 import { databaseOptions, studioDataDir, studioWorkspaceDir } from '../db/options'
-import type { StudioDb } from '../db/studio-db'
+import { assertLegacyRuntimeNotInMaintenance } from '../db/legacy-runtime-guard'
+import type { StudioDb } from '../db/migrations/legacy-studio-db'
 import { createControllerServer, createSandboxDocker, resolveSandboxMount, SandboxController } from './sandbox-controller.server'
 
 async function main() {
+  await assertLegacyRuntimeNotInMaintenance()
   const options = databaseOptions()
   const socket = process.env.NT_SANDBOX_SOCKET ?? ''
   const tokenFile = process.env.NT_SANDBOX_TOKEN_FILE ?? ''
@@ -51,7 +53,7 @@ async function main() {
     // for startup; hold request dispatch until reconciliation has completed.
   } catch (error) { await db.destroy(); throw error }
   try {
-    await db.selectFrom('threads').innerJoin('stories', 'threads.storyId', 'stories.id').select(['threads.worktreePath', 'stories.storySubdir']).limit(0).execute()
+    await db.selectFrom('threads').innerJoin('stories', 'threads.storyId', 'stories.id').select(['threads.worktreePath', 'stories.storySubdir', 'stories.sourceKind']).limit(0).execute()
     await controller.reapOrphans()
     ready = true
   } catch (error) {

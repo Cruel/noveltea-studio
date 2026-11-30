@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { Steering, SteeringInput, SteeringStore, ThreadKey } from '@noveltea/engine'
 import type { SharedDatabase, WriteGuard } from './kysely-connection'
-import type { StudioDb, ThreadSteering } from './studio-db'
+import type { StudioDb, ThreadSteering } from './migrations/legacy-studio-db'
 import { studioTimestamp } from './kysely-values'
 
 const guard = (key: ThreadKey): WriteGuard => ({ ownerId: key.ownerId, kind: 'thread', id: key.threadId })

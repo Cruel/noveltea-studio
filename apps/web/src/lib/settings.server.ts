@@ -1,6 +1,6 @@
 import { discoverLocalPiModels } from '@noveltea/engine/local-model-catalog'
 import type { StudioStore } from '../db/studio-store'
-import type { OwnerSettings as OwnerRow, Threads } from '../db/studio-db'
+import type { OwnerSettings as OwnerRow, Threads } from '../db/migrations/legacy-studio-db'
 import { ownerSettingsSchema, threadSettingsSchema, validateProfiles, starterProfiles, resolveTurnSettings, type ModelCatalog, type OwnerSettings, type ThreadSettings } from './settings'
 
 export async function localModelCatalog(): Promise<ModelCatalog> {

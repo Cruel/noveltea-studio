@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { sql, type Kysely } from 'kysely'
-import { openMigratedDatabase } from './migrations'
+import { openCutoverSchemaForVerification } from './migrations/cutover'
+import { schemaConstraintProfile } from './schema-parity'
 import { withDisposablePostgres } from './disposable-postgres'
 import type { DatabaseOptions } from './kysely-connection'
 import { studioBoolean, storedStudioBoolean, studioJson, storedStudioJson, studioSafeInteger, studioTimestamp } from './kysely-values'
 
-const expected = ['accounts', 'owner_settings', 'pi_credentials', 'publications', 'rate_limits', 'sessions', 'stories', 'thread_messages', 'thread_steering', 'threads', 'users', 'verifications']
+const expected = ['accounts', 'git_connections', 'owner_settings', 'pi_credentials', 'publications', 'rate_limits', 'repositories', 'repository_bootstrap_intents', 'sessions', 'stories', 'studio_storage_generation', 'thread_messages', 'thread_steering', 'threads', 'users', 'verifications']
 async function profile(db: Kysely<any>) {
   const tables = (await db.introspection.getTables()).filter(t => !t.name.startsWith('kysely_'))
   assert.deepEqual(tables.map(t => t.name).sort(), expected)
@@ -16,7 +17,7 @@ async function profile(db: Kysely<any>) {
 }
 
 async function verify(options: DatabaseOptions) {
-  const connection = await openMigratedDatabase(options)
+  const connection = await openCutoverSchemaForVerification(options)
   try {
     const row = (await sql<{ flag: number; payload: string; timestamp: string; bigCount: number | string }>`
       SELECT 1 AS flag, '{"hello":true}' AS payload, '2026-11-09T00:00:00.000Z' AS timestamp, CAST(42 AS BIGINT) AS big_count
@@ -27,7 +28,7 @@ async function verify(options: DatabaseOptions) {
     assert.equal(storedStudioJson({ hello: true }), row.payload)
     assert.equal(studioTimestamp(row.timestamp), '2026-11-09T00:00:00.000Z')
     assert.equal(studioSafeInteger(row.bigCount), 42)
-    return await profile(connection.db)
+    return { columns: await profile(connection.db), constraints: await schemaConstraintProfile(connection.db, options.backend) }
   } finally {
     await connection.shared.close()
   }
@@ -38,7 +39,7 @@ const url = process.env.NT_TEST_PG_URL ?? process.env.DATABASE_URL
 if (url) {
   const postgres = await withDisposablePostgres(url, verify)
   assert.deepEqual(postgres, sqlite)
-  console.log('SQLite/PostgreSQL schema and runtime value parity verified.')
+  console.log('SQLite/PostgreSQL columns, defaults, keys, foreign keys, check inventory, indexes and value parity verified.')
 } else {
   console.log('SQLite schema and runtime values verified; PostgreSQL parity skipped (configure DATABASE_URL or NT_TEST_PG_URL).')
 }

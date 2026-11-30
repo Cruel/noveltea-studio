@@ -21,6 +21,25 @@ export interface Accounts {
   userId: string;
 }
 
+export interface GitConnections {
+  accessExpiresAt: string | null;
+  authorizationSource: string;
+  ciphertext: string | null;
+  createdAt: string;
+  displayIdentity: string | null;
+  id: string;
+  loginAccountId: string | null;
+  ownerId: string;
+  provider: string;
+  providerAccountId: string;
+  refreshExpiresAt: string | null;
+  refreshLeaseExpiresAt: string | null;
+  refreshLeaseId: string | null;
+  revision: Generated<number>;
+  state: string;
+  updatedAt: string;
+}
+
 export interface OwnerSettings {
   defaultBudgetJson: string;
   ownerId: string;
@@ -58,6 +77,38 @@ export interface RateLimits {
   lastRequest: string;
 }
 
+export interface Repositories {
+  archivedAt: string | null;
+  bindingState: string | null;
+  connectionId: string | null;
+  createdAt: string;
+  defaultBranch: string | null;
+  id: string;
+  localCommonDir: string | null;
+  localRepoPath: string | null;
+  ownerId: string;
+  provider: string | null;
+  remoteFullName: string | null;
+  remoteRepoId: string | null;
+  sourceKind: string;
+  updatedAt: string;
+}
+
+export interface RepositoryBootstrapIntents {
+  createdAt: string;
+  expectedState: string;
+  id: string;
+  observedSha: string | null;
+  ownerId: string;
+  proposedSha: string;
+  provider: string;
+  remoteRepoId: string;
+  repositoryId: string;
+  state: string;
+  targetBranch: string;
+  updatedAt: string;
+}
+
 export interface Sessions {
   createdAt: string;
   expiresAt: string;
@@ -70,17 +121,25 @@ export interface Sessions {
 }
 
 export interface Stories {
+  archivedAt: string | null;
   createdAt: string;
-  defaultBranch: string | null;
   id: string;
+  initializationBaseSha: string | null;
+  initializationSha: string | null;
+  initializationTargetBranch: string | null;
   ownerId: string;
-  remoteFullName: string | null;
-  remoteRepoId: string | null;
-  repoPath: string;
-  sourceKind: Generated<string>;
+  repositoryId: string;
   storySubdir: string;
   title: string;
   updatedAt: string;
+}
+
+export interface StudioStorageGeneration {
+  createdAt: string;
+  generationId: string;
+  manifestSha256: string;
+  schemaVersion: string;
+  singleton: number;
 }
 
 export interface ThreadMessages {
@@ -104,8 +163,11 @@ export interface Threads {
   forkedFromCheckpointId: string | null;
   forkedFromCommitSha: string | null;
   id: string;
+  lastAccessedAt: string | null;
   ownerId: string;
   parentThreadId: string | null;
+  publicationTargetBranch: string | null;
+  publicationTargetState: string | null;
   roleOverridesJson: string;
   storyId: string;
   title: string;
@@ -146,12 +208,16 @@ export interface Verifications {
 
 export interface StudioDb {
   accounts: Accounts;
+  gitConnections: GitConnections;
   ownerSettings: OwnerSettings;
   piCredentials: PiCredentials;
   publications: Publications;
   rateLimits: RateLimits;
+  repositories: Repositories;
+  repositoryBootstrapIntents: RepositoryBootstrapIntents;
   sessions: Sessions;
   stories: Stories;
+  studioStorageGeneration: StudioStorageGeneration;
   threadMessages: ThreadMessages;
   threads: Threads;
   threadSteering: ThreadSteering;

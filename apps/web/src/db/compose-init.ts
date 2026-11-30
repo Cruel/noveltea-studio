@@ -1,9 +1,11 @@
 import { sql } from 'kysely'
+import { assertLegacyRuntimeNotInMaintenance } from './legacy-runtime-guard'
 import { openMigratedDatabase, openRuntimeDatabase } from './migrations'
 import { databaseOptions, studioDataDir } from './options'
 import { initializeCheckpointer, assertCheckpointerReady } from '../lib/checkpointer.server'
 
 export async function initializeSchema(mode: 'verify' | 'migrate') {
+  await assertLegacyRuntimeNotInMaintenance()
   const options = databaseOptions()
   const connection = mode === 'verify' ? await openRuntimeDatabase(options, true) : await openMigratedDatabase(options)
   try {

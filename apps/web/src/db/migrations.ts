@@ -3,6 +3,7 @@ import { Migrator } from 'kysely/migration'
 import { openSchemaConnection, type DatabaseOptions } from './kysely-connection'
 
 import { migrations } from './migrations/registry'
+import { assertLegacyRuntimeNotInMaintenance } from './legacy-runtime-guard'
 
 function studioMigrator(db: Kysely<any>) {
   return new Migrator({ db, provider: { async getMigrations() { return migrations } } })
@@ -31,6 +32,7 @@ export async function openMigratedDatabase(options: DatabaseOptions) {
 
 /** Compose roles never invoke the migration writer; local development retains automatic setup. */
 export async function openRuntimeDatabase(options: DatabaseOptions, managed = process.env.NT_INIT_MANAGED === '1') {
+  await assertLegacyRuntimeNotInMaintenance()
   if (!managed) return openMigratedDatabase(options)
   const connection = openSchemaConnection(options.backend === 'sqlite' ? { ...options, fileMustExist: true } : options)
   try {

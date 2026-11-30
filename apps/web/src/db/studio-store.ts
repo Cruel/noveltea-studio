@@ -1,5 +1,5 @@
 import type { SharedDatabase, WriteGuard } from './kysely-connection'
-import type { StudioDb, Stories, Threads, Users, ThreadMessages, ThreadSteering, Publications } from './studio-db'
+import type { StudioDb, Stories, Threads, Users, ThreadMessages, ThreadSteering, Publications } from './migrations/legacy-studio-db'
 import type { OwnerSettings as OwnerPreferences, ThreadSettings } from '../lib/settings'
 import { storedStudioJson, studioTimestamp } from './kysely-values'
 

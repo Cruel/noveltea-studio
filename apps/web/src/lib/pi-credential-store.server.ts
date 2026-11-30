@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import type { Credential, CredentialStore } from '@earendil-works/pi-ai'
 import type { SharedDatabase } from '../db/kysely-connection'
-import type { StudioDb } from '../db/studio-db'
+import type { StudioDb } from '../db/migrations/legacy-studio-db'
 
 const providerId = /^[a-z][a-z0-9-]{0,63}$/
 export function encryptionKey(env: NodeJS.ProcessEnv = process.env) {

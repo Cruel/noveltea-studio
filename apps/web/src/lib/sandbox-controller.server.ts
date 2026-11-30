@@ -6,7 +6,7 @@ import { join, sep } from 'node:path'
 import { z } from 'zod'
 import { FILE_TOOLS, READ_ONLY_FILE_TOOLS, SANDBOX_REQUEST_LIMIT, SANDBOX_RESPONSE_LIMIT, type SandboxIdentity, type FileTool } from '@noveltea/engine'
 import type { QueryExecutor } from '../db/kysely-connection'
-import type { StudioDb } from '../db/studio-db'
+import type { StudioDb } from '../db/migrations/legacy-studio-db'
 
 export class SandboxError extends Error {
   constructor(readonly status: number, message: string) { super(message) }

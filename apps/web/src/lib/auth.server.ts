@@ -2,7 +2,7 @@ import { betterAuth } from 'better-auth'
 import { tanstackStartCookies } from 'better-auth/tanstack-start'
 import { kyselyAdapter } from '@better-auth/kysely-adapter'
 import type { Kysely } from 'kysely'
-import type { StudioDb } from '../db/studio-db'
+import type { StudioDb } from '../db/migrations/legacy-studio-db'
 import type { AuthConfig } from './auth-config'
 
 export function createStudioAuth(db: Kysely<StudioDb>, config: Extract<AuthConfig, { mode: 'oauth' }>) {

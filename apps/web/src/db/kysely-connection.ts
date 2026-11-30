@@ -10,14 +10,41 @@ import {
   CompiledQuery,
   Kysely,
   SqliteDialect,
+  SqliteAdapter,
   sql,
   type Transaction,
+  type DatabaseIntrospector,
 } from 'kysely'
 import { Pool, type PoolConfig } from 'pg'
-import type { StudioDb } from './studio-db'
+import type { StudioDb } from './migrations/legacy-studio-db'
 import { StudioPostgresDialect } from './studio-postgres-dialect'
 
-export type WriteGuard = { kind: 'owner' | 'story' | 'thread'; ownerId: string; id: string }
+// better-sqlite3 supports transactional DDL with foreign_keys kept ON.
+// Kysely's generic SQLite adapter opts out; Studio needs the migration
+// history row and the complete shadow-table swap in one transaction.
+class StudioSqliteDialect extends SqliteDialect {
+  override createIntrospector(db: Kysely<any>): DatabaseIntrospector {
+    const introspector = super.createIntrospector(db)
+    return {
+      getSchemas: () => introspector.getSchemas(),
+      async getTables(options) {
+        // Kysely assumes any lone INTEGER PK aliases a generated rowid.
+        // WITHOUT ROWID tables require an explicit key instead.
+        const noRowid = new Set((await sql<{ name: string }>`select name from pragma_table_list where wr = 1 and schema = 'main'`.execute(db)).rows.map(r => r.name))
+        return (await introspector.getTables(options)).map(table => noRowid.has(table.name)
+          ? { ...table, columns: table.columns.map(column => ({ ...column, isAutoIncrementing: false })) }
+          : table)
+      },
+    }
+  }
+  override createAdapter() {
+    return new class extends SqliteAdapter {
+      override get supportsTransactionalDdl() { return true }
+    }()
+  }
+}
+
+export type WriteGuard = { kind: 'owner' | 'repository' | 'connection' | 'story' | 'thread'; ownerId: string; id: string }
 export type QueryExecutor<DB> = Pick<Kysely<DB>, 'selectFrom' | 'selectNoFrom'>
 export interface SharedDatabase<DB> {
   /** Standalone reads only. Mutations (including CAS) must use withWriteTransaction. */
@@ -93,7 +120,7 @@ export function openSchemaConnection<DB = StudioDb>(options: DatabaseOptions): {
         sqlite.pragma('journal_mode = WAL')
       }
       sqlite.pragma('foreign_keys = ON')
-      const dialect = new SqliteDialect({ database: sqlite })
+      const dialect = new StudioSqliteDialect({ database: sqlite })
       const createDriver = dialect.createDriver.bind(dialect)
       dialect.createDriver = () => {
         const driver = createDriver()
@@ -146,7 +173,7 @@ export function openSchemaConnection<DB = StudioDb>(options: DatabaseOptions): {
       const keys = [
         ...new Set(
           guards.map((guard) => {
-            if (!['owner', 'story', 'thread'].includes(guard.kind) || !guard.ownerId || !guard.id) throw new Error('Invalid write guard')
+            if (!['owner', 'repository', 'connection', 'story', 'thread'].includes(guard.kind) || !guard.ownerId || !guard.id) throw new Error('Invalid write guard')
             return JSON.stringify([guard.ownerId, guard.kind, guard.id])
           }),
         ),
