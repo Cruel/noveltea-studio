@@ -11,7 +11,7 @@ const roots = [{ ownerId: 'owner', threadId: 'thread', oldRoot, newRoot }]
 const generation = { generationId: 'test', manifestSha256: 'a'.repeat(64), schemaVersion: '0005_repository_catalog' as const }
 const now = '2026-11-30T00:00:00.000Z'
 
-async function fixture(badRoot = oldRoot) {
+async function fixture(badRoot = oldRoot, extraMetadata: Record<string, unknown> = { objective: "Historical " + oldRoot }) {
   const db = new Database(':memory:')
   const saver = new SqliteSaver(db)
   const config = { configurable: { thread_id: key, checkpoint_ns: '' } }
@@ -19,7 +19,7 @@ async function fixture(badRoot = oldRoot) {
     v: 4, id: 'checkpoint-1', ts: now, channel_versions: { storyRoot: 1, turn: 1, objective: 1 }, versions_seen: {},
     channel_values: { storyRoot: oldRoot, turn: { storyRoot: badRoot, objective: oldRoot }, objective: 'Keep ' + oldRoot },
   }
-  const saved = await saver.put(config, checkpoint, { source: 'input', step: 0, parents: {} })
+  const saved = await saver.put(config, checkpoint, { source: 'input', step: 0, parents: {}, ...extraMetadata })
   const send = { node: 'independent_review', args: { state: { storyRoot: oldRoot, objective: oldRoot, turn: { storyRoot: oldRoot } } } }
   await saver.putWrites(saved, [['__pregel_tasks', send], ['objective', oldRoot]], 'task', 'review:0')
   return { db, saver, saved }
@@ -72,5 +72,17 @@ test('earliest StateGraph input checkpoint retains the initial turn and author o
     const after = await saver.getTuple(saved)
     assert.deepEqual(after?.checkpoint.channel_values, { __start__: { turn: { storyRoot: newRoot, objective: oldRoot } }, __pregel_tasks: [] })
     assert.deepEqual(after?.pendingWrites, [['start', 'turn', { storyRoot: newRoot, objective: oldRoot }]])
+  } finally { db.close() }
+})
+
+test('SQLite rejects unclassified metadata before issuing a generation receipt', async () => {
+  const { db, saver, saved } = await fixture(oldRoot, { objective: 'Historical ' + oldRoot, runtime: { root: oldRoot } })
+  try {
+    const before = await saver.getTuple(saved)
+    const physical = db.prepare('select * from checkpoints').all()
+    await assert.rejects(convertSqliteCheckpoints(db, roots, generation, now), /unclassified legacy path in checkpoint metadata/)
+    assert.deepEqual(await saver.getTuple(saved), before)
+    assert.deepEqual(db.prepare('select * from checkpoints').all(), physical)
+    assert.equal(db.prepare("select name from sqlite_master where name = 'studio_storage_generation'").get(), undefined)
   } finally { db.close() }
 })

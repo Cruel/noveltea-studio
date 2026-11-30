@@ -86,9 +86,6 @@ export class RemoteCache {
       if (!Number.isSafeInteger(size) || size < 0) throw authError(409, 'Story object size cannot be verified.')
       if (entry.path.endsWith('/.gitattributes') || entry.path === '.gitattributes') {
         if (size > 1024 * 1024) throw authError(400, 'Git attributes exceed inspection limit.')
-        const content = await this.git(path, 'cat-file', 'blob', entry.oid)
-        if (/(?:^|\s)(?:filter|working-tree-encoding|ident)(?:=|\s|$)/m.test(content))
-          throw authError(400, 'Unsupported Git checkout filter or encoding in Story scope.')
       }
       if (!entry.path.startsWith(subdir + '/')) continue
       bytes += size
@@ -98,6 +95,23 @@ export class RemoteCache {
       checkoutBytes += Math.max(4096, Math.ceil(size / 4096) * 4096)
       const parts = entry.path.split('/')
       for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/'))
+    }
+    // Resolve the attributes at the pinned commit, not the current index or
+    // working tree. Git applies ancestor rules, macros and overrides to each
+    // selected path; an unrelated vendor rule is not a Story hazard.
+    const hazards = ['filter', 'working-tree-encoding', 'ident']
+    for (let i = 0; i < story.length; i += 64) {
+      const paths = story.slice(i, i + 64).map(entry => entry.path)
+      const fields = (await this.git(path, 'check-attr', '-z', '--source=' + commit, ...hazards, '--', ...paths)).split('\0')
+      if (fields.pop() !== '' || fields.length !== paths.length * hazards.length * 3)
+        throw authError(409, 'Git checkout attributes cannot be verified.')
+      for (let j = 0; j < fields.length; j += 3) {
+        const index = j / 3
+        if (fields[j] !== paths[Math.floor(index / hazards.length)] || fields[j + 1] !== hazards[index % hazards.length])
+          throw authError(409, 'Git checkout attributes cannot be verified.')
+        if (!['unspecified', 'unset'].includes(fields[j + 2]!))
+          throw authError(400, 'Unsupported Git checkout filter or encoding in Story scope.')
+      }
     }
     return checkoutBytes + dirs.size * 4096
   }

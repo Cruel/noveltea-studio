@@ -96,7 +96,20 @@ function transformer(roots: readonly ThreadRootMapping[], observe?: RetainedObse
       if (!record(value.channel_values)) fail('malformed channel values')
       return { ...value, channel_values: state(value.channel_values) }
     }
-    return { checkpoint, channel }
+    function metadata(value: unknown): unknown {
+      if (!record(value)) fail('malformed checkpoint metadata')
+      for (const [name, field] of Object.entries(value)) {
+        // The authored objective is historical text, not execution authority.
+        // Do not infer that arbitrary nested metadata is prose just because
+        // its field name matches a GraphState channel.
+        if (containsOldRoot(name, roots)) fail('unclassified legacy path in checkpoint metadata key')
+        if (name === 'objective' && typeof field === 'string') continue
+        if (containsOldRoot(field, roots))
+          fail('unclassified legacy path in checkpoint metadata field ' + name)
+      }
+      return value
+    }
+    return { checkpoint, channel, metadata }
   }
   return forThread
 }
@@ -143,6 +156,7 @@ function expectedTuple(tuple: Tuple, transform: ReturnType<ReturnType<typeof tra
   return {
     ...tuple,
     checkpoint: transform.checkpoint(tuple.checkpoint),
+    metadata: transform.metadata(tuple.metadata),
     pendingWrites: tuple.pendingWrites?.map(([task, channel, value]) => [task, channel, transform.channel(channel, value)]),
   }
 }

@@ -111,6 +111,45 @@ test('verified import rejects stale and non-candidate selections, retains invali
   } catch (error) { if (error instanceof Response) throw new Error(await error.text()); throw error } finally { await f.close() }
 })
 
+test('verified import evaluates effective Git attributes only for selected Story files', async () => {
+  const f = await fixture(true)
+  try {
+    await mkdir(join(f.source, 'story/characters'), { recursive: true })
+    await writeFile(join(f.source, 'story/characters/broken.md'), '---\ninvalid: [\n---\n')
+    await writeFile(join(f.source, '.gitattributes'), 'vendor/** filter=lfs\n')
+    let head = await commit(f.source)
+    await git(f.source, 'push', f.bare, 'main')
+    for (const kind of ['github', 'gitlab'] as const) {
+      const repo = await f.store.registerRemote('alice', kind, (await f.store.gitConnection('alice', kind))!.id,
+        { id: '10', fullName: 'org/repo', defaultBranch: 'main' })
+      const story = await f.manager.createStory('alice', { sourceKind: kind, remoteRepoId: '10', repositoryId: repo.id,
+        storySubdir: 'story', title: 'Imported', importPin: { commit: head, branch: 'main' } })
+      assert.ok(story.importDiagnostics?.length, 'safe invalid Story must reach native validation')
+    }
+    await writeFile(join(f.source, '.gitattributes'), 'vendor/** filter=lfs\nstory/characters/broken.md filter=lfs\n')
+    head = await commit(f.source)
+    await git(f.source, 'push', f.bare, 'main')
+    for (const kind of ['github', 'gitlab'] as const) {
+      const repo = await f.store.registerRemote('bob', kind, (await f.store.gitConnection('bob', kind))!.id,
+        { id: '10', fullName: 'org/repo', defaultBranch: 'main' })
+      const input = { sourceKind: kind, remoteRepoId: '10', repositoryId: repo.id, storySubdir: 'story',
+        title: 'Rejected', importPin: { commit: head, branch: 'main' } }
+      await assert.rejects(f.manager.createStory('bob', input), status(400))
+    }
+    assert.deepEqual(await f.store.listStories('bob'), [])
+    await writeFile(join(f.source, 'story/characters/.gitattributes'), 'broken.md -filter\n')
+    head = await commit(f.source)
+    await git(f.source, 'push', f.bare, 'main')
+    for (const kind of ['github', 'gitlab'] as const) {
+      const repo = await f.store.findRepository('bob', { sourceKind: kind, remoteRepoId: '10' })
+      const story = await f.manager.createStory('bob', { sourceKind: kind, remoteRepoId: '10', repositoryId: repo!.id,
+        storySubdir: 'story', title: 'Overridden', importPin: { commit: head, branch: 'main' } })
+      assert.ok(story.importDiagnostics?.length, 'a nested explicit override removes the inherited filter')
+    }
+  } catch (error) { if (error instanceof Response) throw new Error(await error.text()); throw error }
+  finally { await f.close() }
+})
+
 test('remote quotas reject oversize and unsafe trees; managed Stories remain durable', async () => {
   const f = await fixture()
   try {
@@ -163,6 +202,53 @@ test('quota eviction protects Thread metadata, unpushed branches and retained No
   } finally { await f.close() }
 })
 
+test('remote fork admission reserves base and retained draft checkout growth before materialization', async () => {
+  const f = await fixture(true)
+  const saver = SqliteSaver.fromConnString(':memory:')
+  try {
+    const story = await f.manager.createStory('alice', { sourceKind: 'github', title: 'Existing', remoteRepoId: '10', storySubdir: 'story' })
+    const [thread] = await f.store.listThreads('alice', story.id)
+    assert.ok(thread?.baseSha)
+    const base = thread.baseSha
+    const worktree = thread.worktreePath
+    await writeFile(join(worktree, 'story/large.md'), 'draft '.repeat(16384))
+    await git(worktree, 'add', 'story/large.md')
+    const tree = await git(worktree, 'write-tree')
+    const draft = await git(worktree, '-c', 'user.name=Test', '-c', 'user.email=test@local.invalid', 'commit-tree', tree, '-p', base, '-m', 'Draft')
+    await git(worktree, 'update-ref', 'refs/noveltea/drafts/' + thread.id + '/test', draft)
+    await git(worktree, 'reset', '--hard', base)
+    const ownerBytes = await diskBytes(join(f.workspace, 'remotes', 'alice'))
+    const globalBytes = await diskBytes(join(f.workspace, 'remotes'))
+    const manager = new StoryRepoManager(f.store, f.dir, 'oauth', f.hosting, { workspaceDir: f.workspace, sandbox: true,
+      limits: { ownerBytes: ownerBytes + 16384, globalBytes: globalBytes + 16384, storyBytes: 1e8, storyBlobs: 100 } })
+    // The existing checkout and another base checkout fit; the retained draft
+    // does not. Admission must count staged bytes even with no target present.
+    await manager.serializeAttachments(async () => {
+      await manager.admitFork('alice', story.id, { commitSha: base, draftSha: null }, 'before')
+      await manager.admitFork('alice', story.id, { commitSha: base, draftSha: draft }, 'after')
+      await assert.rejects(manager.admitFork('alice', story.id, { commitSha: base, draftSha: draft }, 'before'), status(413))
+    })
+    const channels = { ownerId: 'alice', threadId: thread.id, storyRoot: join(worktree, 'story'),
+      branchRef: 'refs/heads/' + thread.branchName, commitSha: base, draftSha: draft, objective: 'Retained draft' }
+    const checkpoint = { v: 4, id: 'quota-checkpoint', ts: new Date().toISOString(),
+      channel_versions: Object.fromEntries(Object.keys(channels).map(key => [key, 1])),
+      versions_seen: {}, channel_values: channels }
+    await saver.put({ configurable: { thread_id: JSON.stringify(['alice', thread.id]), checkpoint_ns: '' } },
+      checkpoint, { source: 'loop', step: 1, parents: {} })
+    const turns = new EmbeddedTurnService(f.store, manager, new SettingsService(f.store), {
+      runtime: { async run() { throw new Error('Unexpected agent invocation') } },
+      checkpointer: saver, steeringStore: new KyselySteeringStore(f.db.shared),
+    })
+    const worktrees = await git(story.repoPath, 'worktree', 'list', '--porcelain')
+    const refs = await git(story.repoPath, 'show-ref')
+    await assert.rejects(turns.forkThread({ ownerId: 'alice', threadId: thread.id, title: 'Quota rejected', checkpointId: checkpoint.id }), status(413))
+    assert.equal(await git(story.repoPath, 'worktree', 'list', '--porcelain'), worktrees)
+    assert.equal(await git(story.repoPath, 'show-ref'), refs)
+    assert.equal((await f.store.listThreads('alice', story.id)).length, 1)
+  } catch (error) { if (error instanceof Response) throw new Error(await error.text()); throw error }
+  finally { saver.db.close(); await f.close() }
+})
+
 test('an unsafe or over-size remote refresh leaves the previous default branch and Thread intact', async () => {
   const f = await fixture()
   try {
@@ -185,6 +271,54 @@ test('an unsafe or over-size remote refresh leaves the previous default branch a
     await assert.rejects(manager.createThread('alice', story.id, 'Submodule'), status(400))
     assert.equal(await git(story.repoPath, 'rev-parse', 'refs/remotes/origin/main'), f.firstSha)
   } finally { await f.close() }
+})
+
+test('failed live remote refresh restores config, refs, shallow boundaries and packs', async () => {
+  for (const converted of [true, false]) {
+    const f = await fixture(true)
+    try {
+      const story = await f.manager.createStory('alice', { sourceKind: 'github', title: 'Existing', remoteRepoId: '10', storySubdir: 'story' })
+      const [thread] = await f.store.listThreads('alice', story.id)
+      const keys = ['remote.origin.promisor', 'remote.origin.partialclonefilter']
+      if (converted) {
+        for (const key of keys) await git(story.repoPath, 'config', '--unset-all', key)
+      } else {
+        await git(story.repoPath, 'config', 'remote.origin.promisor', 'false')
+        await git(story.repoPath, 'config', 'remote.origin.partialclonefilter', 'blob:limit=1024')
+      }
+      const config = async () => Promise.all([...keys, 'remote.origin.url'].map(key =>
+        git(story.repoPath, 'config', '--get-all', key).catch((error: { code?: number }) => {
+          if (error.code !== 1) throw error
+          return null
+        })))
+      const beforeConfig = await config()
+      const gitPath = (name: string) => git(story.repoPath, 'rev-parse', '--path-format=absolute', '--git-path', name)
+      const packDir = await gitPath('objects/pack')
+      const beforePacks = (await readdir(packDir)).sort()
+      const shallow = await gitPath('shallow')
+      const beforeShallow = await readFile(shallow, 'utf8')
+      const beforeRef = await git(story.repoPath, 'rev-parse', 'refs/remotes/origin/main')
+      // Fail at the final live ref update, after the staged clone has passed.
+      await writeFile(join(f.source, 'story/record.md'), 'refresh')
+      await commit(f.source)
+      await git(f.source, 'push', f.bare, 'main')
+      f.renameRepository('org/renamed')
+      const lock = await gitPath('refs/remotes/origin/main.lock')
+      await mkdir(join(lock, '..'), { recursive: true })
+      await writeFile(lock, '', { flag: 'wx' })
+      try {
+        await assert.rejects(f.manager.createThread('alice', story.id, 'Failed refresh'), /cannot lock ref/)
+      } finally { await rm(lock, { force: true }) }
+      assert.deepEqual(await config(), beforeConfig)
+      assert.deepEqual((await readdir(packDir)).sort(), beforePacks)
+      assert.equal(await readFile(shallow, 'utf8'), beforeShallow)
+      assert.equal(await git(story.repoPath, 'rev-parse', 'refs/remotes/origin/main'), beforeRef)
+      assert.equal((await f.store.listThreads('alice', story.id)).length, 1)
+      assert.equal(await readFile(join(thread!.worktreePath, 'story/record.md'), 'utf8'), 'initial')
+      const refreshed = await f.manager.createThread('alice', story.id, 'Retry refresh')
+      assert.equal(await readFile(join(refreshed.worktreePath, 'story/record.md'), 'utf8'), 'refresh')
+    } finally { await f.close() }
+  }
 })
 
 test('GitHub and GitLab smart HTTP Git credentials are ephemeral, including on failure', async () => {

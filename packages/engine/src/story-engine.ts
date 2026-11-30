@@ -687,7 +687,7 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
     };
   }
 
-  async forkThread(input: ForkThreadInput, admit?: (revision: { commitSha: string; draftSha: string | null }) => Promise<void>): Promise<ThreadForkResult> {
+  async forkThread(input: ForkThreadInput, admit?: (revision: { commitSha: string; draftSha: string | null }, phase: "before" | "after") => Promise<void>): Promise<ThreadForkResult> {
     const parsed = forkThreadSchema.parse(input);
     const sourceKey = threadCheckpointKey(parsed.ownerId, parsed.sourceThreadId);
     const targetKey = threadCheckpointKey(parsed.ownerId, parsed.targetThreadId);
@@ -730,6 +730,7 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
         draftSha: sourceValues.draftSha,
         targetThreadId: parsed.targetThreadId,
         draftStep: sourceValues.activeUnits?.[0]?.draftStep ?? (sourceValues.draftSha ? randomUUID() : undefined),
+        beforeCheckout: admit ? revision => admit(revision, "before") : undefined,
       });
       if (forked.storyRoot !== lockedPath) {
         if (this.#running.has(forked.storyRoot)) {
@@ -740,9 +741,9 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
         this.#running.add(realTargetLock);
       }
       try {
-        // The embedding service can reject workspace admission before a durable
-        // checkpoint exists; the same rollback path removes the fork.
-        await admit?.(forked);
+        // Recheck actual storage before a durable checkpoint exists; the
+        // same rollback path removes a fork that exceeded its estimate.
+        await admit?.(forked, "after");
         await copyForkCheckpoint(this.#checkpointer, targetKey, parsed.targetThreadId, selected, sourceTuple, forked);
       } catch (error) {
         await forked.rollback();

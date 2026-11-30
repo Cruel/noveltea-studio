@@ -307,6 +307,7 @@ export async function openThreadWorktree(storyRoot: string) {
       draftSha,
       targetThreadId,
       draftStep,
+      beforeCheckout,
     }: {
       targetStoryRoot: string;
       targetBranch: string;
@@ -314,6 +315,7 @@ export async function openThreadWorktree(storyRoot: string) {
       draftSha?: string | null;
       targetThreadId: string;
       draftStep?: string;
+      beforeCheckout?: (revision: { commitSha: string; draftSha: string | null }) => Promise<void>;
     }) {
       const verifiedCommit = await verifyCommit(commitSha);
       const verifiedDraft = draftSha ? await verifyCommit(draftSha) : null;
@@ -323,6 +325,7 @@ export async function openThreadWorktree(storyRoot: string) {
       }
       const { branchName, branchRef } = await resolveForkBranch(targetBranch);
       const resolvedTarget = await prepareTargetWorktreePath(targetStoryRoot);
+      await beforeCheckout?.({ commitSha: verifiedCommit, draftSha: verifiedDraft });
       const sparse = await git("config", "--bool", "core.sparseCheckout").catch(() => "") === "true";
       await git("worktree", "add", ...(sparse ? ["--no-checkout"] : []), "-b", branchName, resolvedTarget, verifiedCommit);
       const realTargetRoot = await realpath(resolvedTarget);

@@ -16,12 +16,17 @@ import { assertNonoverlap, type StudioStore, type StoryInput, type ThreadInput, 
 
 type Stories = RuntimeStory
 const exec = promisify(execFile)
-async function git(cwd: string, ...args: string[]) {
+async function gitOutput(cwd: string, ...args: string[]) {
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1' }
   for (const name of [...Object.keys(env).filter(key => /^GIT_(CONFIG|TRACE)/.test(key) && !['GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL'].includes(key)), 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_PREFIX', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) {
     delete (env as NodeJS.ProcessEnv)[name]
   }
-  return (await exec('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env, maxBuffer: 32 * 1024 * 1024 })).stdout.trim()
+  return (await exec('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env, maxBuffer: 32 * 1024 * 1024 })).stdout
+}
+
+async function git(cwd: string, ...args: string[]) {
+  const output = await gitOutput(cwd, ...args)
+  return output.endsWith('\0') ? output : output.trim()
 }
 
 function segment(value: string) {
@@ -182,12 +187,28 @@ export class StoryRepoManager {
       // unexpected objects rather than copying arbitrary repository files.
       if (files.some(name => !/^pack-[a-f0-9]{40,64}\.(pack|idx|promisor|rev)$/.test(name)))
         throw authError(409, 'Unexpected staged Git pack layout.')
-      const imported: string[] = []
+      const undo: (() => Promise<unknown>)[] = []
       const shallow = await git(story.repoPath, 'rev-parse', '--path-format=absolute', '--git-path', 'shallow')
       const priorShallow = await readFile(shallow, 'utf8').catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return null; throw error })
-      let changedShallow = false
-      const priorURL = await git(story.repoPath, 'config', '--get', 'remote.origin.url')
-      let changedURL = false
+      // Every successful live mutation records its inverse immediately.
+      // The final atomic ref update is the commit point of this refresh.
+      const setConfig = async (key: string, value: string) => {
+        const prior = await gitOutput(story.repoPath, 'config', '--local', '--null', '--get-all', key)
+          .then(raw => raw.split('\0').slice(0, -1), (error: { code?: number }) => {
+            if (error.code !== 1) throw error
+            return []
+          })
+        if (prior.length === 1 && prior[0] === value) return
+        await git(story.repoPath, 'config', '--local', '--replace-all', key, value)
+        undo.push(async () => {
+          if (!prior.length) {
+            await git(story.repoPath, 'config', '--local', '--unset-all', key)
+          } else {
+            await git(story.repoPath, 'config', '--local', '--replace-all', key, prior[0]!)
+            for (const previous of prior.slice(1)) await git(story.repoPath, 'config', '--local', '--add', key, previous)
+          }
+        })
+      }
       try {
         for (const file of files.sort((a, b) => Number(a.endsWith('.idx')) - Number(b.endsWith('.idx')))) {
           const destination = join(packDir, file)
@@ -196,7 +217,7 @@ export class StoryRepoManager {
           try {
             await copyFile(join(from, 'pack', file), temporary)
             await rename(temporary, destination)
-            imported.push(destination)
+            undo.push(() => rm(destination, { force: true }))
           } finally { await rm(temporary, { force: true }) }
         }
         // Only real missing parents justify shallow markers. Preserve old
@@ -213,24 +234,24 @@ export class StoryRepoManager {
         const nextShallow = [...roots].sort().join('\n') + '\n'
         if (roots.size && nextShallow !== priorShallow) {
           const temporary = shallow + '.incoming-' + randomUUID()
-          try { await writeFile(temporary, nextShallow, { flag: 'wx' }); await rename(temporary, shallow); changedShallow = true }
+          try {
+            await writeFile(temporary, nextShallow, { flag: 'wx' })
+            await rename(temporary, shallow)
+            undo.push(() => priorShallow === null ? rm(shallow, { force: true }) : writeFile(shallow, priorShallow))
+          }
           finally { await rm(temporary, { force: true }) }
         }
-        await git(story.repoPath, 'config', 'remote.origin.promisor', 'true')
-        await git(story.repoPath, 'config', 'remote.origin.partialclonefilter', 'blob:none')
+        await setConfig('remote.origin.promisor', 'true')
+        await setConfig('remote.origin.partialclonefilter', 'blob:none')
         await this.cache.validateTree(story.repoPath, commit, story.storySubdir)
-        if (priorURL !== cloneURL) {
-          await git(story.repoPath, 'remote', 'set-url', 'origin', cloneURL)
-          changedURL = true
-        }
-        await git(story.repoPath, 'update-ref', ref, commit)
+        await setConfig('remote.origin.url', cloneURL)
+        await git(story.repoPath, 'update-ref', ref, commit, oldTip)
       } catch (error) {
-        if (changedURL) await git(story.repoPath, 'remote', 'set-url', 'origin', priorURL)
-        if (changedShallow) {
-          if (priorShallow === null) await rm(shallow, { force: true })
-          else await writeFile(shallow, priorShallow)
+        const failures: unknown[] = []
+        for (const rollback of undo.reverse()) {
+          try { await rollback() } catch (failure) { failures.push(failure) }
         }
-        for (const file of imported.reverse()) await rm(file, { force: true })
+        if (failures.length) throw new AggregateError([error, ...failures], 'Remote refresh rollback failed.')
         throw error
       }
     } finally {
@@ -480,11 +501,19 @@ export class StoryRepoManager {
     return this.cache.serialize(operation)
   }
 
-  async admitFork(ownerId: string, storyId: string, revision: { commitSha: string; draftSha: string | null }) {
+  async admitFork(ownerId: string, storyId: string, revision: { commitSha: string; draftSha: string | null }, phase: 'before' | 'after') {
     const story = await this.store.getStory(ownerId, storyId, this.dataDir)
     if (story.sourceKind !== 'github' && story.sourceKind !== 'gitlab') return
-    await this.cache.validateTree(story.repoPath, revision.draftSha ?? revision.commitSha, story.storySubdir)
-    await this.cache.enforce(ownerId, story.repoPath)
+    // The engine checks out the base before materializing any retained draft.
+    // Reserve both trees conservatively under serializeAttachments' storage
+    // lock, and enforce measured usage after the checkout.
+    let stagedBytes = 0
+    if (phase === 'before') {
+      stagedBytes = await this.cache.validateTree(story.repoPath, revision.commitSha, story.storySubdir)
+      if (revision.draftSha && revision.draftSha !== revision.commitSha)
+        stagedBytes += await this.cache.validateTree(story.repoPath, revision.draftSha, story.storySubdir)
+    }
+    await this.cache.enforce(ownerId, story.repoPath, stagedBytes)
   }
 
   async prepareFork(ownerId: string, sourceThreadId: string, name: string) {

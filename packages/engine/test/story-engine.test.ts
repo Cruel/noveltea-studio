@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -2848,6 +2848,24 @@ test("forkThread forks from historical draftSha, approval pause, and commitSha w
   });
   t.after(() => reviewForkEngine.close());
 
+  // Admission must run before Git creates a worktree, even for a retained draft.
+  const deniedRoot = join(forkBase, "fork-denied");
+  await assert.rejects(reviewForkEngine.forkThread({
+    ownerId: turn.ownerId,
+    sourceThreadId: turn.threadId,
+    targetThreadId: "fork-denied",
+    targetStoryRoot: deniedRoot,
+    checkpointId: reviewCheckpoint.checkpointId,
+  }, async (revision, phase) => {
+    assert.equal(phase, "before");
+    assert.equal(revision.commitSha, f.base);
+    assert.equal(revision.draftSha, historicalDraftSha);
+    await assert.rejects(stat(deniedRoot), { code: "ENOENT" });
+    throw new Error("Fork quota admission refused");
+  }), /Fork quota admission refused/);
+  assert.equal(f.git("branch", "--list", "thread-fork-denied"), "");
+  assert.equal(await reviewForkEngine.inspectThread({ ownerId: turn.ownerId, threadId: "fork-denied" }), null);
+  const admissionPhases: string[] = [];
   const reviewFork = await reviewForkEngine.forkThread({
     ownerId: turn.ownerId,
     sourceThreadId: turn.threadId,
@@ -2855,7 +2873,14 @@ test("forkThread forks from historical draftSha, approval pause, and commitSha w
     targetStoryRoot: reviewForkRoot,
     targetBranch: "fork-review-branch",
     checkpointId: reviewCheckpoint.checkpointId,
+  }, async (revision, phase) => {
+    admissionPhases.push(phase);
+    assert.equal(revision.commitSha, f.base);
+    assert.equal(revision.draftSha, historicalDraftSha);
+    if (phase === "before") await assert.rejects(stat(reviewForkRoot), { code: "ENOENT" });
+    else assert.match(await readFile(join(reviewForkRoot, "characters/mara.md"), "utf8"), /misty pier/);
   });
+  assert.deepEqual(admissionPhases, ["before", "after"]);
   assert.equal(reviewFork.commitSha, f.base);
   assert.equal(reviewFork.draftSha, historicalDraftSha);
   assert.equal(reviewFork.branchRef, "refs/heads/fork-review-branch");
