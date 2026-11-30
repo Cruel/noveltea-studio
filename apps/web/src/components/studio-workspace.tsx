@@ -75,6 +75,7 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
           queryClient.invalidateQueries({ queryKey: ['workspace'] }),
           queryClient.invalidateQueries({ queryKey: ['repository-catalog'] }),
           queryClient.invalidateQueries({ queryKey: ['repository-detail'] }),
+          queryClient.invalidateQueries({ queryKey: ['dashboard'], refetchType: 'none' }),
         ])
         await router.invalidate({ sync: true })
       }
@@ -155,6 +156,7 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
                 queryClient.invalidateQueries({ queryKey: ['workspace'] }),
                 queryClient.invalidateQueries({ queryKey: ['repository-catalog'] }),
                 queryClient.invalidateQueries({ queryKey: ['repository-detail'] }),
+                queryClient.invalidateQueries({ queryKey: ['dashboard'], refetchType: 'none' }),
               ])
               await goStory(result.id)
               return 'navigated'
@@ -167,7 +169,7 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
       </DialogContent>
     </Dialog>
     <DeleteThreadDialog kind={deleteTarget?.kind} title={deleteTarget?.title} busy={busy} error={actionError} trigger={deleteTrigger}
-      onClose={() => setDeleteTarget(null)} onConfirm={() => { if (deleteTarget) mutation.mutate(async () => { await changeCatalogLifecycle({ data: { kind: deleteTarget.kind, id: deleteTarget.id, action: 'delete', confirmed: true } }); await Promise.all([queryClient.invalidateQueries({ queryKey: ['workspace'] }), queryClient.invalidateQueries({ queryKey: ['repository-catalog'] }), queryClient.invalidateQueries({ queryKey: ['repository-detail'] })]); if (deleteTarget.kind === 'story') await navigate({ to: '/' }); else await goStory(deleteTarget.storyId); return 'navigated' }) }} />
+      onClose={() => setDeleteTarget(null)} onConfirm={() => { if (deleteTarget) mutation.mutate(async () => { await changeCatalogLifecycle({ data: { kind: deleteTarget.kind, id: deleteTarget.id, action: 'delete', confirmed: true } }); await Promise.all([queryClient.invalidateQueries({ queryKey: ['workspace'] }), queryClient.invalidateQueries({ queryKey: ['repository-catalog'] }), queryClient.invalidateQueries({ queryKey: ['repository-detail'] }), queryClient.invalidateQueries({ queryKey: ['dashboard'], refetchType: 'none' })]); if (deleteTarget.kind === 'story') await navigate({ to: '/' }); else await goStory(deleteTarget.storyId); return 'navigated' }) }} />
     {thread && !archived && <SettingsOverlay key={thread.id} open={threadSettingsId === thread.id} threadId={thread.id}
       trigger={threadSettingsTrigger} onClose={() => setThreadSettingsId(null)} />}
   </main>

@@ -1133,7 +1133,7 @@ for (const mobile of [false, true]) {
       await deleteStory.getByRole('button', { name: 'Cancel', exact: true }).click()
       await page.getByRole('button', { name: 'Delete Story', exact: true }).click()
       await deleteStory.getByRole('button', { name: 'Delete Story', exact: true }).click()
-      await page.getByText('Select or create a Story', { exact: true }).waitFor()
+      await page.getByRole('heading', { name: 'Dashboard', exact: true }).waitFor()
       await page.getByRole('link', { name: 'Repositories', exact: true }).click()
       const managedRepo = page.getByRole('link', { name: /Studio-managed/ }).first()
       const removedRepo = await managedRepo.getAttribute('href')

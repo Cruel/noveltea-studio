@@ -30,14 +30,14 @@ function RepositoryDetails() {
   const query = useQuery({ queryKey: ['repository-detail', repositoryId, user.id], queryFn: () => getRepositoryDetails({ data: { repositoryId: z.string().uuid().parse(repositoryId) } }), retry: false, refetchOnWindowFocus: false })
   const mutation = useMutation({
     mutationFn: () => rebindRepository({ data: { repositoryId, connectionId } }),
-    onSuccess: async () => { await Promise.all([query.refetch(), client.invalidateQueries({ queryKey: ['repository-catalog'] }), client.invalidateQueries({ queryKey: ['workspace'] })]); setConnectionId('') },
+    onSuccess: async () => { await Promise.all([query.refetch(), client.invalidateQueries({ queryKey: ['repository-catalog'] }), client.invalidateQueries({ queryKey: ['workspace'] }), client.invalidateQueries({ queryKey: ['dashboard'], refetchType: 'none' })]); setConnectionId('') },
   })
   const lifecycle = useMutation({
     mutationFn: (action: 'archive' | 'restore' | 'delete') => changeCatalogLifecycle({ data: action === 'delete'
       ? { kind: 'repository', id: repositoryId, action, confirmed: true }
       : { kind: 'repository', id: repositoryId, action } }),
     onSuccess: async (_, action) => {
-      await Promise.all([client.invalidateQueries({ queryKey: ['repository-catalog'] }), client.invalidateQueries({ queryKey: ['workspace'] })])
+      await Promise.all([client.invalidateQueries({ queryKey: ['repository-catalog'] }), client.invalidateQueries({ queryKey: ['workspace'] }), client.invalidateQueries({ queryKey: ['dashboard'], refetchType: 'none' })])
       if (action === 'delete') await navigate({ to: '/repos' })
       else await query.refetch()
       setDeleteOpen(false)

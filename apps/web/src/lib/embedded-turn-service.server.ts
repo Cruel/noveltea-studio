@@ -345,7 +345,7 @@ export class EmbeddedTurnService implements TurnService {
       this.running.delete(id)
       // A successfully deleted Thread has no durable view to refresh.
       if (!deletesThread || !succeeded) this.changed(key)
-      else this.versions.delete(id)
+      else { this.versions.delete(id); this.dashboardChanged(key.ownerId) }
     }
   }
 
@@ -437,6 +437,7 @@ export class EmbeddedTurnService implements TurnService {
           await this.store.setCatalogArchive(ownerId, kind, id, true)
           return
         }
+        for (const key of keys) await this.repos.quiesceThread(ownerId, key.threadId)
         for (const key of keys) await this.repos.preflightThreadDeletion(ownerId, key.threadId)
         if (kind === 'repository') {
           const expected = await Promise.all(keys.map(async key => (await this.store.getThread(ownerId, key.threadId)).worktreePath))
@@ -453,7 +454,8 @@ export class EmbeddedTurnService implements TurnService {
           await this.store.deleteCatalogParent(ownerId, kind, id)
         }
       }
-      await lock(0)
+      try { await lock(0) }
+      finally { this.dashboardChanged(ownerId) }
     })
   }
 

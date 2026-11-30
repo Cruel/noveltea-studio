@@ -10,7 +10,7 @@ import { PostgresSaver } from '@langchain/langgraph-checkpoint-postgres'
 import { withDisposablePostgres } from '../src/db/disposable-postgres'
 import type { DatabaseOptions } from '../src/db/kysely-connection'
 import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite'
-import { ACTIVE_NOVELTEA_SKILLS, type PiRunRequest, type PiRuntimeProvider } from '@noveltea/engine'
+import { ACTIVE_NOVELTEA_SKILLS, piSessionPathSegment, type PiRunRequest, type PiRuntimeProvider } from '@noveltea/engine'
 import { openCurrentTestDatabase as openMigratedDatabase } from './current-schema-fixture'
 import { StudioStore } from '../src/db/studio-store'
 import { KyselySteeringStore } from '../src/db/steering-store'
@@ -583,7 +583,8 @@ async function hitlFixture(t: import('node:test').TestContext, steps: Step[], ex
     try { const frame = await readFrame(reader); assert.equal(frame.name, 'snapshot'); return frame.data as ThreadView }
     finally { await reader.cancel() }
   }
-  return { key, base, steps, inspect, settle, snapshot, request, store, source, gitAt: git, repos, story,
+  return { key, base, steps, inspect, settle, snapshot, request, store, source, gitAt: git, repos, story, root,
+    subscribeDashboard: (listener: () => void) => embedded.subscribeDashboard(ownerId, listener),
     lifecycle: (kind: 'repository' | 'story' | 'thread', id: string, action: 'archive' | 'restore' | 'delete', owner = key.ownerId) => service.catalogLifecycle(owner, kind, id, action),
     get inspector() { return worker?.inspector ?? embedded.inspector },
     deleteThread: (target = key) => service.deleteThread(target),
@@ -986,6 +987,11 @@ async function deletionWorkflow(t: import('node:test').TestContext, database?: D
   const forkKey = { ...f.key, threadId: (await fork.json()).threadId as string }
   const forkBefore = await f.checkpointIds(forkKey)
   assert.ok(forkBefore.length)
+  const session = (threadId: string) => join(f.root, 'data', 'pi-sessions', piSessionPathSegment(f.key.ownerId), piSessionPathSegment(threadId))
+  for (const id of [f.key.threadId, forkKey.threadId]) {
+    await mkdir(session(id), { recursive: true })
+    await writeFile(join(session(id), 'retained.jsonl'), 'session')
+  }
   await assert.rejects(f.deleteThread({ ...f.key, ownerId: 'other' }))
   assert.deepEqual(await f.checkpointIds(), ids)
   await writeFile(join(row.worktreePath, 'uncommitted.md'), 'Do not lose me')
@@ -1024,6 +1030,8 @@ async function deletionWorkflow(t: import('node:test').TestContext, database?: D
   assert.equal(f.gitAt(f.source, 'rev-parse', 'HEAD'), f.base)
   assert.equal(f.gitAt(f.source, 'status', '--porcelain'), '')
   assert.deepEqual(await f.checkpointIds(forkKey), forkBefore)
+  await assert.rejects(stat(session(f.key.threadId)), { code: 'ENOENT' })
+  assert.equal(await readFile(join(session(forkKey.threadId), 'retained.jsonl'), 'utf8'), 'session')
   f.steps.push(dispatch(), request => tool(request, 'edit', { path: 'characters/mara.md', oldText: 'harbor', newText: 'bay' }), finish)
   assert.equal((await f.request('POST', { objective: 'Independent edit', mode: 'collaborative' }, '', forkKey)).status, 202)
   const independent = await f.settle(forkKey)
@@ -1098,7 +1106,11 @@ test('catalog lifecycle removes only the selected Studio-owned repository storag
   await f.lifecycle('thread', thread.id, 'delete')
   assert.equal(f.gitAt(managed.repoPath, 'for-each-ref', '--format=%(refname)', 'refs/heads/' + thread.branchName), '')
   assert.equal(f.gitAt(managed.repoPath, 'rev-parse', 'refs/noveltea/history/' + head), head)
-  await f.lifecycle('repository', managed.repositoryId, 'delete')
+  let invalidations = 0
+  const unsubscribe = f.subscribeDashboard(() => invalidations++)
+  try { await f.lifecycle('repository', managed.repositoryId, 'delete') }
+  finally { unsubscribe() }
+  assert.ok(invalidations > 0, 'Dashboard must invalidate even when deleting an empty Repository')
   await assert.rejects(stat(managed.repoPath))
   assert.ok(await stat(f.source))
 })
