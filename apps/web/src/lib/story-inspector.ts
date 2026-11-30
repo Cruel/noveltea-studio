@@ -5,11 +5,12 @@ export type StoryFile = { path: string; size: number; wordCount?: number }
 export type StoryCommit = { sha: string; subject: string }
 export type StoryHistoryPage = { commits: StoryCommit[]; nextOffset: number | null }
 export type StoryCheckpoint = { checkpointId: string; commitSha: string; draftSha: string | null; createdAt: string | null }
+export type DurationRange = { min_minutes: number; max_minutes: number }
 export type Catalog = {
   revision: string; commitSha: string; draftSha: string | null
   records: StoryRecord[]; files: StoryFile[]; diagnostics: { code: string; message: string; path?: string }[]
   valid: boolean; readiness: Record<string, string>; approvedReadiness: Record<string, string>
-  totalWordCount: number | null; routes: { id: string; wordCount: number | null; totalMinutes: number | null }[]
+  totalWordCount: number | null; routes: { id: string; wordCount: number | null; totalMinutes: DurationRange | null }[]
   stagedPaths: string[]; verifiedPaths: string[]; milestoneIds: string[]
 }
 export type StoryDiff = { revision: string; base: string | null; files: { path: string; patch: string }[] }

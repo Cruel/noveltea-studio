@@ -25,7 +25,11 @@ const catalog: Catalog = {
   records: [{ id: 'milestone.one', type: 'milestone', path: 'milestones/one.md', title: 'One', status: 'draft' },
     { id: 'authored-content.text', type: 'authored-content', path: 'authored-content/text.md', title: 'Text', status: 'draft', wordCount: 42 }],
   files: [{ path: 'milestones/one.md', size: 100 }, { path: 'authored-content/text.md', size: 150, wordCount: 42 }], diagnostics: [], readiness: { foundation: 'passed' }, approvedReadiness: {},
-  totalWordCount: 42, routes: [{ id: 'route', wordCount: 42, totalMinutes: 3 }], stagedPaths: [], verifiedPaths: [], milestoneIds: [],
+  totalWordCount: 42, routes: [
+    { id: 'range', wordCount: 42, totalMinutes: { min_minutes: 3.5, max_minutes: 8 } },
+    { id: 'exact', wordCount: 42, totalMinutes: { min_minutes: 5, max_minutes: 5 } },
+    { id: 'unknown', wordCount: null, totalMinutes: null },
+  ], stagedPaths: [], verifiedPaths: [], milestoneIds: [],
 }
 test('Story inspector has five tabs and Outline groups native records and activity', () => {
   const html = renderToStaticMarkup(<Inspector />)
@@ -41,6 +45,9 @@ test('Story inspector has five tabs and Outline groups native records and activi
   assert.deepEqual(recordHighlights(catalog, verified), { 'authored-content.text': 'verified' })
   const outline = renderToStaticMarkup(<Outline catalog={catalog} highlights={highlights} open={() => {}} />)
   for (const value of ['Milestones', 'Authored Content', 'working', 'staged', '42', 'passed']) assert.match(outline, new RegExp(value))
+  assert.match(outline, /3\.5–8 min/)
+  assert.match(outline, /5 min/)
+  assert.match(outline, /Unknown min/)
 })
 test('Explorer and Diff render read-only content without executing markup', () => {
   const explorer = renderToStaticMarkup(<Explorer files={catalog.files} selected="milestones/one.md" select={() => {}}

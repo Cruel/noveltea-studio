@@ -16,7 +16,7 @@ import type { ThreadView } from '../lib/turn-service'
 import { getStagedDiff, getThreadView, postFork, postResume } from '../lib/turn-client'
 import { getStoryCatalog, getStoryDiff, getStoryFile, getStoryCheckpoints, getStoryHistory } from '../lib/studio.functions'
 import { subscribeThreadEvents, threadEventRefreshesView } from '../lib/thread-events'
-import { applyInspectorEvent, inspectorEventRefreshesCatalog, recordHighlights, snapshotActivity, type Activity, type Catalog, type InspectorRevision, type InspectorSelection, type InspectorTab, type TraceHighlight, type Highlight, type StoryDiff, type StoryFile } from '../lib/story-inspector'
+import { applyInspectorEvent, inspectorEventRefreshesCatalog, recordHighlights, snapshotActivity, type Activity, type Catalog, type DurationRange, type InspectorRevision, type InspectorSelection, type InspectorTab, type TraceHighlight, type Highlight, type StoryDiff, type StoryFile } from '../lib/story-inspector'
 
 const groups: Record<string, string> = {
   'creative-direction': 'Creative Direction', arc: 'Arcs', milestone: 'Milestones', character: 'Characters',
@@ -35,6 +35,11 @@ function Disclosure({ title, children, defaultOpen = false }: { title: React.Rea
 }
 const highlightClasses = { working: 'bg-working-bg text-working', staged: 'bg-staged-bg text-staged', verified: 'bg-verified-bg text-verified' }
 
+function formatDuration(range: DurationRange | null): string {
+  if (!range || !Number.isFinite(range.min_minutes) || !Number.isFinite(range.max_minutes)) return 'Unknown'
+  return range.min_minutes === range.max_minutes ? String(range.min_minutes) : `${range.min_minutes}–${range.max_minutes}`
+}
+
 export function Outline({ catalog, highlights, open, traceHighlight, onFocusGraph }: {
   catalog: Catalog; highlights: Record<string, Highlight>; open: (path: string) => void
   traceHighlight?: TraceHighlight; onFocusGraph?: (recordId: string) => void
@@ -45,7 +50,7 @@ export function Outline({ catalog, highlights, open, traceHighlight, onFocusGrap
       <CardHeader><CardTitle>Native validation</CardTitle><Badge variant={catalog.valid ? 'secondary' : 'destructive'}>{catalog.valid ? 'Native validation passed' : 'Native validation reported issues'}</Badge></CardHeader>
       <CardContent className="grid gap-2">
         <div>{catalog.totalWordCount ?? 'Unknown'} authored words · {catalog.routes.length} routes</div>
-        {catalog.routes.map((route, i) => <div className="muted" key={route.id}>Route {i + 1}: {route.wordCount ?? 'Unknown'} words · {route.totalMinutes ?? 'Unknown'} min</div>)}
+        {catalog.routes.map((route, i) => <div className="muted" key={route.id}>Route {i + 1}: {route.wordCount ?? 'Unknown'} words · {formatDuration(route.totalMinutes)} min</div>)}
         {Object.entries(catalog.readiness).map(([stage, status]) => <div key={stage} className="flex flex-wrap items-center gap-1"><span>{stage}</span><Badge variant="outline">{status} (design)</Badge><Badge variant="outline">{catalog.approvedReadiness[stage] ?? 'unknown'} (approved)</Badge></div>)}
         {catalog.diagnostics.length > 0 && <Disclosure title={catalog.diagnostics.length + ' diagnostics'}>
           {catalog.diagnostics.map((d, i) => <p className="wrap-anywhere" key={i}>{d.path ? d.path + ': ' : ''}{d.code} — {d.message}</p>)}</Disclosure>}
