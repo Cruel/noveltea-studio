@@ -121,7 +121,7 @@ export function createTurnNodes(
         ...leadTools((decision) => { decisions.push(decision); }, Boolean(state.draftSha)),
       ],
       prompt: `Reassess any pending Work units against the current Story. Dispatch the next bounded Work unit with an updated plan, ask the author a Question set, or finish the Turn. Use exactly one control tool.\n` +
-        `Objective: ${state.objective}\nMode: ${state.mode}\nFoundation approval required: ${state.requireFoundationApproval}\n` +
+        `Objective: ${state.objective}\nMode: ${state.mode}\nStory has Foundation: ${storyHasFoundation}\nFoundation approval required: ${!storyHasFoundation && state.requireFoundationApproval}\n` +
         `Plan: ${JSON.stringify(state.plan)}${stagedContext}${lastValidation}${formatAuthorContext(state.authorResponses)}` +
         (steering.length ? `\nSteering for the remaining Work units: ${JSON.stringify(steering)}` : "") +
         `\nReadiness: ${readiness.output}\nMetrics: ${metrics.output}`,
@@ -335,7 +335,10 @@ export function createTurnNodes(
     const authorPrompts: QuestionSetPrompt[] = [];
     let completed: boolean;
     try {
+      const blockers = state.reviewerFeedback.flatMap((review) => review.blockers);
+      const repair = blockers.length > 0;
       const skillNames = new Set<NovelTeaSkillName>(["nt-catalog", ...unit.skills]);
+      if (repair) skillNames.delete("nt-narrative-review");
       const milestoneContext = unit.milestone
         ? `\nMilestone: ${unit.milestone.id} (readiness stage: ${unit.milestone.stage})`
         : "";
@@ -343,10 +346,11 @@ export function createTurnNodes(
         (state.validationFeedback.diagnostics.length || state.validationFeedback.protectionUnverified || state.validationFeedback.milestoneReadiness)
         ? `\nRepair the staged draft using these native validation findings: ${JSON.stringify(state.validationFeedback)}\n`
         : "";
-      const blockers = state.reviewerFeedback.flatMap((review) => review.blockers);
-      const editorialContext = blockers.length
-        ? `\nResolve these Editorial review blockers in the Story: ${JSON.stringify(blockers)}\n`
-        : "";
+      const assignment = repair
+        ? `Repair assignment: Resolve these Editorial review blockers in the Story: ${JSON.stringify(blockers)}\n` +
+          (unit.reviewOnly ? "" : `Original Work unit deliverable: ${unit.objective}\n`) +
+          "Inspect only the relevant records and dependencies, make the smallest coherent corrections, and preserve unrelated Story content."
+        : `Work unit: ${unit.objective}`;
       completed = await runPi(state, context, {
         role: "author", sessionId: writerSessionId,
         skills: [...skillNames].map((name) => inventory.get(name)),
@@ -359,9 +363,11 @@ export function createTurnNodes(
             authorPrompts.push(prompt);
           }),
         ],
-        prompt: `Turn objective: ${state.objective}\nWork unit: ${unit.objective}${milestoneContext}${formatAuthorContext(state.authorResponses)}\n${validationContext}${editorialContext}` +
+        prompt: `Turn objective: ${state.objective}\n${assignment}${milestoneContext}${formatAuthorContext(state.authorResponses)}\n${validationContext}` +
           (state.writerSessionId && !validationContext ? "Continue the Work unit from its staged files.\n" : "") +
-          "Use the supplied tools and skills to edit canonical draft records in /story. Stay within the Work unit objective, or call ask_author without making writes if blocked on author direction.",
+          "Use the supplied tools and skills to edit canonical draft records in /story. Stay within " +
+          (repair ? "the repair assignment" : "the Work unit objective") +
+          ", or call ask_author without making writes if blocked on author direction.",
       });
     } finally {
       await workspace.dispose?.();

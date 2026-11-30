@@ -5,7 +5,7 @@ import { requiredSandboxFactory } from "./docker-workspace-backend.js";
 import { createLocalWorkspaceBackend } from "./local-workspace-backend.js";
 import type { NovelteaNarrativeRequest } from "./noveltea-narrative.js";
 import type { PiRunRequest, PiRunResult, RoleScope } from "./pi-runtime.js";
-import { authorRoleScope, needsBoundedPlanner, resolveRoleProfile } from "./role-profiles.js";
+import { authorRoleScope, resolveRoleProfile } from "./role-profiles.js";
 import type { WorkspaceBackendContext, WorkspaceToolBackend } from "./workspace-backend.js";
 import { resolveInstalledSkills } from "./skills.js";
 import type { StudioGraphOptions } from "./story-engine.js";
@@ -264,7 +264,7 @@ export function createTurnRuntime(
     const { signal } = context;
     const profiles = context.activity?.roleProfiles ?? options.roleProfiles;
     const roleScope: RoleScope = request.role === "author"
-      ? authorRoleScope(state.activeUnits[0]?.skills ?? [], profiles)
+      ? authorRoleScope((state.activeUnits[0]?.skills ?? []).filter((name) => request.skills.some((skill) => skill.name === name)), profiles)
       : request.role === "reviewer" && lens ? `reviewer:${lens}` : request.role;
     const roleConfig = resolveRoleProfile(roleScope, profiles, options.roles);
     const piStarted = performance.now();
@@ -297,7 +297,6 @@ export function createTurnRuntime(
               author: resolveRoleProfile("author", profiles, options.roles),
               reviewer: resolveRoleProfile("reviewer", profiles, options.roles),
             },
-            boundedSingleStageUnits: needsBoundedPlanner(profiles, options.roles),
           } : {}),
           extensions,
           signal,

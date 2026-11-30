@@ -10,7 +10,6 @@ import { fileURLToPath } from "node:url";
 import {
   StoryEngine,
   createPiRuntimeProvider,
-  isLunaModelId,
   resolveInstalledSkills,
   runNovelteaNarrative,
   type PiRunRequest,
@@ -82,7 +81,7 @@ interface ScenarioTelemetry {
   readonly model: string;
   readonly provider: string;
   readonly thinking: string;
-  readonly boundedUnits: boolean;
+  readonly unitSizing: "adaptive";
   readonly passed: boolean;
   readonly error?: string;
   readonly startedAt: string;
@@ -313,11 +312,10 @@ async function collectStoryMarkdownFiles(storyRoot: string): Promise<Map<string,
 
 function rolesForModel(provider: string, modelId: string) {
   const spec = modelId.includes("/") ? modelId : `${provider}/${modelId}`;
-  const thinking = isLunaModelId(modelId) ? ("high" as const) : ("medium" as const);
+  const thinking = spec.endsWith("/gpt-6-luna") ? ("high" as const) : ("medium" as const);
   return {
     spec,
     thinking,
-    boundedUnits: isLunaModelId(modelId),
     roles: {
       planner: { model: spec, thinking },
       author: { model: spec, thinking },
@@ -429,7 +427,6 @@ for (const modelId of DEFAULT_MODELS) {
           defaultProvider: DEFAULT_PROVIDER,
           defaultModel: modelCfg.spec,
           defaultThinking: modelCfg.thinking,
-          boundedSingleStageUnits: modelCfg.boundedUnits,
         }),
       );
 
@@ -563,7 +560,7 @@ for (const modelId of DEFAULT_MODELS) {
           model: modelId,
           provider: DEFAULT_PROVIDER,
           thinking: modelCfg.thinking,
-          boundedUnits: modelCfg.boundedUnits,
+          unitSizing: "adaptive",
           passed,
           ...(errorMessage ? { error: errorMessage } : {}),
           startedAt,
@@ -619,7 +616,6 @@ for (const modelId of DEFAULT_MODELS) {
           defaultProvider: DEFAULT_PROVIDER,
           defaultModel: modelCfg.spec,
           defaultThinking: modelCfg.thinking,
-          boundedSingleStageUnits: modelCfg.boundedUnits,
         }),
       );
 
@@ -778,7 +774,7 @@ for (const modelId of DEFAULT_MODELS) {
           model: modelId,
           provider: DEFAULT_PROVIDER,
           thinking: modelCfg.thinking,
-          boundedUnits: modelCfg.boundedUnits,
+          unitSizing: "adaptive",
           passed,
           ...(errorMessage ? { error: errorMessage } : {}),
           startedAt,
@@ -860,7 +856,6 @@ export default {
     defaultProvider: ${JSON.stringify(DEFAULT_PROVIDER)},
     defaultModel: ${JSON.stringify(modelCfg.spec)},
     defaultThinking: ${JSON.stringify(modelCfg.thinking)},
-    boundedSingleStageUnits: ${JSON.stringify(modelCfg.boundedUnits)},
   }),
 };
 `,
@@ -1200,7 +1195,6 @@ export default {
           defaultProvider: DEFAULT_PROVIDER,
           defaultModel: modelCfg.spec,
           defaultThinking: modelCfg.thinking,
-          boundedSingleStageUnits: true,
         }),
         {
           onRunStart(request) {
@@ -1268,7 +1262,7 @@ export default {
         model: hitlModelId,
         provider: DEFAULT_PROVIDER,
         thinking: modelCfg.thinking,
-        boundedUnits: modelCfg.boundedUnits,
+        unitSizing: "adaptive",
         passed,
         ...(errorMessage ? { error: errorMessage } : {}),
         startedAt,

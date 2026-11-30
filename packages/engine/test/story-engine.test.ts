@@ -110,7 +110,10 @@ test("Editorial blockers revise the staged draft in the same writer session befo
   const reviewerSessions = new Set<string>();
   const runtime = scripted(
     async (request) => {
-      await tool(request, "dispatch_units", { units: [{ objective, skills: ["nt-character-development"] }] });
+      await tool(request, "dispatch_units", { units: [
+        { objective, skills: ["nt-character-development"] },
+        { title: "Later resolution", objective: "Explain how the fleet returns", skills: ["nt-narrative-composition"] },
+      ] });
     },
     async (request) => {
       writerSessionId = request.sessionId;
@@ -120,6 +123,11 @@ test("Editorial blockers revise the staged draft in the same writer session befo
       assert.equal(request.role, "reviewer");
       assert.notEqual(request.sessionId, writerSessionId);
       reviewerSessions.add(request.sessionId);
+      assert.match(request.prompt, /Later resolution/);
+      assert.match(request.prompt, /Explain how the fleet returns/);
+      assert.match(request.prompt, /deferred/i);
+      assert.match(request.prompt, /affected records/i);
+      assert.doesNotMatch(request.prompt, /context --kind review/);
       assert.ok(request.skills.some(({ name }) => name === "nt-narrative-review"));
       assert.ok(!request.tools.some(({ name }) => ["bash", "write", "edit", "delete", "move"].includes(name)));
       const diff = await tool(request, "git_diff");
@@ -409,13 +417,17 @@ test("blockers from a read-only final review trigger a bounded repair and whole-
     async (request) => {
       firstCommit = f.git("rev-parse", "HEAD");
       await tool(request, "dispatch_units", { units: [{
-        objective: "Review the whole Story", skills: ["nt-narrative-composition"], review: "final", reviewOnly: true,
+        objective: "Review the whole Story", skills: ["nt-narrative-review", "nt-narrative-composition"], review: "final", reviewOnly: true,
       }] });
     },
     review(false), review(false), review(false),
     async (request) => {
       assert.equal(request.role, "author");
       assert.match(request.prompt, /Explain when the fog lifts/);
+      assert.match(request.prompt, /Turn objective: Fix the harbor typo/);
+      assert.match(request.prompt, /repair assignment/i);
+      assert.doesNotMatch(request.prompt, /Review the whole Story/);
+      assert.deepEqual(request.skills.map(({ name }) => name), ["nt-catalog", "nt-narrative-composition"]);
       assert.equal(f.git("rev-parse", "HEAD"), firstCommit);
       await tool(request, "edit", { path: directionPath, oldText: "Mara keeps watch until the fleet comes home.", newText: "The fog lifts when the fleet comes home." });
     },
@@ -661,7 +673,11 @@ const changeProtectedSetting = async (request: PiRunRequest) => {
 
 test("Protected canon changes require explicit approval of the staged draft after restart", async (t) => {
   const f = await fixture(t, true);
-  const runtime = scripted(dispatch("Change the setting"), changeProtectedSetting);
+  const runtime = scripted(async (request) => {
+    assert.match(request.prompt, /Story has Foundation: true/);
+    assert.match(request.prompt, /Foundation approval required: false/);
+    await dispatch("Change the setting")(request);
+  }, changeProtectedSetting);
   const engine = new StoryEngine({ ...f, runtime, roles });
   const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot }).finally(() => engine.close());
   assert.equal(paused.pendingAuthorPrompt?.kind, "protected_canon_approval");
@@ -1298,6 +1314,8 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
 
   const discoveryRuntime = scripted(async (request) => {
     assert.equal(request.role, "planner");
+    assert.match(request.prompt, /Story has Foundation: false/);
+    assert.match(request.prompt, /Foundation approval required: true/);
     await tool(request, "ask_author", {
       summary: "Establish the Story foundation",
       questions: [
@@ -3168,12 +3186,12 @@ test("injected backend, hierarchical Role profiles and typed events cover a full
         scopes.push(request.roleScope!);
         if (request.role === "planner") {
           assert.deepEqual(request.roleConfig, profiles.default);
-          assert.equal(request.boundedSingleStageUnits, true);
+          assert.equal("boundedSingleStageUnits" in request, false);
           if (plans++ === 0) await dispatch(turn.objective, undefined, "final")(request);
           else await complete(request);
         } else if (request.role === "author") {
           assert.equal(request.roleConfig.model, "openai-codex/gpt-6-luna");
-          assert.equal(request.roleConfig.thinking, "high");
+          assert.equal(request.roleConfig.thinking, "low");
           assert.doesNotMatch(request.prompt, /observer mutation/);
           await tool(request, "edit", { path: "characters/mara.md", oldText: "harbr", newText: "harbor" });
         } else {

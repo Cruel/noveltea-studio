@@ -50,10 +50,6 @@ export interface PiRuntimeProviderOptions {
   readonly defaultModel?: string;
   /** Default thinking level when a role omits `thinking`. Defaults to `"medium"`. */
   readonly defaultThinking?: PiThinkingLevel;
-  /** Enforce at least `thinking: "high"` whenever a role resolves to `gpt-6-luna`. Defaults to `true`. */
-  readonly enforceLunaThinkingFloor?: boolean;
-  /** Emit explicit bounded single-stage Work unit guidance for planners targeting `gpt-6-luna`. */
-  readonly boundedSingleStageUnits?: boolean;
   /** Enable Pi's built-in retries for transient transport/rate-limit errors. Defaults to `true`. */
   readonly retryEnabled?: boolean;
 }
@@ -61,22 +57,6 @@ export interface PiRuntimeProviderOptions {
 const DEFAULT_PROVIDER = "openai-codex";
 const DEFAULT_MODEL = "openai-codex/gpt-6.2-sol";
 const DEFAULT_THINKING: PiThinkingLevel = "medium";
-const LUNA_MODEL_PATTERN = /(?:^|\/)gpt-6-luna(?:$|[-_@:])/i;
-
-const THINKING_RANK: Record<PiThinkingLevel, number> = {
-  off: 0,
-  minimal: 1,
-  low: 2,
-  medium: 3,
-  high: 4,
-  xhigh: 5,
-  max: 6,
-};
-
-export function isLunaModelId(modelSpec: string): boolean {
-  return LUNA_MODEL_PATTERN.test(modelSpec.trim());
-}
-
 export function parseModelSpec(
   spec: string | undefined,
   defaultProvider = DEFAULT_PROVIDER,
@@ -97,19 +77,6 @@ export function parseModelSpec(
     throw new Error(`Invalid Pi model specification "${raw}". Expected "<provider>/<model>" or "<model>".`);
   }
   return { provider: defaultProvider, modelId: raw };
-}
-
-export function resolveRoleThinkingLevel(
-  modelId: string,
-  requested: PiThinkingLevel | undefined,
-  defaultThinking: PiThinkingLevel = DEFAULT_THINKING,
-  enforceLunaFloor = true,
-): PiThinkingLevel {
-  const base = requested ?? defaultThinking;
-  if (enforceLunaFloor && isLunaModelId(modelId) && THINKING_RANK[base] < THINKING_RANK.high) {
-    return "high";
-  }
-  return base;
 }
 
 function safePathSegment(value: string): string {
@@ -152,7 +119,6 @@ function buildSkillDescriptors(installedSkills: readonly InstalledSkill[]): Skil
 function buildRoleSystemAddendum(
   role: PiRole,
   skills: readonly InstalledSkill[],
-  boundedUnits: boolean,
 ): string {
   const lines: string[] = [
     "You are operating inside NovelTea Studio's confined authoring workspace.",
@@ -163,16 +129,12 @@ function buildRoleSystemAddendum(
   if (role === "planner") {
     lines.push(
       "Role: Lead Story planner (read-only). Inspect current Story readiness/metrics and call exactly ONE control tool: ask_author, dispatch_units, or complete_turn.",
+      "Prefer one cohesive Work unit for focused edits on an existing Story; split only when the scope or dependencies justify it. For full-Story development, dispatch bounded Milestone-sized Work units, adapting the plan to readiness and dependencies.",
       "Keep each dispatched Work unit cohesive and bounded. For final holistic review when no edits are needed and no draft is staged, dispatch review: final with reviewOnly: true; the host will run three read-only lenses and invoke a writer only if they find blockers. Include skills appropriate for potential repairs.",
       "When Mode is autonomous and Foundation approval required is false, do NOT call ask_author unless genuinely blocked; make creative decisions yourself and dispatch bounded Work units directly.",
       "Note that noveltea CLI always reports wholeStoryMinima.design.review as 'unverified' because Editorial review is performed by the host's independent_review node; once a Work unit with review: 'final' has status: 'committed' in Plan and no new Steering arrived, call complete_turn immediately instead of dispatching another final review unit.",
       "After calling ask_author, dispatch_units, or complete_turn once and receiving confirmation, stop immediately and reply briefly without calling any other control tools.",
     );
-    if (boundedUnits) {
-      lines.push(
-        "Model ergonomics (bounded single-stage units): split multi-stage work into separate sequential Work units—for example: (1) Foundation (creative-direction), (2) Architecture + core Cast/World (arcs, partial milestones, characters, world-entities), (3) one Milestone's interactive structure (Events, Choice Points, Facts, Revelations, Narrative Positions, Puzzles) with its milestone id and stage 'interactive', (4) that Milestone's Authored Content with stage 'composition', and (5) a final holistic Work unit with review: 'final', reviewOnly: true before complete_turn (no writer needed if no edits are required). Avoid monolithic 25+ file turns.",
-      );
-    }
   } else if (role === "author") {
     lines.push(
       "Role: Story author. Author canonical Markdown records directly inside /story using write/edit/move/delete and validate with noveltea_narrative before finishing.",
@@ -408,7 +370,6 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
   const defaultProvider = options.defaultProvider ?? DEFAULT_PROVIDER;
   const defaultModel = options.defaultModel ?? DEFAULT_MODEL;
   const defaultThinking = options.defaultThinking ?? DEFAULT_THINKING;
-  const enforceLunaThinkingFloor = options.enforceLunaThinkingFloor ?? true;
   const retryEnabled = options.retryEnabled ?? true;
   const sessionsBaseDir = options.sessionsDir
     ? resolve(options.sessionsDir)
@@ -458,15 +419,7 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
       if (isolated) await requireOwnerCredential(baseRuntime, provider);
       const model = await resolveUsableModel(baseRuntime, provider, modelId);
       if (isolated) await resolveOwnerAuth(baseRuntime, model, request.signal);
-      const thinkingLevel = resolveRoleThinkingLevel(
-        modelId,
-        request.roleConfig.thinking,
-        defaultThinking,
-        enforceLunaThinkingFloor,
-      );
-      const authorModelId = parseModelSpec(request.roles?.author?.model, defaultProvider, defaultModel).modelId;
-      const useBoundedGuidance =
-        options.boundedSingleStageUnits ?? (request.boundedSingleStageUnits || isLunaModelId(modelId) || isLunaModelId(authorModelId));
+      const thinkingLevel = request.roleConfig.thinking ?? defaultThinking;
 
       const threadSessionDir = join(
         sessionsBaseDir,
@@ -535,7 +488,7 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
         retry: { enabled: retryEnabled, maxRetries: 3, baseDelayMs: 2000 },
       });
       const skillDescriptors = buildSkillDescriptors(request.skills);
-      const systemAddendum = buildRoleSystemAddendum(request.role, request.skills, useBoundedGuidance);
+      const systemAddendum = buildRoleSystemAddendum(request.role, request.skills);
 
       const loader = new DefaultResourceLoader({
         cwd: threadSessionDir,

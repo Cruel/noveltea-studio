@@ -13,5 +13,5 @@ NovelTea Studio replaces hardcoded model presets with user-editable **Role profi
 
 ## Consequences
 
-- `packages/engine` resolves role configuration through the scope hierarchy cleanly while retaining opt-in model-aware ergonomics (such as enforcing Luna's `thinking: high` floor and bounded single-stage planner guidance whenever an authoring or planning scope resolves to `gpt-6-luna`).
+- `packages/engine` resolves Role profiles through the scope hierarchy uniformly across models, respecting configured thinking levels without silent model-specific floors or planner stage splitting. Model-agnostic adaptive guidance favors a single cohesive Work unit for focused existing-Story edits and bounded Milestone-sized Work units for full Stories.
 - Default Turn budgets (`maxWallTimeMs`, `maxModelCalls`, `maxTokens`, `maxCostUsd`) are stored alongside Role profiles per `ownerId` and remain overridable per Thread/Turn.

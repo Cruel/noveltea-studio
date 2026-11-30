@@ -32,7 +32,6 @@ export interface PiRunRequest {
   readonly roleConfig: PiRoleConfig;
   readonly roles?: PiRoleConfigs;
   readonly roleScope?: RoleScope;
-  readonly boundedSingleStageUnits?: boolean;
   readonly sessionId: string;
   readonly prompt: string;
   readonly skills: readonly InstalledSkill[];

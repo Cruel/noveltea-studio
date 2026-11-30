@@ -37,6 +37,9 @@ export function createReviewNode({
     const targetSha = reviewTargetSha(state);
     const { workspace, inventory } = await piWorkspace(state, "reviewer", lens);
     const reviews: ReviewFeedback[] = [];
+    // The first pending plan entry is the active Work unit; the rest are deferred.
+    const deferred = state.plan.filter(({ status }) => status === "pending").slice(1)
+      .map(({ title, objective }) => ({ title, objective }));
     const completed = await runPi(state, context, {
       role: "reviewer", sessionId: randomUUID(),
       skills: [inventory.get("nt-narrative-review"), inventory.get("nt-catalog")],
@@ -51,7 +54,12 @@ export function createReviewNode({
         : "Review the staged Work unit independently using nt-narrative-review.\n") +
         `Turn objective: ${state.objective}\n` +
         `Work unit: ${unit.objective}${unit.milestone ? `\nMilestone: ${unit.milestone.id}` : ""}${formatAuthorContext(state.authorResponses)}\n` +
-        `Inspect git_diff for ${baseSha}..${targetSha} and use noveltea_narrative context --kind review for Story context.\n` +
+        `Inspect git_diff for ${baseSha}..${targetSha}.\n` +
+        (lens
+          ? "Use noveltea_narrative context --kind review for whole-Story context.\n"
+          : `Remaining pending plan obligations (deferred): ${JSON.stringify(deferred)}\n` +
+            "Evaluate the staged diff against this Work unit's deliverable. Inspect affected records and focused context as needed, rather than re-reading the whole Story. " +
+            "Do not raise blockers solely because explicitly deferred downstream work is not yet complete.\n") +
         "Submit exactly one verdict with submit_review. Reserve blockers for defects that must be fixed before the Work unit is complete. " +
         "Put optional improvements in suggestions.",
     }, lens);

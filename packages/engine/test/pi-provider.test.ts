@@ -16,8 +16,8 @@ test("createPiRuntimeProvider reuses persisted writer sessions across revision r
       }
       plannerRuns++;
       if (plannerRuns === 1) {
-        // Verify Luna planner receives bounded single-stage unit guidance.
-        assert.match(call.systemPrompt, /bounded single-stage units/i);
+        // All planners receive adaptive unit-sizing guidance.
+        assert.match(call.systemPrompt, /one cohesive Work unit/i);
         return {
           toolCalls: [
             {
@@ -713,7 +713,7 @@ test("the Pi reviewer follows the narrative rubric submission contract", async (
   assert.deepEqual(result.report, { criteria, endings: [] });
 });
 
-test("createPiRuntimeProvider executes a StoryEngine Turn with per-role models, Luna thinking floor, host-resolved skills, zero bash, and usage capture", async (t) => {
+test("createPiRuntimeProvider executes a StoryEngine Turn with per-role models, uniform thinking levels, host-resolved skills, zero bash, and usage capture", async (t) => {
   const f = await createFixture(t);
   const solModel = makeModel("openai-codex", "gpt-6.2-sol");
   const lunaModel = makeModel("openai-codex", "gpt-6-luna");
@@ -864,13 +864,13 @@ test("createPiRuntimeProvider executes a StoryEngine Turn with per-role models, 
   assert.equal(authorCalls.length, 3);
   assert.ok(reviewerCalls.length >= 2);
 
-  // Per-role model + Luna thinking: "high" floor enforcement.
+  // Explicit and default thinking levels are model-independent.
   assert.equal(plannerCalls[0]!.model.id, "gpt-6.2-sol");
   assert.equal(plannerCalls[0]!.options?.reasoning, "medium");
   assert.equal(authorCalls[0]!.model.id, "gpt-6-luna");
-  assert.equal(authorCalls[0]!.options?.reasoning, "high");
+  assert.equal(authorCalls[0]!.options?.reasoning, "low");
   assert.equal(reviewerCalls[0]!.model.id, "gpt-6-luna");
-  assert.equal(reviewerCalls[0]!.options?.reasoning, "high");
+  assert.equal(reviewerCalls[0]!.options?.reasoning, "medium");
 
   // Host-resolved skill paths (including nt-story-orchestrate despite disable-model-invocation: true).
   assert.match(plannerCalls[0]!.systemPrompt, /nt-story-orchestrate/);
@@ -999,7 +999,7 @@ test("createPiRuntimeProvider registers tracing extensions and reports unknown m
   );
 });
 
-test("mixed role preset assigns Sol to planning and Editorial review and Luna high to authoring with bounded planner guidance", async (t) => {
+test("mixed role preset assigns Sol to planning and Editorial review and Luna high to authoring with adaptive planner guidance", async (t) => {
   const roles: PiRoleConfigs = createMixedRoleConfigs();
   assert.deepEqual(roles, {
     planner: { model: "gpt-6.2-sol", thinking: "medium" },
@@ -1045,9 +1045,9 @@ test("mixed role preset assigns Sol to planning and Editorial review and Luna hi
   assert.ok(fake.calls.length >= 1);
   assert.equal(fake.calls[0]!.model.id, "gpt-6.2-sol");
   assert.equal(fake.calls[0]!.options?.reasoning, "medium");
-  assert.match(fake.calls[0]!.systemPrompt, /bounded single-stage units/i);
+  assert.match(fake.calls[0]!.systemPrompt, /one cohesive Work unit/i);
 
-  // Pure Sol config should not inject Luna bounded-unit guidance by default.
+  // Pure Sol configuration receives the same guidance.
   const solOnlyFixture = await createFixture(t);
   const solOnlyFake = createFakeModelRuntime([solModel], (call) => {
     const lastMessage = call.context.messages.at(-1);
@@ -1082,7 +1082,7 @@ test("mixed role preset assigns Sol to planning and Editorial review and Luna hi
     storyRoot: solOnlyFixture.storyRoot,
     objective: "Check Story readiness",
   });
-  assert.doesNotMatch(solOnlyFake.calls[0]!.systemPrompt, /bounded single-stage units/i);
+  assert.match(solOnlyFake.calls[0]!.systemPrompt, /one cohesive Work unit/i);
 });
 
 test("suppressed ambient Pi credentials cannot authorize a Turn without owner credentials", async t => {
