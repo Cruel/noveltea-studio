@@ -27,7 +27,7 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
   const port = await freePort()
   const base = 'http://127.0.0.1:' + port
   const env = { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: join(dir, 'pi'),
-    PI_OFFLINE: '1', STUDIO_DATA_DIR: join(dir, 'data'), PORT: String(port), HOST: '127.0.0.1' }
+    PI_OFFLINE: '1', STUDIO_AUTH_MODE: 'local', DATABASE_URL: '', STUDIO_DATA_DIR: join(dir, 'data'), STUDIO_GIT_CACHE_DIR: join(dir, 'git'), PORT: String(port), HOST: '127.0.0.1' }
   const server = spawn(process.execPath, ['.output/server/index.mjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
   let logs = ''
   server.stdout.on('data', data => { logs += data })
@@ -198,6 +198,45 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     // staged Diff tab jump, and checkpoint-bound PATCH request.
     const baseSha = 'a'.repeat(40)
     const draftSha = 'b'.repeat(40)
+    // A long Question set must grow inside the transcript rather than be
+    // clipped by its card. The composer stays visible while scrolling.
+    snapshot = { ...snapshot, activeTrace: null, busy: false, inspection: {
+      status: 'paused', checkpointId: 'questions-checkpoint', commitSha: baseSha,
+      activeNodes: [], activeUnits: [], usage: { calls: 4, tokens: 52, costUsd: 0.04, elapsedMs: 100 },
+      pendingAuthorPrompt: { kind: 'question_set', summary: 'Discovery', allowDelegateRemaining: true,
+        questions: Array.from({ length: 12 }, (_, i) => ({
+          id: 'question-' + i, prompt: 'Question ' + (i + 1),
+          options: [{ id: 'first', label: 'First option', description: 'A detailed description for the author.' }],
+          allowFreeText: true, allowDelegation: true,
+        })),
+      },
+    } }
+    await page.reload()
+    const questionCard = page.getByRole('region', { name: 'Author interaction' })
+    const transcript = page.locator('.transcript')
+    const submitAnswers = page.getByRole('button', { name: 'Submit answers' })
+    await questionCard.waitFor()
+    for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(size)
+      assert.ok(await questionCard.evaluate(el => el.scrollHeight <= el.clientHeight + 1), 'Question card clips its content')
+      await transcript.evaluate(el => { el.scrollTop = 0 })
+      await transcript.hover()
+      await page.mouse.wheel(0, 10000)
+      await page.waitForFunction(() => {
+        const el = document.querySelector('.transcript')!
+        return el.scrollHeight > el.clientHeight && el.scrollTop + el.clientHeight >= el.scrollHeight - 2
+      })
+      const submitBounds = await submitAnswers.boundingBox()
+      const transcriptBounds = await transcript.boundingBox()
+      const composerBounds = await composer.boundingBox()
+      assert.ok(submitBounds && transcriptBounds && composerBounds)
+      assert.ok(submitBounds.y >= transcriptBounds.y && submitBounds.y + submitBounds.height <= transcriptBounds.y + transcriptBounds.height)
+      assert.ok(composerBounds.y >= transcriptBounds.y + transcriptBounds.height && composerBounds.y + composerBounds.height <= size.height)
+      await page.getByRole('checkbox', { name: 'Delegate remaining questions' }).click()
+      assert.equal(await submitAnswers.isEnabled(), true)
+      await page.getByRole('checkbox', { name: 'Delegate remaining questions' }).click()
+    }
+    await page.setViewportSize({ width: 1440, height: 900 })
     snapshot = { ...snapshot, activeTrace: null, busy: false, inspection: {
       status: 'paused', checkpointId: 'foundation-checkpoint', commitSha: baseSha, draftSha,
       activeNodes: [], activeUnits: [], usage: { calls: 4, tokens: 52, costUsd: 0.04, elapsedMs: 100 },
@@ -409,6 +448,8 @@ motivation: Protect the harbor.
 initial_knowledge: []
 ---
 # ${title}
+${Array.from({ length: 35 }, (_, i) => '\nParagraph ' + (i + 1) + ': A long Story record should remain readable when the Inspector is narrow.\n').join('')}
+End of character record.
 `
     await writeFile(join(local, 'story', 'characters', 'ada.md'), record('Original Ada'))
     git('add', '.')
@@ -429,6 +470,32 @@ initial_knowledge: []
     await inspector.getByRole('button', { name: /^Original Ada/ }).click()
     await inspector.getByRole('heading', { name: 'Original Ada', exact: true }).waitFor()
     await inspector.getByText('YAML frontmatter', { exact: true }).waitFor()
+    const inspectorPane = page.locator('#workspace-inspector')
+    const explorerReader = inspectorPane.locator('.story-reader')
+    const recordEnd = explorerReader.getByText('End of character record.', { exact: true })
+    for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(size)
+      if (size.width < 900) await page.getByRole('tab', { name: 'Inspector', exact: true }).click()
+      const panel = inspectorPane.getByRole('tabpanel', { name: 'Explorer' })
+      await panel.waitFor()
+      assert.ok(await explorerReader.evaluate(el => el.scrollHeight <= el.clientHeight + 1), 'Explorer reader clips its content')
+      const bar = inspectorPane.locator('.inspector-bar')
+      const before = await bar.boundingBox()
+      await panel.hover()
+      await page.mouse.wheel(0, 10000)
+      await page.waitForFunction(() => {
+        const end = document.querySelector('.story-reader .markdown-source p:last-child')
+        const pane = document.querySelector('#workspace-inspector')
+        if (!end || !pane) return false
+        const r = end.getBoundingClientRect()
+        const bounds = pane.getBoundingClientRect()
+        return r.top >= bounds.top && r.bottom <= bounds.bottom
+      })
+      assert.ok(await recordEnd.isVisible())
+      assert.deepEqual(await bar.boundingBox(), before, 'Inspector tabs moved while scrolling')
+      await page.mouse.wheel(0, -10000)
+    }
+    await page.setViewportSize({ width: 1440, height: 900 })
     await inspector.getByRole('tab', { name: 'Diff' }).click()
     const revisionPicker = inspector.getByLabel('Diff revision')
     await inspector.getByRole('button', { name: 'Load older commits' }).waitFor()
@@ -452,6 +519,11 @@ initial_knowledge: []
     })
     await page.locator('html.dark').waitFor()
     const darkColor = await addition.evaluate(element => getComputedStyle(element).color)
+    const scrollbarStyles = () => page.locator('.transcript, .inspector-content:not([hidden])').evaluateAll(elements =>
+      elements.map(element => ({ width: getComputedStyle(element).scrollbarWidth, color: getComputedStyle(element).scrollbarColor })))
+    const darkScrollbars = await scrollbarStyles()
+    assert.equal(darkScrollbars.length, 2)
+    assert.ok(darkScrollbars.every(style => style.width === 'thin' && style.color !== 'auto'))
     await page.evaluate(() => {
       localStorage.setItem('studio.appearance', 'light')
       window.dispatchEvent(new StorageEvent('storage', { key: 'studio.appearance', newValue: 'light' }))
@@ -459,6 +531,8 @@ initial_knowledge: []
     await page.locator('html:not(.dark)').waitFor()
     const lightColor = await addition.evaluate(element => getComputedStyle(element).color)
     assert.notEqual(darkColor, lightColor)
+    const lightScrollbars = await scrollbarStyles()
+    assert.ok(lightScrollbars.every((style, i) => style.width === 'thin' && style.color !== darkScrollbars[i]!.color))
     await inspector.getByRole('tab', { name: 'Outline' }).click()
     await inspector.getByRole('button', { name: 'Focus in Graph: Original Ada' }).click()
     await inspector.getByRole('tab', { name: 'Graph', selected: true }).waitFor()
