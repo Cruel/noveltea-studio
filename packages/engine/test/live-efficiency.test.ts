@@ -171,7 +171,7 @@ for (const config of [...scenarios, ...responseScenarios]) {
       if (config.scenario === "discovery-response") {
         const prompt = state.pendingAuthorPrompt;
         assert.equal(prompt?.kind, "question_set");
-        assert.ok(prompt.questions.every(q => q.options.every(o => !/^(recommend(?:\s+one|\s+a\s+fit|\s+for\s+me)|decide for me|delegate(?: remaining(?: questions)?)?)$/i.test(o.label.trim()))),
+        assert.ok(prompt.questions.every(q => q.options.every(o => !/^(recommend\b|delegate\b|decide for me\b|(?:describe|specify) another\b)/i.test(o.label.trim()))),
           "Question options must not duplicate Studio delegation");
         const explicit = prompt.questions.find(q => q.allowFreeText) ?? prompt.questions.find(q => q.options.length);
         const delegated = prompt.questions.find(q => q.id !== explicit?.id && q.allowDelegation);
@@ -179,7 +179,7 @@ for (const config of [...scenarios, ...responseScenarios]) {
           "Need distinct explicit, delegated and skipped questions for this replay");
         const answers: QuestionAnswer[] = [
           explicit.allowFreeText
-            ? { kind: "free_text", questionId: explicit.id, text: "A claustrophobic psychological mystery with a fair resolution." }
+            ? { kind: "free_text", questionId: explicit.id, text: "On a sealed research station, a communications technician finds two conflicting copies of their own distress call and must establish which is real before lockdown. Make the mystery fair, with a resolution supported by evidence." }
             : { kind: "option", questionId: explicit.id, optionId: explicit.options[0]!.id },
           { kind: "delegate", questionId: delegated.id },
         ];
