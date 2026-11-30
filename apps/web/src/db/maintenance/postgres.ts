@@ -2,7 +2,7 @@ import { mkdirSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { Pool } from 'pg'
-import { manifestDigest } from '../migrations/catalog-plan'
+import { manifestDigest, type CatalogPlan } from '../migrations/catalog-plan'
 import { assertAppGeneration } from '../migrations/cutover'
 import { initializeCutoverSchema } from '../cutover-schema'
 import { openSchemaConnection } from '../kysely-connection'
@@ -14,8 +14,21 @@ import { retainedHistory } from './retained-history'
 import { convertPostgresCheckpoints, type RetainedObserver } from './checkpoints'
 import { type StageEvidenceBase, readStageEvidence, activateGitStorage, restoreFileStores } from './activate'
 import { writeMaintenanceEvidence } from './evidence'
+import { preservationManifest, assertPreservedRows } from './preservation'
 import { type PostgresMaintenanceOptions, withAdmin, sourceDatabase, databaseUrl, maintenanceDatabaseName, databaseMetadata, cloneDatabase, assertNoSessions, allowConnections, assertPostgresCapacity, digestPostgres, ident } from './postgres-snapshot'
 
+async function pgPreservation(options: PostgresMaintenanceOptions, database: string, plan: CatalogPlan, source: boolean) {
+  const pool = new Pool({ connectionString: databaseUrl(options.adminUrl, database), max: 1 })
+  try {
+    const client = await pool.connect()
+    try {
+      await client.query('begin isolation level repeatable read read only')
+      return await preservationManifest(async table => (await client.query('select * from public.' + ident(table))).rows, plan, source)
+    } finally {
+      try { await client.query('rollback') } finally { client.release() }
+    }
+  } finally { await pool.end() }
+}
 function fail(reason: string): never { throw new Error('PostgreSQL maintenance: ' + reason) }
 function databaseOptions(options: PostgresMaintenanceOptions, database: string) {
   return { backend: 'postgres' as const, connection: { connectionString: databaseUrl(options.sourceUrl, database) } }
@@ -180,5 +193,32 @@ export async function restorePostgresCutover(paths: BackupPaths, options: Postgr
     finally { client.release() }
     await writeMaintenanceEvidence(paths.journalPath, { ...journal, phase: 'RESTORED_LEGACY', steps: {} }, 0o640, true)
     return { previousDatabase: previous, restoredDatabase: backup.database }
+  })
+}
+
+/** Reopen the quiesced actual target and the retained backup, independently
+ * of the activation process. No runtime connections remain enabled. */
+export async function verifyActivatedPostgres(paths: BackupPaths, options: PostgresMaintenanceOptions,
+  expected: Pick<PgStage, 'appSha256' | 'checkpointSha256' | 'generationId' | 'manifestSha256' | 'schemaVersion'>, plan: CatalogPlan) {
+  const backup = await readBackup(paths, options, false)
+  await withAdmin(options, async admin => {
+    await verifyBackupDatabase(admin, options, backup)
+    await allowConnections(admin, backup.backupDatabase, true)
+    let before
+    try { before = await pgPreservation(options, backup.backupDatabase, plan, true) }
+    finally { await allowConnections(admin, backup.backupDatabase, false) }
+    await allowConnections(admin, backup.database, true)
+    try {
+      assertPreservedRows(before, await pgPreservation(options, backup.database, plan, false))
+      const actual = await digestPostgres(options, backup.database)
+      if (actual.app !== expected.appSha256 || actual.checkpoints !== expected.checkpointSha256)
+        fail('activated database differs from verified stage')
+      const dbOptions = databaseOptions(options, backup.database)
+      const connection = openSchemaConnection<any>(dbOptions)
+      const generation = { generationId: expected.generationId, manifestSha256: expected.manifestSha256, schemaVersion: expected.schemaVersion }
+      try { await assertAppGeneration(connection.db, generation) }
+      finally { await connection.shared.close() }
+      await assertCheckpointGeneration(dbOptions, paths.data, generation)
+    } finally { await allowConnections(admin, backup.database, false) }
   })
 }

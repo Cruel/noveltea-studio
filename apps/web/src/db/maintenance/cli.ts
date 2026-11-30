@@ -16,6 +16,7 @@ import { hashMaintenanceFile, writeMaintenanceEvidence } from './evidence'
 import { captureSqliteBackup, validateBackupPaths, externalRootsForMaintenance, verifyFileBackup } from './backup'
 import { stageBackedUpSqliteCutover, activateSqliteCutover, restoreSqliteCutover, durableMove } from './activate'
 import { capturePostgresBackup, stagePostgresCutover, activatePostgresCutover, restorePostgresCutover } from './postgres'
+import { verifyOfflineIntegrity } from './verify'
 import { sourceDatabase, withAdmin, assertNoSessions, allowConnections, type PostgresMaintenanceOptions } from './postgres-snapshot'
 
 const path = z.string().refine(isAbsolute)
@@ -36,10 +37,10 @@ const configSchema = z.strictObject({
 async function main() {
   const [command, configPath, confirmation, approval, retry] = process.argv.slice(2)
   const prepareRetry = command === 'prepare' && approval === '--retry' && retry === undefined
-  if (!command || !['prepare','stage','activate','restore'].includes(command) || !configPath || confirmation !== '--offline-confirmed' ||
-    (['stage','activate'].includes(command) && !/^[a-f0-9]{64}$/.test(approval ?? '')) ||
+  if (!command || !['prepare','stage','activate','verify','restore'].includes(command) || !configPath || confirmation !== '--offline-confirmed' ||
+    (['stage','activate','verify'].includes(command) && !/^[a-f0-9]{64}$/.test(approval ?? '')) ||
     (retry !== undefined && (command !== 'stage' || retry !== '--retry')))
-    throw new Error('Usage: maintenance:cutover prepare|stage|activate|restore /absolute/config.json --offline-confirmed [approved-manifest-sha256] [--retry] (prepare --retry retries incomplete backup)')
+    throw new Error('Usage: maintenance:cutover prepare|stage|activate|verify|restore /absolute/config.json --offline-confirmed [approved-manifest-sha256] [--retry] (prepare --retry retries incomplete backup)')
   if (!isAbsolute(configPath) || realpathSync(configPath) !== configPath || !lstatSync(configPath).isFile() || lstatSync(configPath).mode & 0o077)
     throw new Error('Maintenance configuration must be a protected canonical regular file')
   const config = configSchema.parse(JSON.parse(await readFile(configPath, 'utf8')))
@@ -145,6 +146,9 @@ async function main() {
       if (pg) await activatePostgresCutover(paths, pg)
       else await activateSqliteCutover(paths)
       console.log('ACTIVATING: SQL, checkpoint and Git steps verified. Integrity/runtime release gates remain closed.')
+    } else if (command === 'verify') {
+      const digest = await verifyOfflineIntegrity(paths, pg)
+      console.log('VERIFIED offline integrity: ' + digest + '. Runtime release remains blocked.')
     } else {
       if (pg) await restorePostgresCutover(paths, pg)
       else await restoreSqliteCutover(paths)

@@ -3,7 +3,7 @@
 The converter is a one-time maintenance tool implementing the approved
 [Milestone 4 design](milestone-4-cutover-design.md), sections 4–6. It is not a
 normal runtime migration path and cannot release a deployment. #53 verifies
-integrity independently; #54 and subsequent runtime tickets align the
+integrity independently via the offline verify command; #54 and subsequent runtime tickets align the
 services, and #63/#64 gate a live cutover. Do not run this on live data before
 those approvals.
 
@@ -103,6 +103,7 @@ docker compose --profile maintenance build maintenance
 docker compose --profile maintenance run --rm --no-deps maintenance prepare /offline/config.json --offline-confirmed
 docker compose --profile maintenance run --rm --no-deps maintenance stage /offline/config.json --offline-confirmed APPROVED_MANIFEST_SHA256
 docker compose --profile maintenance run --rm --no-deps maintenance activate /offline/config.json --offline-confirmed APPROVED_MANIFEST_SHA256
+docker compose --profile maintenance run --rm --no-deps maintenance verify /offline/config.json --offline-confirmed APPROVED_MANIFEST_SHA256
 ```
 
 Review the private manifest before approving the exact printed SHA-256.
@@ -127,5 +128,4 @@ Restore verifies the retained backup and preserves interrupted outputs.
 It records RESTORED_LEGACY, which does not authorize starting the new
 runtime. Successful activation records SQL_ACTIVE, CHECKPOINT_ACTIVE and
 STORAGE_ACTIVE, but leaves the journal ACTIVATING. Independent #53
-integrity verification and the later runtime/operator release gates must
-be satisfied before any COMPLETE transition.
+integrity verification compares the retained backup, approved mapping, stage evidence and active SQL/checkpoint/Git stores. A successful check records VERIFIED but leaves ACTIVATING; a failed recheck invalidates VERIFIED. The later runtime/operator release gates must be satisfied before any COMPLETE transition. See [certification evidence](milestone-4-integrity-certification.md).

@@ -14,6 +14,7 @@ import { createCatalogPlan, manifestDigest } from '../src/db/migrations/catalog-
 import { inventoryOwnedStorage } from '../src/db/maintenance/owned-storage'
 import { capturePostgresBackup, stagePostgresCutover, activatePostgresCutover, restorePostgresCutover } from '../src/db/maintenance/postgres'
 import { allowConnections, assertNoSessions, sourceDatabase, ident } from '../src/db/maintenance/postgres-snapshot'
+import { verifyOfflineIntegrity } from '../src/db/maintenance/verify'
 import { writeMaintenanceEvidence } from '../src/db/maintenance/evidence'
 import { readMaintenanceJournal, readCompleteGeneration } from '../src/db/storage-generation'
 
@@ -93,6 +94,20 @@ for (const fault of [null, 'SQL_ACTIVE', 'CHECKPOINT_ACTIVE', 'STORAGE_ACTIVE'] 
         assert.equal((await readMaintenanceJournal(paths.journalPath)).phase, 'ACTIVATING')
         assert.equal(git(final, 'rev-parse', 'HEAD'), sha)
         assert.equal(await readFile(join(final, 'story.md'), 'utf8'), 'private')
+        await verifyOfflineIntegrity(paths, options)
+        assert.ok((await readMaintenanceJournal(paths.journalPath)).steps.VERIFIED)
+        await allowConnections(admin, database, true)
+        const corrupt = new Pool(state.options.connection)
+        try { await corrupt.query("update users set name='corrupt fixture' where id='owner'") }
+        finally { await corrupt.end(); await allowConnections(admin, database, false) }
+        await assert.rejects(verifyOfflineIntegrity(paths, options), /preserved rows differ/)
+        assert.equal((await readMaintenanceJournal(paths.journalPath)).steps.VERIFIED, undefined)
+        await allowConnections(admin, database, true)
+        const repair = new Pool(state.options.connection)
+        try { await repair.query("update users set name='Owner' where id='owner'") }
+        finally { await repair.end(); await allowConnections(admin, database, false) }
+        await verifyOfflineIntegrity(paths, options)
+        assert.ok((await readMaintenanceJournal(paths.journalPath)).steps.VERIFIED)
       }
       await assert.rejects(readCompleteGeneration(paths.journalPath), /maintenance/)
       assert.equal((await admin.query('select datallowconn from pg_database where datname=$1', [database])).rows[0]?.datallowconn, false)
