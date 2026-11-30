@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { StoryEngine, createPiRuntimeProvider, runNovelteaNarrative, createLocalWorkspaceBackend, createPiWorkspaceTools, resolveInstalledSkills,
-  type PiRuntimeProvider, type TurnEvent, type TurnState, type ReviewFeedback, type QuestionAnswer } from "../src/index.js";
+  type PiRuntimeProvider, type TurnEvent, type TurnState, type ReviewFeedback, type QuestionAnswer, type FoundationApprovalPrompt } from "../src/index.js";
 import { aggregateTranscripts, phases, readTranscripts, type ComparableScorecard } from "./benchmark-scorecard.js";
 
 import { createSubmitReviewTool, FINAL_REVIEW_LENSES } from "../src/editorial-review.js";
@@ -171,6 +171,8 @@ for (const config of [...scenarios, ...responseScenarios]) {
       if (config.scenario === "discovery-response") {
         const prompt = state.pendingAuthorPrompt;
         assert.equal(prompt?.kind, "question_set");
+        assert.ok(prompt.questions.every(q => q.options.every(o => !/^(recommend(?:\s+one|\s+a\s+fit|\s+for\s+me)|decide for me|delegate(?: remaining(?: questions)?)?)$/i.test(o.label.trim()))),
+          "Question options must not duplicate Studio delegation");
         const explicit = prompt.questions.find(q => q.allowFreeText) ?? prompt.questions.find(q => q.options.length);
         const delegated = prompt.questions.find(q => q.id !== explicit?.id && q.allowDelegation);
         assert.ok(explicit && delegated && prompt.questions.length >= 3,
@@ -188,14 +190,23 @@ for (const config of [...scenarios, ...responseScenarios]) {
         assert.deepEqual(state.authorResponses[0]?.response, response);
         discoveryEvidence = { prompt, response, nextPrompt: state.pendingAuthorPrompt };
         if (!delegateFoundationApproval) {
-          const approval = state.pendingAuthorPrompt;
-          assert.equal(approval?.kind, "foundation_approval", "Expected dedicated Foundation approval");
-          assert.equal(git(repo, "rev-parse", "HEAD"), baseSha, "Foundation must not commit before approval");
-          assert.ok(approval.decisions.some(d => d.origin === "agent" && d.authority === "delegated"));
-          assert.ok(approval.decisions.some(d => d.origin === "user" && d.authority === "user-protected"));
-          state = await timed(() => engine!.resumeTurn({ ...key, response: {
-            kind: "foundation_approval", decision: "approve", acceptedDecisionIds: [],
-          } }));
+          assert.equal(state.pendingAuthorPrompt?.kind, "foundation_approval", "Expected dedicated Foundation approval");
+          const approvedProposals = new Set<string>();
+          while (state.pendingAuthorPrompt?.kind === "foundation_approval") {
+            const approval: FoundationApprovalPrompt = state.pendingAuthorPrompt;
+            // A substantive Editorial repair legitimately requires consent to the new proposal.
+            // Never blindly approve an identical proposal or a Protected canon change.
+            const proposal = JSON.stringify([approval.foundationId, approval.direction, approval.decisions]);
+            assert.ok(!approvedProposals.has(proposal), "Foundation approval repeated without a change to the proposal");
+            approvedProposals.add(proposal);
+            assert.equal(approval?.kind, "foundation_approval", "Expected dedicated Foundation approval");
+            assert.equal(git(repo, "rev-parse", "HEAD"), baseSha, "Foundation must not commit before approval");
+            assert.ok(approval.decisions.some(d => d.origin === "agent" && d.authority === "delegated"));
+            assert.ok(approval.decisions.some(d => d.origin === "user" && d.authority === "user-protected"));
+            state = await timed(() => engine!.resumeTurn({ ...key, response: {
+              kind: "foundation_approval", decision: "approve", acceptedDecisionIds: [],
+            } }));
+          }
         }
         assert.equal(state.pendingAuthorPrompt, null);
         assert.equal(state.cancelled, false);
@@ -261,15 +272,26 @@ for (const config of [...scenarios, ...responseScenarios]) {
         }
       }
       let metrics = aggregateTranscripts([]);
+      let cliFailures: string[] = [];
       let telemetryError: string | undefined;
-      try { metrics = aggregateTranscripts(await readTranscripts(sessionsDir)); }
+      try {
+        const transcripts = await readTranscripts(sessionsDir);
+        metrics = aggregateTranscripts(transcripts);
+        cliFailures = transcripts.flatMap(entries => entries.flatMap(entry => {
+          const message = entry.message;
+          if (message?.toolName !== "noveltea_narrative") return [];
+          const output = (message.content ?? []).map(c => c.text ?? "").join("\n");
+          return message.isError || /^\s*\{\s*"success"\s*:\s*false/.test(output) || /^noveltea exited with code [1-9]/.test(output)
+            ? [output.slice(0, 4000)] : [];
+        }));
+      }
       catch (cause) { telemetryError = String(cause); }
       const report = {
         schemaVersion: 1, runId, phase, scenario: config.scenario, model, mode: config.mode,
         thinking: config.thinking, objective: config.objective, baseSha: fixture?.baseSha ?? config.pin ?? "unavailable",
         passed: passed && !telemetryError && metrics.modelCalls > 0 &&
           (phase !== "phase3" || (metrics.postControlCalls === 0 && metrics.cliErrors === 0)), error, telemetryError, startedAt, activeWallTimeMs,
-        metrics, runtimeReportedCalls: calls, engineUsage: state?.usage, studioRevision, skillsRevision,
+        metrics, cliFailures, runtimeReportedCalls: calls, engineUsage: state?.usage, studioRevision, skillsRevision,
         cliVersion: (() => { try { return execFileSync(binary, ["--version"], { encoding: "utf8" }).trim(); } catch { return null; } })(),
         diff, initialQuality, quality,
         protectedCanon: quality?.summary?.protection ?? (config.pin ? null : { status: "not-applicable-empty-baseline" }),

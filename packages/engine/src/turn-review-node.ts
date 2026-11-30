@@ -56,7 +56,12 @@ export function createReviewNode({
       ? `Previous reviewed SHA: ${previousSha}. Changed Story files (JSON paths): ${JSON.stringify(changedPaths)}. Earlier file snapshots in conversation history may be stale; re-read changed or otherwise affected records at the authoritative revision before relying on them.\n`
       : "";
     const lensLabel = lens ? `Lens: ${FINAL_REVIEW_LENSES[lens]}.\n` : "";
-    const verdictInstruction = "Submit exactly one verdict with submit_review. Reserve blockers for defects that must be fixed before the Work unit is complete. Put optional improvements in suggestions.";
+    const foundationApproval = state.approvedFoundationDraftSha
+      ? (state.approvedFoundationDraftSha === targetSha
+        ? "Host-approved Foundation: the author approved this exact staged revision; status: approved is required and supersedes earlier instructions to keep the Foundation proposed. Do not request a downgrade or repeat approval merely because earlier instructions predate acceptance. Inspect for substantive defects normally.\n"
+        : "The author approved an earlier Foundation revision. The host will require approval of any changed Foundation draft before commit; do not treat an earlier proposed-status instruction as overriding a subsequent approval.\n")
+      : "";
+    const verdictInstruction = foundationApproval + "Submit exactly one verdict with submit_review. Reserve blockers for defects that must be fixed before the Work unit is complete. Put optional improvements in suggestions.";
     // The first pending plan entry is the active Work unit; the rest are deferred.
     const deferred = state.plan.filter(({ status }) => status === "pending").slice(1)
       .map(({ title, objective }) => ({ title, objective }));

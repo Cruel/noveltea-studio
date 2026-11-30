@@ -1715,7 +1715,12 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
     engine.close();
   }
 
-  const reopenedRuntime = scripted(passReview, async (request) => {
+  const reopenedRuntime = scripted(async (request) => {
+    assert.match(request.prompt, /Host-approved Foundation/);
+    assert.match(request.prompt, /supersedes earlier instructions to keep .*proposed/);
+    assert.match(await readFile(join(f.storyRoot, "creative-direction/lighthouse.md"), "utf8"), /^status: approved$/m);
+    await passReview(request);
+  }, async (request) => {
     assert.equal(request.role, "planner");
     assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
     await complete(request);

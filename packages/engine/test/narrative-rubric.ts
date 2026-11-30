@@ -48,8 +48,9 @@ export function verifyEndings(
   }
   for (const [ending, other] of [[first, second], [second, first]] as const) {
     const route = metrics.routes.find(({ id }) => id === ending.routeId);
-    if (!ending.branchId.startsWith(`${ending.eventId}#`) || !route?.chosenBranches.includes(ending.branchId) ||
+    if (!route?.chosenBranches.includes(ending.branchId) ||
         route.chosenBranches.includes(other.branchId) || !route.completedEvents.includes(ending.eventId) ||
+        (ending.eventId !== other.eventId && route.completedEvents.includes(other.eventId)) ||
         !route.authoredContentIds.includes(ending.contentId)) {
       failures.push(`Route ${ending.routeId} must reach its own ending and include its Authored Content.`);
     }
@@ -88,7 +89,7 @@ export async function assessNarrative(input: {
     parameters: z.toJSONSchema(rubric) as unknown as ToolDefinition["parameters"],
     async execute(_id, args) {
       reports.push(rubric.parse(args));
-      return { content: [{ type: "text", text: "Rubric assessment recorded." }], details: undefined };
+      return { content: [{ type: "text", text: "Rubric assessment recorded." }], details: undefined, terminate: true };
     },
   };
   const result = await input.runtime.run({
@@ -109,7 +110,7 @@ Score each criterion independently: 0 missing, 1 materially deficient, 2 meets t
 - mystery: discoverable clues and a fair, causally earned resolution.
 - branchContinuity: each path respects its own prior choices, clues, and character knowledge.
 - endings: at least two reachable, causally distinct player-facing resolutions with meaningfully different consequences.
-Give specific file or record references and reasoning for every score. For each of two endings, cite a verbatim player-facing excerpt and its consequence, the ending Event, a branch ID from the route's chosenBranches belonging to that Event, its Authored Content ID, and the route ID from native metrics. Shared Authored Content can contain separate outcome-specific passages. Report fewer endings if the evidence is missing. Use submit_narrative_rubric to record one successful assessment. If the tool returns a validation error, correct the fields and resubmit until it confirms receipt.
+Give specific file or record references and reasoning for every score. For each of two endings, cite a verbatim player-facing excerpt and its consequence, the ending Event, a route-exclusive branch ID from the route's chosenBranches that leads to or realizes that ending (it may belong to an upstream Choice Point; the ending Event need not have steps or branches), its Authored Content ID, and the route ID from native metrics. Shared Authored Content can contain separate outcome-specific passages. Report fewer endings if the evidence is missing. Use submit_narrative_rubric to record one successful assessment. If the tool returns a validation error, correct the fields and resubmit until it confirms receipt.
 Native routes: ${JSON.stringify(input.metrics.routes)}`,
   });
   const report = reports.length === 1 ? reports[0] : undefined;
