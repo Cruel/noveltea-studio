@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { openSchemaConnection, type DatabaseOptions } from '../src/db/kysely-connection'
 import { migrateDatabase } from '../src/db/migrations'
 import { withDisposablePostgres } from '../src/db/disposable-postgres'
-import { createCatalogPlan, manifestDigest, type CatalogEvidence } from '../src/db/migrations/catalog-plan'
+import { createCatalogPlan, manifestDigest, canonicalManifestJson, type CatalogEvidence } from '../src/db/migrations/catalog-plan'
 import { migrateCutoverDatabase } from '../src/db/migrations/cutover'
 
 const now = '2026-11-30T00:00:00.000Z'
@@ -53,6 +53,12 @@ async function verify(options: DatabaseOptions) {
     }
     const plan = (e = evidence) => createCatalogPlan(db, { generationId: 'gen', observedAt: now, evidence: e })
     const ambiguous = await plan()
+    assert.deepEqual(ambiguous.storyMappings.filter(s => s.id.startsWith('a-s')).map(s => [s.id, s.remoteFullName, s.defaultBranch]),
+      [['a-s1', 'org/old', 'main'], ['a-s2', 'org/new', 'release']])
+    assert.equal(ambiguous.storyMappings.find(s => s.id === 'a-s1')!.repositoryId,
+      ambiguous.storyMappings.find(s => s.id === 'a-s2')!.repositoryId)
+    assert.deepEqual(ambiguous.threadTargets.map(t => [t.id, t.originalDefaultBranch, t.publicationTargetState]),
+      [['t1', 'main', 'unresolved'], ['t2', 'release', 'pinned'], ['t3', null, null]])
     assert.ok(ambiguous.issues.some(i => i.reason === 'ambiguous login binding'))
     assert.ok(ambiguous.issues.some(i => i.reason === 'missing login grant'))
     assert.ok(ambiguous.issues.some(i => i.reason === 'conflicting remoteFullName'))
@@ -73,6 +79,9 @@ async function verify(options: DatabaseOptions) {
     chosen.selectedAccounts.push({ ownerId: 'a', provider: 'github', remoteRepoId: '9', loginAccountId: 'a2' })
     const catalog = await plan(chosen)
     const manifest = { version: 1 as const, catalog, inventory: { fixture: 'test' } }
+    const tampered = structuredClone(manifest)
+    tampered.catalog.storyMappings[0]!.repositoryId = 'wrong'
+    await assert.rejects(migrateCutoverDatabase(db, options.backend, tampered, manifestDigest(tampered)), /manifest no longer matches/)
     await migrateCutoverDatabase(db, options.backend, manifest, manifestDigest(manifest))
     const repos = await db.selectFrom('repositories').selectAll().execute()
     assert.equal(repos.length, 4)
@@ -94,3 +103,9 @@ async function verify(options: DatabaseOptions) {
 test('SQLite catalog plan isolates owners, reports unresolved evidence and rejects overlap/alias', () => verify({ backend: 'sqlite', path: ':memory:' }))
 const url = process.env.NT_TEST_PG_URL
 test('PostgreSQL catalog plan isolates owners, reports unresolved evidence and rejects overlap/alias', { skip: !url }, () => withDisposablePostgres(url!, verify))
+
+test('canonical manifests reject non-JSON values rather than silently collapsing evidence', () => {
+  assert.equal(canonicalManifestJson({ z: 1, a: ['x', null] }), '{"a":["x",null],"z":1}')
+  for (const value of [undefined, NaN, Infinity, new Date(), [undefined], Array(1), { missing: undefined }])
+    assert.throws(() => manifestDigest(value), /non-JSON/)
+})

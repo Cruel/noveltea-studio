@@ -44,6 +44,11 @@ export interface CatalogPlan extends PlanInput {
   sourceSha256: string
   sourceSchemaHistory: string[]
   sourceSchemaSha256: string
+  /** Explicit reviewed mapping, including metadata that is removed from the legacy rows. */
+  storyMappings: { id: string; ownerId: string; repositoryId: string; sourceKind: string;
+    remoteRepoId: string | null; remoteFullName: string | null; defaultBranch: string | null }[]
+  threadTargets: { id: string; storyId: string; originalDefaultBranch: string | null;
+    publicationTargetBranch: string | null; publicationTargetState: 'pinned' | 'unresolved' | null }[]
   issues: { id: string; reason: string }[]
   catalogSha256: string
 }
@@ -67,8 +72,11 @@ type ThreadRow = LegacyThread & {
 function fail(message: string): never { throw new Error('Catalog cutover: ' + message) }
 function provider(value: string): value is Provider { return value === 'github' || value === 'gitlab' }
 export function canonicalManifestJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value)
-  if (Array.isArray(value)) return '[' + value.map(canonicalManifestJson).join(',') + ']'
+  if (value === null || typeof value === 'string' || typeof value === 'boolean' ||
+    (typeof value === 'number' && Number.isFinite(value))) return JSON.stringify(value)
+  if (Array.isArray(value)) return '[' + Array.from(value, canonicalManifestJson).join(',') + ']'
+  if (typeof value !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(value)))
+    fail('manifest contains a non-JSON value')
   const obj = value as Record<string, unknown>
   return '{' + Object.keys(obj).sort().map(k => JSON.stringify(k) + ':' + canonicalManifestJson(obj[k])).join(',') + '}'
 }
@@ -268,9 +276,19 @@ function planFromSource(source: Source, input: PlanInput): CatalogPlan {
     selectedAccounts: [...input.evidence.selectedAccounts].sort((a, b) =>
       compare(groupKey(a.ownerId, a.provider, a.remoteRepoId), groupKey(b.ownerId, b.provider, b.remoteRepoId))) }
   const result = derive(source, evidence)
+  const originalStories = new Map(source.stories.map(story => [story.id, story]))
+  const storyMappings = result.stories.map(story => {
+    const original = originalStories.get(story.id)!
+    return { id: story.id, ownerId: story.ownerId, repositoryId: story.repositoryId,
+      sourceKind: original.sourceKind, remoteRepoId: original.remoteRepoId,
+      remoteFullName: original.remoteFullName, defaultBranch: original.defaultBranch }
+  })
+  const threadTargets = result.threads.map(thread => ({ id: thread.id, storyId: thread.storyId,
+    originalDefaultBranch: originalStories.get(thread.storyId)!.defaultBranch,
+    publicationTargetBranch: thread.publicationTargetBranch, publicationTargetState: thread.publicationTargetState }))
   const body = { version: 1 as const, generationId: input.generationId, observedAt: input.observedAt, evidence,
     sourceSha256: manifestDigest(source), sourceSchemaHistory: source.history.map(r => String(r.name)),
-    sourceSchemaSha256: manifestDigest(source.history), issues: result.issues }
+    sourceSchemaSha256: manifestDigest(source.history), storyMappings, threadTargets, issues: result.issues }
   return { ...body, catalogSha256: manifestDigest(body) }
 }
 

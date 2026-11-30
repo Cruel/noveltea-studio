@@ -16,7 +16,10 @@ incompatible with schema 0005.
   observedAt, evidence })` in `db/migrations/catalog-plan.ts`. Review all reported
   unresolved bindings/targets and metadata conflicts; hard conflicts abort the
   plan. Keep all IDs and history intact. Include this plan and the complete
-  storage inventory in a `CutoverManifest` v1. The canonical `manifestDigest`
+  storage inventory in a `CutoverManifest` v1. The plan exposes the reviewed
+  Story-to-Repository mapping, original Story remote metadata, and original/
+  resolved Thread Publication targets; the converter must consume these exact
+  mappings rather than deriving another set. The canonical `manifestDigest`
   covers the entire immutable manifest; the journal also records the SHA-256
   of its exact serialized file bytes. Keep this evidence private.
 - `initializeCutoverSchema(options, { manifestPath, journalPath, grantController })`
@@ -54,7 +57,10 @@ provider extends it with forward-only 0004/0005 and an approved manifest.
 Use disposable databases only. The focused tests cover both SQLite and
 PostgreSQL, including populated rollback after a late graph-swap failure,
 0004-only resume validation, owner/provider FK and source checks, exact retained
-history, deterministic plan conflicts, and generation mismatch rejection.
+history, deterministic plan conflicts, and generation mismatch rejection. The Repository/Connection transaction
+guards are tested across connections on both engines (including independent
+owner-scoped PostgreSQL locks). The shadow graph checks exact transformed
+parent rows as well as all unchanged dependent rows before dropping sources.
 PostgreSQL controller grants are exercised using a temporary restricted role.
 Run the migration tests with `NT_TEST_PG_URL` and `NT_TEST_PG_ROLE_GRANTS=1`;
 run `pnpm typecheck`, `pnpm test` (with the disposable `NT_CERT_PG_URL` as well),

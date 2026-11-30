@@ -1,6 +1,6 @@
 import { sql, type Kysely } from 'kysely'
 import type { Migration } from 'kysely/migration'
-import { verifyCatalogPlan, type CatalogPlan } from './catalog-plan'
+import { canonicalManifestJson, verifyCatalogPlan, type CatalogPlan } from './catalog-plan'
 import { assertConnectionBackfill } from './0004_git_connections'
 import { identityText, type MigrationBackend } from './cutover-column'
 
@@ -272,9 +272,16 @@ export function repositoryCatalogMigration(backend: Backend, plan: CatalogPlan, 
       for (const row of rows.repositories) await db.insertInto('repositories').values(row).execute()
       for (const row of rows.stories) await db.insertInto('storiesNext').values(row).execute()
       for (const row of rows.threads) await db.insertInto('threadsNext').values(row).execute()
-      for (const [table, next] of [['stories', 'storiesNext'], ['threads', 'threadsNext']]) {
-        const counts = await Promise.all([table!, next!].map(name => db.selectFrom(name).select(db.fn.countAll().as('count')).executeTakeFirstOrThrow()))
-        if (String(counts[0]!.count) !== String(counts[1]!.count)) throw new Error('Catalog cutover: count mismatch for ' + table)
+      // Verify the complete transformed parent rows, not just their counts,
+      // before removing any source table. ID ordering is byte-stable across engines.
+      for (const [table, expected] of [
+        ['repositories', rows.repositories], ['storiesNext', rows.stories], ['threadsNext', rows.threads],
+      ] as const) {
+        const actual = await db.selectFrom(table).selectAll().execute()
+        const ordered = (values: readonly { id: string }[]) =>
+          [...values].sort((a, b) => String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0)
+        if (canonicalManifestJson(ordered(actual as { id: string }[])) !== canonicalManifestJson(ordered(expected)))
+          throw new Error('Catalog cutover: transformed row mismatch for ' + table)
       }
       await copyAndVerifyChildren(db)
       await checkIntegrity(db, backend)
