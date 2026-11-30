@@ -12,6 +12,8 @@ import Database from 'better-sqlite3'
 import { newTrace, projectTrace } from '../src/lib/turn-trace'
 import type { TurnEvent } from '@noveltea/engine'
 
+import { openGeneralSettings } from './shell-fixture'
+
 async function freePort() {
   const server = createServer()
   server.listen(0, '127.0.0.1')
@@ -116,7 +118,7 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.mouse.move(bounds.x - 100, bounds.y + bounds.height / 2)
     await page.mouse.up()
     assert.ok(Number(await separator.getAttribute('aria-valuenow')) < 70)
-    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await openGeneralSettings(page)
     await page.getByRole('tab', { name: 'Appearance' }).click()
     await page.getByRole('radio', { name: 'light' }).click()
     assert.equal(await page.locator('html').evaluate(el => el.classList.contains('dark')), false)
@@ -304,15 +306,21 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
       assert.equal(await page.getByRole('tab', { name: 'Diff', exact: true }).getAttribute('aria-selected'), 'true')
       assert.equal(eventRequests, settingsStreams, 'Settings must not reconnect active SSE subscriptions')
     }
-    const ownerTrigger = page.getByRole('button', { name: 'Settings', exact: true })
+    const ownerTrigger = page.getByRole('button', { name: 'Account', exact: true })
+    await ownerTrigger.getByText('LA', { exact: true }).waitFor()
     await ownerTrigger.click()
+    assert.equal(await page.getByRole('menuitem', { name: 'Sign out' }).count(), 0)
+    assert.equal(await page.getByRole('menuitem', { name: 'Connected Git Accounts' }).count(), 0)
+    await page.keyboard.press('Escape')
+    await page.getByRole('menu').waitFor({ state: 'hidden' })
+    await openGeneralSettings(page)
     await page.getByLabel('Model calls').fill('9')
     await page.getByRole('tab', { name: 'Appearance' }).click()
     await page.keyboard.press('Escape')
     await page.getByRole('dialog', { name: 'Settings', exact: true }).waitFor({ state: 'hidden' })
     assert.equal(await ownerTrigger.evaluate(el => el === document.activeElement), true)
     await assertWorkspacePreserved()
-    await ownerTrigger.click()
+    await openGeneralSettings(page)
     assert.equal(await page.getByRole('tab', { name: 'Role Profiles & Budgets' }).getAttribute('aria-selected'), 'true')
     assert.equal(await page.getByLabel('Model calls').inputValue(), '')
     await page.getByLabel('Model calls').fill('-1')
@@ -333,7 +341,7 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     assert.equal(await threadTrigger.evaluate(el => el === document.activeElement), true)
     await assertWorkspacePreserved()
     // Test actual React controls through their accessible UI and persisted server functions.
-    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await openGeneralSettings(page)
     await page.getByText('No available Pi models.', { exact: false }).waitFor()
     assert.equal(await page.getByRole('button', { name: 'Add Role profile' }).isDisabled(), true)
     await page.getByLabel('Model calls', { exact: true }).fill('7')
@@ -362,7 +370,7 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.getByRole('dialog', { name: 'Settings', exact: true }).waitFor({ state: 'hidden' })
     await page.unroute(rpcPattern)
     await assertWorkspacePreserved()
-    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await openGeneralSettings(page)
     await page.getByText('No available Pi models.', { exact: false }).waitFor()
     assert.equal(await page.getByLabel('Model calls', { exact: true }).inputValue(), '7')
     // Add a synthetic credential to the isolated Pi directory without any network request.
@@ -393,7 +401,7 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.getByRole('button', { name: 'Save settings' }).click()
     await page.getByRole('button', { name: 'New Thread', exact: true }).waitFor()
     await page.reload()
-    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await openGeneralSettings(page)
     await page.getByRole('group', { name: 'Reviewer', exact: true }).getByRole('button', { name: 'Remove scope reviewer:continuity' }).waitFor()
     assert.equal(await page.getByLabel('Tokens', { exact: true }).inputValue(), '1234')
     assert.equal(await page.getByRole('group', { name: 'Reviewer', exact: true }).getByRole('combobox', { name: 'Model' }).locator('[data-slot=select-value]').textContent(), options[1])

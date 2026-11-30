@@ -27,7 +27,7 @@ export async function requireUser(store: StudioStore, config: AuthConfig = { mod
   const session = await auth.api.getSession({ headers: request.headers })
   if (!session?.user || session.user.id === 'local-admin') throw authError(401, 'Authentication required')
   checkOrigin(config, request)
-  const { id, name, email } = session.user
+  const { id, name, email, image } = session.user
   await store.ensureUser({ id, name, email, role: 'author' })
-  return { id, name, email }
+  return { id, name, email, image: image ?? null }
 }

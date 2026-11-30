@@ -12,6 +12,7 @@ import { chromium, type Request as BrowserRequest } from 'playwright'
 import { openMigratedDatabase } from '../src/db/migrations'
 import { createStudioAuth } from '../src/lib/auth.server'
 import { StudioStore } from '../src/db/studio-store'
+import { openGeneralSettings } from './shell-fixture'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
 
 async function freePort() {
@@ -55,15 +56,15 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
   const auth = createStudioAuth(connection.db, config)
   const ctx = await auth.$context
   const store = new StudioStore(connection.shared)
-  async function user(name: string) {
-    const user = await ctx.internalAdapter.createUser({ name, email: name + '@example.test', emailVerified: true }, { method: 'test' })
+  async function user(name: string, image?: string) {
+    const user = await ctx.internalAdapter.createUser({ name, email: name + '@example.test', emailVerified: true, image }, { method: 'test' })
     const session = await ctx.internalAdapter.createSession(user.id, false)
     assert.ok(session)
     const signature = createHmac('sha256', config.secret).update(session.token).digest('base64')
     const value = encodeURIComponent(session.token + '.' + signature)
     return { id: user.id, value, cookie: ctx.authCookies.sessionToken.name + '=' + value }
   }
-  const a = await user('author-a')
+  const a = await user('author-a', 'data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%2232%22%20height=%2232%22/%3E')
   const b = await user('author-b')
   // A linked account with no usable token must fail locally, without contacting
   // GitHub, and the production browser must offer a reconnect path.
@@ -193,7 +194,7 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
     }
     await page.getByRole('button', { name: 'New Story', exact: true }).click()
     const conflict = page.waitForResponse(response => response.url().includes('/_serverFn/') && response.status() === 409)
-    await page.getByRole('button', { name: 'GitHub', exact: true }).click()
+    await page.getByRole('radio', { name: 'GitHub', exact: true }).click()
     await conflict
     await page.getByText('Unable to load repositories. Reconnect your Git account if needed.').waitFor()
     await page.getByRole('button', { name: 'Cancel', exact: true }).click()
@@ -206,22 +207,40 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
     await page.getByText('Connected Git Accounts', { exact: true }).waitFor()
     assert.equal(await page.getByRole('button', { name: 'Connect GitLab' }).count(), 0)
     await page.getByRole('button', { name: 'Reconnect GitHub' }).waitFor()
-    await page.getByRole('link', { name: 'Back to workspace' }).click()
+    await page.getByRole('link', { name: 'NovelTea Studio home' }).waitFor()
+    assert.equal(await page.getByRole('button', { name: 'Sign out', exact: true }).count(), 0)
+    const account = page.getByRole('button', { name: 'Account', exact: true })
+    await account.locator('img').waitFor()
+    await account.focus()
+    await page.keyboard.press('Enter')
+    await page.getByText('author-a@example.test', { exact: true }).waitFor()
+    await page.keyboard.press('Escape')
+    await page.getByRole('menu').waitFor({ state: 'hidden' })
+    await openGeneralSettings(page)
+    await page.getByRole('dialog', { name: 'Settings', exact: true }).waitFor()
+    await page.keyboard.press('Escape')
+    await page.getByRole('dialog', { name: 'Settings', exact: true }).waitFor({ state: 'hidden' })
+    await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Account')
+    await page.getByRole('link', { name: 'NovelTea Studio home' }).click()
+    await page.waitForURL(base + '/')
+    await page.getByRole('button', { name: 'Private Story A' }).waitFor()
     await page.getByRole('button', { name: 'Account', exact: true }).click()
     await page.getByRole('menuitem', { name: 'Sign out' }).click()
     await page.waitForURL(base + '/login')
     await page.getByRole('button', { name: 'Continue with GitHub' }).waitFor()
     assert.equal((await request(turn, a.cookie)).status, 401, 'Sign out must revoke the session')
-    await context.close()
-    const bContext = await browser.newContext()
-    await bContext.addCookies([{ name: ctx.authCookies.sessionToken.name, value: b.value, url: base }])
-    const bPage = await bContext.newPage()
+    assert.deepEqual(await page.evaluate(() => [sessionStorage.getItem('studio.story'), sessionStorage.getItem('studio.thread')]), [null, null])
+    assert.equal(await page.getByRole('button', { name: 'Account', exact: true }).count(), 0)
+    // Reuse the same browser tab/storage to exercise the account switch boundary.
+    await context.addCookies([{ name: ctx.authCookies.sessionToken.name, value: b.value, url: base }])
+    const bPage = page
     await bPage.goto(base)
     await bPage.getByText('Create or connect a Story to begin.').waitFor()
+    await bPage.getByRole('button', { name: 'Account', exact: true }).getByText('A', { exact: true }).waitFor()
     assert.equal(await bPage.getByRole('button', { name: 'Private Story A' }).count(), 0)
     await bPage.getByRole('button', { name: 'New Story', exact: true }).click()
-    assert.equal(await bPage.getByRole('button', { name: 'Connect local Git repository' }).count(), 0)
-    assert.equal(await bPage.getByRole('button', { name: 'GitHub', exact: true }).count(), 0)
+    assert.equal(await bPage.getByRole('radio', { name: 'Connect local Git repository' }).count(), 0)
+    assert.equal(await bPage.getByRole('radio', { name: 'GitHub', exact: true }).count(), 0)
     await bPage.getByLabel('Title', { exact: true }).fill('Private Story B')
     await bPage.getByRole('button', { name: 'Create', exact: true }).click()
     await bPage.getByRole('button', { name: 'Private Story B' }).waitFor()

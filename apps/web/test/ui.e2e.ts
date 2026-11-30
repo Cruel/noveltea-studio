@@ -26,6 +26,8 @@ import { workerFixture } from './worker-fixture'
 import { gitHostFixture } from './git-host-fixture'
 import { localModelFixture } from './local-model-fixture'
 
+import { openGeneralSettings } from './shell-fixture'
+
 const artifacts = resolve('../../.local/ui-qa')
 const record = (type: string, name: string, fields: string, body: string) =>
   `---\nschema: '0.1'\ntype: ${type}\nid: ${type}.${name}\ntitle: ${name}\nstatus: draft\ndecisions: []\n${fields}---\n${body}\n`
@@ -333,6 +335,11 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await page.goto(base)
     await page.getByText('Select or create a Story', { exact: true }).waitFor()
     await capture('empty')
+    await page.getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('menuitem', { name: 'Settings', exact: true }).waitFor()
+    await capture('account-menu')
+    await page.keyboard.press('Escape')
+    await page.getByRole('menu').waitFor({ state: 'hidden' })
     if (mobile) await page.getByRole('button', { name: 'Open Stories and Threads' }).click()
     await page.getByRole('button', { name: 'New Story', exact: true }).click()
     await page.getByRole('radio', { name: mobile ? 'GitLab' : 'GitHub' }).click()
@@ -462,7 +469,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
       await page.getByRole('button', { name: 'Expand sidebar' }).click()
     }
     assert.equal(await composer.inputValue(), 'Unsent draft')
-    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await openGeneralSettings(page)
     const settingsDialog = page.getByRole('dialog', { name: 'Settings', exact: true })
     const settingsStreams = requests.filter(path => path.endsWith('/events')).length
     await settingsDialog.getByRole('tab', { name: 'Role Profiles & Budgets' }).waitFor()
@@ -473,15 +480,15 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await settingsDialog.getByRole('button', { name: 'Cancel', exact: true }).click()
     await settingsDialog.waitFor({ state: 'hidden' })
     assert.equal(await composer.inputValue(), 'Unsent draft')
-    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await openGeneralSettings(page)
     await settingsDialog.getByLabel('Model calls', { exact: true }).fill('100')
     await settingsDialog.getByRole('button', { name: 'Save settings' }).click()
     await settingsDialog.waitFor({ state: 'hidden' })
-    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await openGeneralSettings(page)
     await settingsDialog.getByLabel('Model calls', { exact: true }).fill('')
     await settingsDialog.getByRole('button', { name: 'Save settings' }).click()
     await settingsDialog.waitFor({ state: 'hidden' })
-    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await openGeneralSettings(page)
     const rolesTab = settingsDialog.getByRole('tab', { name: 'Role Profiles & Budgets' })
     await rolesTab.focus()
     await rolesTab.press('ArrowRight')
@@ -569,14 +576,14 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     const [main] = await store.listThreads(user.id, managed.id)
     const managedKey = { ownerId: user.id, threadId: main!.id }
     steps.push(
-      request => tool(request, 'ask_author', { questions: [{ id: 'setting', prompt: 'Where?' }] }),
+      request => tool(request, 'ask_author', { questions: [{ id: 'setting', prompt: 'Where?', options: [], allowFreeText: true, allowDelegation: true }] }),
       dispatch('Draft Creative Direction', 'standard', 'nt-story-discovery'),
       request => tool(request, 'write', { path: 'creative-direction/harbor.md', content: foundation }),
       pass, finish,
     )
     await send('Develop the harbor Story')
     await author.getByText('Question set', { exact: true }).waitFor()
-    const answer = author.getByLabel('Where? Your answer')
+    const answer = author.getByRole('textbox', { name: /Where\?\s*Your answer/ })
     await answer.fill('Harbor')
     if (mobile) {
       await inspectorTab('Outline')
@@ -824,7 +831,7 @@ for (const mobile of [false, true]) {
       assert.equal(await composer.inputValue(), 'Unsent local draft')
       const streams = () => requests.filter(path => path.endsWith('/events')).length
       const settingsStreams = streams()
-      await page.getByRole('button', { name: 'Settings', exact: true }).click()
+      await openGeneralSettings(page)
       const settings = page.getByRole('dialog', { name: 'Settings', exact: true })
       // Real form validation failure and successful retry without losing chat or SSE.
       const profile = settings.getByLabel('Profile name').first()
@@ -838,7 +845,7 @@ for (const mobile of [false, true]) {
       await settings.getByRole('button', { name: 'Save settings' }).click()
       await settings.waitFor({ state: 'hidden' })
       assert.equal(await composer.inputValue(), 'Unsent local draft')
-      await page.getByRole('button', { name: 'Settings', exact: true }).click()
+      await openGeneralSettings(page)
       assert.equal(await settings.getByLabel('Model calls', { exact: true }).inputValue(), '7')
       await page.keyboard.press('Escape')
       await settings.waitFor({ state: 'hidden' })
@@ -858,7 +865,7 @@ for (const mobile of [false, true]) {
       assert.equal(streams(), settingsStreams, 'Settings must preserve existing SSE stream')
       // Increase the default for the real Pi runtime: each role can make
       // both a tool-call request and a terminal assistant request.
-      await page.getByRole('button', { name: 'Settings', exact: true }).click()
+      await openGeneralSettings(page)
       await settings.getByLabel('Model calls', { exact: true }).fill('100')
       await settings.getByRole('button', { name: 'Save settings' }).click()
       await settings.waitFor({ state: 'hidden' })
@@ -931,7 +938,7 @@ for (const mobile of [false, true]) {
       await author.getByRole('button', { name: 'Approve Protected canon changes' }).click()
       await complete(2)
       await page.getByRole('button', { name: 'Thread settings' }).click()
-      await threadSettings.getByLabel('Model calls', { exact: true }).fill('4')
+      await threadSettings.getByLabel('Model calls', { exact: true }).fill('3')
       await threadSettings.getByRole('button', { name: 'Save Thread settings' }).click()
       await threadSettings.waitFor({ state: 'hidden' })
       model.actions.push(unit('Local budget edit'), change('characters/mara.md', 'scans', 'surveys'), done)
@@ -985,7 +992,7 @@ for (const mobile of [false, true]) {
         { name: 'write', args: { path: 'creative-direction/harbor.md', content: foundation } }, reviewPass, done)
       await send('Develop the local harbor')
       await author.getByText('Question set', { exact: true }).waitFor()
-      const answer = author.getByLabel('Where? Your answer')
+      const answer = author.getByRole('textbox', { name: /Where\?\s*Your answer/ })
       await answer.fill('Harbor')
       if (mobile) { await tab('Outline'); await chat(); assert.equal(await answer.inputValue(), 'Harbor') }
       await capture('question')

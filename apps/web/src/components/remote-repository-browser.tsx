@@ -1,3 +1,4 @@
+import { GitProviderIcon } from './git-provider-icon'
 import { PanelSkeleton } from './ui/panel-skeleton'
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
@@ -21,7 +22,7 @@ export function StorySourcePicker({ value, local, hosts, onChange }: {
   return <Field><FieldTitle id="story-source-label">Source</FieldTitle><RadioGroup aria-labelledby="story-source-label" value={value}
     onValueChange={source => { if (sources.includes(source as StorySource)) onChange(source as StorySource) }}>
     {sources.map(source => <Field key={source} orientation="horizontal">
-      <RadioGroupItem id={'story-source-' + source} value={source} /><FieldLabel htmlFor={'story-source-' + source}>{sourceLabels[source]}</FieldLabel>
+      <RadioGroupItem id={'story-source-' + source} value={source} /><FieldLabel htmlFor={'story-source-' + source}>{(source === 'github' || source === 'gitlab') && <GitProviderIcon provider={source} />}{sourceLabels[source]}</FieldLabel>
     </Field>)}
   </RadioGroup></Field>
 }

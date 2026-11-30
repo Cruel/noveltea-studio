@@ -14,6 +14,7 @@ test('Connected Git Accounts renders linked and available enabled providers', ()
   const props = { providers: ['github', 'gitlab'] as const, accounts: [{ providerId: 'github', accountId: '123' }] }
   const html = renderToStaticMarkup(<ConnectedAccountsView providers={[...props.providers]} accounts={props.accounts} />)
   assert.match(html, /Connected/)
+  assert.doesNotMatch(html, /Sign out/, "Sign out belongs only in the shared account menu")
   assert.match(html, /Connect GitLab/)
   assert.doesNotMatch(html, /Connect GitHub/)
   assert.doesNotMatch(renderToStaticMarkup(<ConnectedAccountsView providers={['github']} accounts={props.accounts} />), /GitLab/)

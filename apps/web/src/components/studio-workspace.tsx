@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { CircleUserRound, Archive, BookOpen, FolderGit2, Folder, GitBranch, GitFork, MessageSquare, Pencil, Plus, Settings, Trash2 } from 'lucide-react'
+import { Archive, FolderGit2, Folder, GitBranch, GitFork, MessageSquare, Pencil, Plus, Settings, Trash2 } from 'lucide-react'
 import { PublishSheet } from './publish-sheet'
 import { getThreadView } from '../lib/turn-client'
 import { ThreadChat } from './thread-chat'
@@ -13,17 +13,11 @@ import { archiveThread, createStory, createThread, deleteThread, getWorkspace, g
 import { NewStoryForm, sourceLabels, type StorySource } from './remote-repository-browser'
 import { Input } from './ui/input'
 import { Field, FieldLabel } from './ui/field'
-import { Link } from '@tanstack/react-router'
-import { createAuthClient } from 'better-auth/react'
 import { WorkspaceLayout } from './workspace-layout'
 import { IconButton } from './ui/icon-button'
 import { Dialog, DialogContent, DialogTitle } from './ui/dialog'
 import { DeleteThreadDialog } from './delete-thread-dialog'
-import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from './ui/dropdown-menu'
-import { Menu } from '@base-ui/react/menu'
 import { Skeleton } from './ui/skeleton'
-
-const auth = createAuthClient()
 
 type Workspace = Awaited<ReturnType<typeof getWorkspace>>
 type Action = () => Promise<void>
@@ -33,7 +27,6 @@ export function StudioWorkspace() {
   const { data, error, isPending } = useQuery({ queryKey: ['workspace'], queryFn: () => getWorkspace() })
   const [inspectorSelection, setInspectorSelection] = useState<InspectorSelection>()
   const [traceHighlight, setTraceHighlight] = useState<TraceHighlight | null>(null)
-  const [settingsOpen, setSettingsOpen] = useState(false)
   const [threadSettingsId, setThreadSettingsId] = useState<string | null>(null)
   const [storyId, setStoryId] = useState('')
   const [threadId, setThreadId] = useState('')
@@ -82,7 +75,6 @@ export function StudioWorkspace() {
   })
   const busy = mutation.isPending
   const deleteTrigger = useRef<HTMLButtonElement>(null)
-  const settingsTrigger = useRef<HTMLButtonElement>(null)
   const threadSettingsTrigger = useRef<HTMLButtonElement>(null)
 
   function openForm(next: typeof form, initial = '') {
@@ -102,19 +94,6 @@ export function StudioWorkspace() {
   }
 
   return <main className="workspace">
-    <header className="topbar"><BookOpen size={19} /><strong>NovelTea Studio</strong><span className="muted">{data?.authMode === 'oauth' ? 'Authenticated workspace' : 'Local workspace'}</span>
-      <Button ref={settingsTrigger} variant="ghost" aria-label="Settings" onClick={() => { setSettingsOpen(true); setThreadSettingsId(null) }}><Settings />Settings</Button>
-      {data?.authMode === 'oauth' && <DropdownMenu>
-        <DropdownMenuTrigger render={<IconButton label="Account"><CircleUserRound /></IconButton>} />
-        <DropdownMenuContent align="end" className="min-w-48 w-max">
-          <Menu.LinkItem render={<Link to="/accounts" />} className="block rounded-md px-2 py-1.5 text-sm outline-none focus:bg-accent">Connected Git Accounts</Menu.LinkItem>
-          <DropdownMenuItem onClick={async () => {
-            try { const result = await auth.signOut(); if (result.error) throw new Error('Unable to sign out.'); window.location.assign('/login') }
-            catch { setActionError('Unable to sign out.') }
-          }}>Sign out</DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>}
-    </header>
     <WorkspaceLayout inspectorRequest={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} sidebar={close => <>
           <div className="section-heading"><span>Stories</span><IconButton label="New Story" disabled={busy} onClick={() => { close(); openForm('story') }}><Plus /></IconButton></div>
           {data?.stories.map(s => <button key={s.id} className="navigation" aria-description={s.sourceKind === 'managed' ? 'Studio-managed repository' : s.sourceKind === 'local' ? 'Connected local repository' : 'Connected ' + sourceLabels[s.sourceKind as StorySource] + ' repository'} aria-current={story?.id === s.id ? 'true' : undefined}
@@ -162,7 +141,6 @@ export function StudioWorkspace() {
     </Dialog>
     <DeleteThreadDialog title={deleteTarget?.title} busy={busy} error={actionError} trigger={deleteTrigger}
       onClose={() => setDeleteTarget(null)} onConfirm={() => { if (deleteTarget) mutation.mutate(() => deleteThread({ data: deleteTarget.id })) }} />
-    <SettingsOverlay open={settingsOpen} authMode={data?.authMode} trigger={settingsTrigger} onClose={() => setSettingsOpen(false)} />
     {thread && <SettingsOverlay key={thread.id} open={threadSettingsId === thread.id} threadId={thread.id}
       trigger={threadSettingsTrigger} onClose={() => setThreadSettingsId(null)} />}
   </main>
