@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -20,8 +20,7 @@ import { openSchemaConnection } from '../src/db/kysely-connection'
 import { migrateDatabase, openRuntimeDatabase } from '../src/db/migrations'
 import { initializeCheckpointer, openCheckpointer } from '../src/lib/checkpointer.server'
 import { readMaintenanceJournal, readCompleteGeneration } from '../src/db/storage-generation'
-import { writeMaintenanceEvidence } from '../src/db/maintenance/evidence'
-import { allowConnections, ident } from '../src/db/maintenance/postgres-snapshot'
+import { ident } from '../src/db/maintenance/postgres-snapshot'
 import { assertLocalStorageReady } from '../src/db/storage-readiness'
 import { StudioStore } from '../src/db/studio-store'
 import { KyselySteeringStore } from '../src/db/steering-store'
@@ -67,9 +66,9 @@ for (const backend of ['sqlite', 'postgres'] as const) test('populated ' + backe
   const env = { ...process.env, STUDIO_DATA_DIR: data, STUDIO_GIT_CACHE_DIR: workspace, DATABASE_URL: sourceUrl,
     NT_TEST_MAINTENANCE_SOURCE: sourceUrl, NT_TEST_MAINTENANCE_ADMIN: process.env.NT_TEST_PG_URL ?? '', STUDIO_AUTH_MODE: 'local',
     NT_INIT_MANAGED: '', NT_AGENT_RPC_URL: undefined, NT_AGENT_RPC_TOKEN: undefined }
-  function maintenance(command: string, digest?: string) {
+  function maintenance(command: string, digest?: string, ...flags: string[]) {
     return execFileSync(process.execPath, ['--import', 'tsx', 'src/db/maintenance/cli.ts', command, config,
-      '--offline-confirmed', ...(digest ? [digest] : [])], { cwd: web, env, encoding: 'utf8' }).trim()
+      '--offline-confirmed', ...(digest ? [digest] : []), ...flags], { cwd: web, env, encoding: 'utf8' }).trim()
   }
   const runtime = createPiRuntimeProvider({ agentDir, modelRuntime: await ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: join(agentDir, 'models.json'), refreshOnCreate: false }), sessionsDir: join(data, 'pi-sessions'), retryEnabled: false })
   const question = () => model.actions.push({ name: 'ask_author', args: { allowDelegateRemaining: true, questions: [{ id: 'setting', prompt: 'Where?', options: [], allowFreeText: true, allowDelegation: true }] } })
@@ -138,19 +137,57 @@ for (const backend of ['sqlite', 'postgres'] as const) test('populated ' + backe
       : { backend }, decisions: { selectedAccounts: [], publicationTargets: [] } }), { mode: 0o600 })
     const digest = maintenance('prepare').match(/[a-f0-9]{64}$/)?.[0]
     assert.ok(digest)
-    for (const command of ['stage', 'activate', 'verify', 'align-sparse']) maintenance(command, digest)
+    for (const command of ['stage', 'activate', 'verify']) maintenance(command, digest)
+    assert.throws(() => maintenance('release', digest, '--release-approved'), /requires verified integrity and sparse alignment/)
+    maintenance('align-sparse', digest)
     assert.equal(await readFile(join(legacyDir, piSessionPathSegment(legacySessionId), legacyName), 'utf8'), legacyBytes)
     const journal = await readMaintenanceJournal(journalPath)
     assert.ok(journal.steps.VERIFIED && journal.steps.SPARSE_ALIGNED)
     await assert.rejects(readCompleteGeneration(journalPath), /not COMPLETE/)
-    // This fixture owns every store, and is destroyed on exit. No production
-    // command can release a migrated journal through this test-only transition.
+    assert.throws(() => maintenance('release', digest), /release requires explicit approval/)
+    assert.throws(() => maintenance('release', '0'.repeat(64), '--release-approved'), /approved plan digest differs/)
     if (admin) {
       const status = await admin.query('select datallowconn from pg_database where datname = $1', [database])
       assert.equal(status.rows[0]?.datallowconn, false, 'offline alignment must not admit connections')
-      await allowConnections(admin, database, true)
     }
-    await writeMaintenanceEvidence(journalPath, { ...journal, phase: 'COMPLETE' }, 0o640, true)
+    const alignment = join(data, 'migrations', 'stage', 'sparse-alignment.json')
+    const evidence = await readFile(alignment)
+    await writeFile(alignment, Buffer.concat([evidence, Buffer.from(' ')]))
+    assert.throws(() => maintenance('release', digest, '--release-approved'), /sparse alignment evidence changed/)
+    await writeFile(alignment, evidence)
+    const target = JSON.parse(await readFile(join(state.root, 'manifest.json'), 'utf8')).inventory.groups[0].target
+    const storyFile = join(target, 'worktrees', key.threadId, 'story', 'characters', 'mara.md')
+    const originalStory = await readFile(storyFile)
+    await writeFile(storyFile, 'Unverified change')
+    assert.throws(() => maintenance('release', digest, '--release-approved'), /aligned Git storage differs/)
+    await writeFile(storyFile, originalStory)
+    const receipt = join(workspace, 'storage-generation.json')
+    const receiptBytes = await readFile(receipt)
+    await writeFile(receipt, JSON.stringify({ ...JSON.parse(receiptBytes.toString()), generationId: 'wrong-generation' }))
+    assert.throws(() => maintenance('release', digest, '--release-approved'))
+    await writeFile(receipt, receiptBytes)
+    const preload = join(state.root, 'release-fault.mjs')
+    await writeFile(preload, "import {subscribe} from 'node:diagnostics_channel';subscribe('noveltea.maintenance.boundary',event=>{if(event===process.env.CERT_FAULT)process.kill(process.pid,'SIGKILL')})")
+    const crash = (fault: string) => {
+      const result = spawnSync(process.execPath, ['--import', 'tsx', '--import', preload, 'src/db/maintenance/cli.ts',
+        'release', config, '--offline-confirmed', digest, '--release-approved'], { cwd: web, env: { ...env, CERT_FAULT: fault }, encoding: 'utf8' })
+      assert.equal(result.signal, 'SIGKILL', result.stderr)
+    }
+    crash(admin ? 'release:connections-enabled' : 'release:before-complete')
+    await assert.rejects(readCompleteGeneration(journalPath), /not COMPLETE/)
+    if (admin) {
+      // A failed retry must re-fence connections left open by the crash.
+      await writeFile(alignment, Buffer.concat([evidence, Buffer.from(' ')]))
+      assert.throws(() => maintenance('release', digest, '--release-approved'), /sparse alignment evidence changed/)
+      const status = await admin.query('select datallowconn from pg_database where datname = $1', [database])
+      assert.equal(status.rows[0]?.datallowconn, false)
+      await writeFile(alignment, evidence)
+    }
+    // Retry from the real interrupted release. The release commit is atomic;
+    // if the process dies immediately afterwards, the runtime may start.
+    crash('release:after-complete')
+    assert.equal((await readCompleteGeneration(journalPath)).generationId, generationId)
+    assert.throws(() => maintenance('release', digest, '--release-approved'))
     process.env.STUDIO_DATA_DIR = data
     process.env.STUDIO_GIT_CACHE_DIR = workspace
     process.env.DATABASE_URL = sourceUrl

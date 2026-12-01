@@ -1,5 +1,5 @@
 // Certify actual migrated runtime volumes, not a fresh-schema approximation.
-// All state, credentials, provider traffic and the test-only release are disposable.
+// All state, credentials, provider traffic and the operator-authorized release exercised by the test are disposable.
 import { execFileSync, spawnSync } from 'node:child_process'
 import { randomUUID, randomBytes } from 'node:crypto'
 import { mkdtempSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
@@ -48,7 +48,6 @@ try {
       ...(pg ? ['-f', join(root, 'compose.postgres.yaml')] : []), '-f', join(dir, 'overlay.yaml'), '--profile', 'maintenance']
     const run = (...args) => execFileSync('docker', [...base, ...args], { cwd: root, env, encoding: 'utf8', stdio: ['ignore','pipe','inherit'] }).trim()
     const maint = (command, ...args) => run('run', '--rm', '--no-deps', 'maintenance', command, '/offline/config.json', '--offline-confirmed', ...args)
-    const script = source => run('run', '--rm', '--no-deps', '--entrypoint', 'node', 'maintenance', '--import', 'tsx', '--input-type=module', '-e', source)
     try {
       console.log('Migrated Compose certification:', pg ? 'PostgreSQL' : 'SQLite', project)
       if (!built) { console.log(run('build', ...Object.keys(tags))); built = true }
@@ -67,9 +66,8 @@ try {
       assert.equal(blocked.error, undefined); assert.notEqual(blocked.status, 0)
       assert.match(blocked.stdout + blocked.stderr, /not COMPLETE/)
       console.log('Migrated init correctly refused non-COMPLETE generation.')
-      // Test-only approval, isolated fixture volumes. No production release command.
-      console.log(script("import assert from 'node:assert/strict'; import {readMaintenanceJournal,readCompleteGeneration} from './src/db/storage-generation.ts';import {writeMaintenanceEvidence} from './src/db/maintenance/evidence.ts'; const p='/maintenance/journal.json', j=await readMaintenanceJournal(p);assert.ok(j.steps.VERIFIED&&j.steps.SPARSE_ALIGNED);await assert.rejects(readCompleteGeneration(p));await writeMaintenanceEvidence(p,{...j,phase:'COMPLETE'},0o640,true);console.log('Disposable verified generation released for runtime probe.')"))
-      if (pg) run('exec', '-T', 'postgres', 'psql', '-U', 'postgres', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c', 'ALTER DATABASE studio ALLOW_CONNECTIONS true')
+      // Exercise the supported release entry point against disposable stores.
+      console.log(maint('release', digest, '--release-approved'))
       console.log(run('up', '--no-build', '-d', '--wait', '--wait-timeout', '120', 'web'))
       console.log(run('exec', '-T', '-e', 'NT_CERT_MIGRATED=1', 'agent', 'node', '--import', 'tsx', 'test/compose-probe.ts'))
       console.log(run('exec', '-T', 'agent', 'node', '--import', 'tsx', 'test/compose-probe.ts'))

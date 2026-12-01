@@ -18,7 +18,10 @@ import { stageBackedUpSqliteCutover, activateSqliteCutover, restoreSqliteCutover
 import { capturePostgresBackup, stagePostgresCutover, activatePostgresCutover, restorePostgresCutover } from './postgres'
 import { alignRetainedSparseWorktrees } from './sparse-alignment'
 import type { StudioDb } from '../studio-db'
-import { verifyOfflineIntegrity } from './verify'
+import { alignedStorageDigest, verifyOfflineIntegrity } from './verify'
+import type { OwnedStorageInventory } from './owned-storage'
+import { releaseCutover } from './release'
+import { execFileSync } from 'node:child_process'
 import { sourceDatabase, withAdmin, assertNoSessions, allowConnections, type PostgresMaintenanceOptions } from './postgres-snapshot'
 
 const path = z.string().refine(isAbsolute)
@@ -39,10 +42,10 @@ const configSchema = z.strictObject({
 async function main() {
   const [command, configPath, confirmation, approval, retry] = process.argv.slice(2)
   const prepareRetry = command === 'prepare' && approval === '--retry' && retry === undefined
-  if (!command || !['prepare','stage','activate','verify','align-sparse','restore'].includes(command) || !configPath || confirmation !== '--offline-confirmed' ||
-    (['stage','activate','verify','align-sparse'].includes(command) && !/^[a-f0-9]{64}$/.test(approval ?? '')) ||
-    (retry !== undefined && (command !== 'stage' || retry !== '--retry')))
-    throw new Error('Usage: maintenance:cutover prepare|stage|activate|verify|align-sparse|restore /absolute/config.json --offline-confirmed [approved-manifest-sha256] [--retry] (prepare --retry retries incomplete backup)')
+  if (!command || !['prepare','stage','activate','verify','align-sparse','release','restore'].includes(command) || !configPath || confirmation !== '--offline-confirmed' ||
+    (['stage','activate','verify','align-sparse','release'].includes(command) && !/^[a-f0-9]{64}$/.test(approval ?? '')) ||
+    (command === 'release' ? retry !== '--release-approved' : retry !== undefined && (command !== 'stage' || retry !== '--retry')) || process.argv.length > 7)
+    throw new Error('Usage: maintenance:cutover prepare|stage|activate|verify|align-sparse|release|restore /absolute/config.json --offline-confirmed [approved-manifest-sha256] [--retry|--release-approved] (release requires explicit approval; prepare --retry retries incomplete backup)')
   if (!isAbsolute(configPath) || realpathSync(configPath) !== configPath || !lstatSync(configPath).isFile() || lstatSync(configPath).mode & 0o077)
     throw new Error('Maintenance configuration must be a protected canonical regular file')
   const config = configSchema.parse(JSON.parse(await readFile(configPath, 'utf8')))
@@ -152,9 +155,9 @@ async function main() {
       const digest = await verifyOfflineIntegrity(paths, pg)
       console.log('VERIFIED offline integrity: ' + digest + '. Runtime release remains blocked.')
     } else if (command === 'align-sparse') {
-      if (journal.phase !== 'ACTIVATING' || !journal.steps.VERIFIED) throw new Error('Maintenance sparse alignment requires verified offline integrity')
+      if (journal.phase !== 'ACTIVATING' || !journal.steps.VERIFIED || journal.steps.SPARSE_ALIGNED) throw new Error('Maintenance sparse alignment requires verified offline integrity')
       // Verify the exact prior state again, before this distinct mutation.
-      await verifyOfflineIntegrity(paths, pg)
+      const integrity = await verifyOfflineIntegrity(paths, pg)
       const options = pg ? { backend: 'postgres' as const, connection: { connectionString: pg.sourceUrl } }
         : { backend: 'sqlite' as const, path: join(paths.data, 'studio.sqlite'), fileMustExist: true }
       const align = async () => {
@@ -172,10 +175,16 @@ async function main() {
           return await align()
         } finally { await allowConnections(admin, database, false) }
       }) : await align()
-      const digest = await writeMaintenanceEvidence(join(paths.dataStage, 'sparse-alignment.json'), { generation, integrity: journal.steps.VERIFIED, threads }, 0o600)
+      const backup = await verifyFileBackup(paths, false)
+      for (const root of [paths.workspace, ...backup.external.map(item => item.path)]) execFileSync('sync', ['-f', root])
+      const storageSha256 = alignedStorageDigest(manifest.inventory as OwnedStorageInventory, backup.external)
+      const digest = await writeMaintenanceEvidence(join(paths.dataStage, 'sparse-alignment.json'), { generation, integrity, threads, storageSha256 }, 0o600)
       const current = await readMaintenanceJournal(paths.journalPath)
       await writeMaintenanceEvidence(paths.journalPath, { ...current, steps: { ...current.steps, SPARSE_ALIGNED: digest } }, 0o640, true)
       console.log('SPARSE_ALIGNED: retained Thread worktrees verified. Runtime remains blocked.')
+    } else if (command === 'release') {
+      await releaseCutover(paths, pg)
+      console.log('COMPLETE: verified generation released. Start the current services in dependency order.')
     } else {
       if (pg) await restorePostgresCutover(paths, pg)
       else await restoreSqliteCutover(paths)

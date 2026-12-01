@@ -2,7 +2,8 @@
 
 The converter is a one-time maintenance tool implementing the approved
 [Milestone 4 design](milestone-4-cutover-design.md), sections 4–6. It is not a
-normal runtime migration path and cannot release a deployment. #53 verifies
+normal runtime migration path. Only the explicit guarded release command can
+release a verified migrated deployment. #53 verifies
 integrity independently via the offline verify command; #54 and subsequent runtime tickets align the
 services, and #63/#64 gate a live cutover. Do not run this on live data before
 those approvals.
@@ -104,6 +105,7 @@ docker compose --profile maintenance run --rm --no-deps maintenance prepare /off
 docker compose --profile maintenance run --rm --no-deps maintenance stage /offline/config.json --offline-confirmed APPROVED_MANIFEST_SHA256
 docker compose --profile maintenance run --rm --no-deps maintenance activate /offline/config.json --offline-confirmed APPROVED_MANIFEST_SHA256
 docker compose --profile maintenance run --rm --no-deps maintenance verify /offline/config.json --offline-confirmed APPROVED_MANIFEST_SHA256
+docker compose --profile maintenance run --rm --no-deps maintenance align-sparse /offline/config.json --offline-confirmed APPROVED_MANIFEST_SHA256
 ```
 
 Review the private manifest before approving the exact printed SHA-256.
@@ -129,3 +131,34 @@ It records RESTORED_LEGACY, which does not authorize starting the new
 runtime. Successful activation records SQL_ACTIVE, CHECKPOINT_ACTIVE and
 STORAGE_ACTIVE, but leaves the journal ACTIVATING. Independent #53
 integrity verification compares the retained backup, approved mapping, stage evidence and active SQL/checkpoint/Git stores. A successful check records VERIFIED but leaves ACTIVATING; a failed recheck invalidates VERIFIED. The later runtime/operator release gates must be satisfied before any COMPLETE transition. See [certification evidence](milestone-4-integrity-certification.md).
+
+## Explicit release (after operator approval only)
+
+After review of the isolated deployment rehearsal, the release certification
+and the approved manifest for the actual deployment, keep all services and
+external writers quiesced. Verify and align the retained sparse worktrees
+using the commands above. The alignment evidence binds the post-alignment
+Git state to the original integrity receipt. Then explicitly authorize release:
+
+```sh
+docker compose --profile maintenance run --rm --no-deps maintenance release /offline/config.json --offline-confirmed APPROVED_MANIFEST_SHA256 --release-approved
+```
+
+Local mode uses the same arguments with `maintenance:cutover`. The digest
+and approval flag are both required. The command takes the same exclusive
+locks, revalidates the backup, approved plan, database/checkpoint bytes or
+logical digests, generation receipts and aligned Git evidence, and only then
+re-enables PostgreSQL connections (if applicable) and atomically records
+COMPLETE. Do not edit the journal or manually enable PostgreSQL instead.
+
+If interrupted before COMPLETE, keep services stopped and rerun the same
+approved release; the journal still denies runtime admission and the command
+rechecks all evidence. An interruption during sparse alignment without its
+receipt requires coordinated restoration. A mismatch during release is a
+blocker; inspect protected evidence and restore rather than overriding the
+checks. Once COMPLETE is durable, do not rerun conversion or release: start
+current services in dependency order and verify readiness. An interrupted
+command may already have committed COMPLETE; inspect the protected journal
+before deciding. After runtime writes, restoration requires a new backup and
+an explicit recovery decision. Neither a successful test nor this documented
+procedure authorizes touching live state.

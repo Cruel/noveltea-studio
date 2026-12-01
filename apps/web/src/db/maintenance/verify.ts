@@ -24,14 +24,28 @@ async function sqlitePreservation(path: string, plan: CatalogPlan, source: boole
 }
 type Stage = StageEvidenceBase & { appSha256: string; checkpointSha256: string }
 
+// Sparse alignment legitimately changes Git bytes after the offline integrity
+// gate. Bind the entire aligned owned and external Git state to that gate.
+export function alignedStorageDigest(inventory: OwnedStorageInventory, external: readonly { path: string }[]) {
+  return manifestDigest({
+    groups: inventory.groups.map(group => ({ target: group.target, digest: manifestDigest(fileManifest(group.target)) })),
+    locals: inventory.locals.map(local => ({ target: local.target, digest: manifestDigest(fileManifest(local.target)) })),
+    external: external.map(item => ({ path: item.path, digest: manifestDigest(fileManifest(item.path)) })),
+  })
+}
+
 export async function verifyOfflineIntegrity(paths: BackupPaths, pg: PostgresMaintenanceOptions | null = null) {
   const { manifest, journal, generation } = await readApprovedCutoverManifest(paths.manifestPath, paths.journalPath)
-  const { VERIFIED: _previous, ...steps } = journal.steps
+  const { VERIFIED: _previous, SPARSE_ALIGNED: aligned, ...steps } = journal.steps
   if (journal.phase !== 'ACTIVATING' || !steps.SQL_ACTIVE || !steps.CHECKPOINT_ACTIVE || !steps.STORAGE_ACTIVE)
     fail('all activation steps must be recorded before verification')
-  // A failed re-verification must not retain a previous positive attestation.
+  // Before alignment, invalidate the old verification before repeating it.
+  // After alignment the journal remains non-COMPLETE and every release
+  // attempt revalidates the original and aligned attestations.
   const pending = { ...journal, steps }
-  if (_previous) await writeMaintenanceEvidence(paths.journalPath, pending, 0o640, true)
+  if (_previous && !aligned) await writeMaintenanceEvidence(paths.journalPath, pending, 0o640, true)
+  const digest = manifestDigest({ generation, stage: journal.stageSha256, backup: journal.backupSha256, steps })
+  if (aligned && _previous !== digest) fail('sparse alignment lacks the original integrity attestation')
   const backup = await verifyFileBackup(paths, false)
   const evidencePath = join(paths.dataStage, 'stage-evidence.json')
   if (!journal.stageSha256 || await hashMaintenanceFile(evidencePath) !== journal.stageSha256) fail('stage evidence changed')
@@ -74,17 +88,26 @@ export async function verifyOfflineIntegrity(paths: BackupPaths, pg: PostgresMai
       fail('local Thread administrative link differs')
     actual.push({ repositoryId: local.repositoryId, digest: manifestDigest(fileManifest(local.target)) })
   }
-  // External local repositories are not part of the owned storage digest.
-  // Their sole allowed mutation is the explicitly planned admin back pointer.
-  for (const item of backup.external) {
-    const links = new Set(inventory.locals.filter(local => local.path !== local.target)
-      .map(local => relative(item.path, join(local.admin, 'gitdir'))))
-    const omitLinks = (entries: ReturnType<typeof fileManifest>) => entries.filter(entry => !links.has(entry.path))
-    if (manifestDigest(omitLinks(fileManifest(item.path))) !==
-      manifestDigest(omitLinks(fileManifest(join(paths.backup, 'external', item.name)))))
-      fail('external Repository changed outside approved administrative links')
+  if (aligned) {
+    const path = join(paths.dataStage, 'sparse-alignment.json')
+    if (await hashMaintenanceFile(path) !== aligned) fail('sparse alignment evidence changed')
+    const evidence = JSON.parse(await readFile(path, 'utf8'))
+    assertMatchingGeneration(evidence.generation, generation)
+    if (evidence.integrity !== digest || evidence.storageSha256 !== alignedStorageDigest(inventory, backup.external))
+      fail('aligned Git storage differs from verified alignment')
+  } else {
+    // External local repositories are not part of the owned storage digest.
+    // Their sole allowed mutation is the explicitly planned admin back pointer.
+    for (const item of backup.external) {
+      const links = new Set(inventory.locals.filter(local => local.path !== local.target)
+        .map(local => relative(item.path, join(local.admin, 'gitdir'))))
+      const omitLinks = (entries: ReturnType<typeof fileManifest>) => entries.filter(entry => !links.has(entry.path))
+      if (manifestDigest(omitLinks(fileManifest(item.path))) !==
+        manifestDigest(omitLinks(fileManifest(join(paths.backup, 'external', item.name)))))
+        fail('external Repository changed outside approved administrative links')
+    }
+    if (manifestDigest(actual) !== steps.STORAGE_ACTIVE) fail('activated Git bytes differ')
   }
-  if (manifestDigest(actual) !== steps.STORAGE_ACTIVE) fail('activated Git bytes differ')
   assertMatchingGeneration(await readGitGeneration(paths.workspace), generation)
   // Recompute the exact legacy filename-to-logical-ID mapping independently
   // from the protected original backup. All transcript bytes remain unchanged.
@@ -96,8 +119,8 @@ export async function verifyOfflineIntegrity(paths: BackupPaths, pg: PostgresMai
     entries.filter(e => !['studio.sqlite', 'checkpoints.sqlite', 'repos', 'worktrees', ...(pi ? ['pi-sessions'] : [])].includes(e.name))
   if (manifestDigest(unchanged(await inventoryStore(paths.data, true))) !== manifestDigest(unchanged(backup.copies.data)))
     fail('retained data files differ from backup')
+  if (aligned) return digest // Never replace the original verified/aligned evidence.
   maintenanceBoundary('verify:before-receipt')
-  const digest = manifestDigest({ generation, stage: journal.stageSha256, backup: journal.backupSha256, steps })
   await writeMaintenanceEvidence(paths.journalPath, { ...pending, steps: { ...steps, VERIFIED: digest } }, 0o640, true)
   return digest
 }
