@@ -18,6 +18,7 @@ import { Route as ApiPiCredentialsRouteImport } from './routes/api/pi-credential
 import { Route as ReposIndexRouteImport } from './routes/repos.index'
 import { Route as ReposRepositoryIdRouteImport } from './routes/repos.$repositoryId'
 import { Route as ReposAddRouteImport } from './routes/repos.add'
+import { Route as StoriesIndexRouteImport } from './routes/stories.index'
 import { Route as StoriesStoryIdRouteImport } from './routes/stories.$storyId'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
 import { Route as ApiDashboardStreamRouteImport } from './routes/api/dashboard/stream'
@@ -71,6 +72,11 @@ const ReposRepositoryIdRoute = ReposRepositoryIdRouteImport.update({
 const ReposAddRoute = ReposAddRouteImport.update({
   id: '/repos/add',
   path: '/repos/add',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const StoriesIndexRoute = StoriesIndexRouteImport.update({
+  id: '/stories/',
+  path: '/stories/',
   getParentRoute: () => rootRouteImport,
 } as any)
 const StoriesStoryIdRoute = StoriesStoryIdRouteImport.update({
@@ -134,6 +140,7 @@ export interface FileRoutesByFullPath {
   '/repos/add': typeof ReposAddRoute
   '/stories/$storyId': typeof StoriesStoryIdRoute
   '/repos/': typeof ReposIndexRoute
+  '/stories/': typeof StoriesIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/dashboard/stream': typeof ApiDashboardStreamRoute
   '/stories/$storyId/$threadId': typeof StoriesStoryIdThreadIdRoute
@@ -154,6 +161,7 @@ export interface FileRoutesByTo {
   '/repos/add': typeof ReposAddRoute
   '/stories/$storyId': typeof StoriesStoryIdRoute
   '/repos': typeof ReposIndexRoute
+  '/stories': typeof StoriesIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/dashboard/stream': typeof ApiDashboardStreamRoute
   '/stories/$storyId/$threadId': typeof StoriesStoryIdThreadIdRoute
@@ -175,6 +183,7 @@ export interface FileRoutesById {
   '/repos/add': typeof ReposAddRoute
   '/stories/$storyId': typeof StoriesStoryIdRoute
   '/repos/': typeof ReposIndexRoute
+  '/stories/': typeof StoriesIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/dashboard/stream': typeof ApiDashboardStreamRoute
   '/stories/$storyId_/$threadId': typeof StoriesStoryIdThreadIdRoute
@@ -197,6 +206,7 @@ export interface FileRouteTypes {
     | '/repos/add'
     | '/stories/$storyId'
     | '/repos/'
+    | '/stories/'
     | '/api/auth/$'
     | '/api/dashboard/stream'
     | '/stories/$storyId/$threadId'
@@ -217,6 +227,7 @@ export interface FileRouteTypes {
     | '/repos/add'
     | '/stories/$storyId'
     | '/repos'
+    | '/stories'
     | '/api/auth/$'
     | '/api/dashboard/stream'
     | '/stories/$storyId/$threadId'
@@ -237,6 +248,7 @@ export interface FileRouteTypes {
     | '/repos/add'
     | '/stories/$storyId'
     | '/repos/'
+    | '/stories/'
     | '/api/auth/$'
     | '/api/dashboard/stream'
     | '/stories/$storyId_/$threadId'
@@ -258,6 +270,7 @@ export interface RootRouteChildren {
   ReposAddRoute: typeof ReposAddRoute
   StoriesStoryIdRoute: typeof StoriesStoryIdRoute
   ReposIndexRoute: typeof ReposIndexRoute
+  StoriesIndexRoute: typeof StoriesIndexRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiDashboardStreamRoute: typeof ApiDashboardStreamRoute
   StoriesStoryIdThreadIdRoute: typeof StoriesStoryIdThreadIdRoute
@@ -330,6 +343,13 @@ declare module '@tanstack/react-router' {
       path: '/repos/add'
       fullPath: '/repos/add'
       preLoaderRoute: typeof ReposAddRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/stories/': {
+      id: '/stories/'
+      path: '/stories'
+      fullPath: '/stories/'
+      preLoaderRoute: typeof StoriesIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/stories/$storyId': {
@@ -421,6 +441,7 @@ const rootRouteChildren: RootRouteChildren = {
   ReposAddRoute: ReposAddRoute,
   StoriesStoryIdRoute: StoriesStoryIdRoute,
   ReposIndexRoute: ReposIndexRoute,
+  StoriesIndexRoute: StoriesIndexRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiDashboardStreamRoute: ApiDashboardStreamRoute,
   StoriesStoryIdThreadIdRoute: StoriesStoryIdThreadIdRoute,

@@ -13,7 +13,7 @@ function storyView(row: Awaited<ReturnType<ReturnType<typeof stories>['execute']
   const sourceKind = row.sourceKind === 'remote' ? row.provider : row.sourceKind
   if (sourceKind !== 'github' && sourceKind !== 'gitlab' && sourceKind !== 'local' && sourceKind !== 'managed') throw new Error('Invalid repository source')
   return { id: row.id, repositoryId: row.repositoryId, archivedAt: row.archivedAt, repositoryArchivedAt: row.repositoryArchivedAt, title: row.title, storySubdir: row.storySubdir,
-    sourceKind, effectivelyArchived: !!(row.archivedAt || row.repositoryArchivedAt) }
+    sourceKind: sourceKind as 'github' | 'gitlab' | 'local' | 'managed', effectivelyArchived: !!(row.archivedAt || row.repositoryArchivedAt) }
 }
 function threads(db: QueryExecutor<StudioDb>, ownerId: string, storyId: string) {
   return db.selectFrom('threads').where('ownerId', '=', ownerId).where('storyId', '=', storyId)
@@ -27,9 +27,14 @@ function threadView(row: Awaited<ReturnType<ReturnType<typeof threads>['execute'
 export class WorkspaceNavigation {
   constructor(private readonly db: SharedDatabase<StudioDb>) {}
 
-  async catalog(ownerId: string, allowLocal: boolean, includeArchived = false) {
+  async listStories(ownerId: string, allowLocal: boolean, includeArchived = false) {
     const rows = await stories(this.db.read, ownerId, allowLocal)
       .$if(!includeArchived, q => q.where('s.archivedAt', 'is', null).where('r.archivedAt', 'is', null)).orderBy('s.createdAt').orderBy('s.id').execute()
+    return rows.map(storyView)
+  }
+
+  async catalog(ownerId: string, allowLocal: boolean, includeArchived = false) {
+    const views = await this.listStories(ownerId, allowLocal, includeArchived)
     const activeThreads = await this.db.read.selectFrom('threads as t')
       .innerJoin('stories as s', join => join.onRef('s.id', '=', 't.storyId').onRef('s.ownerId', '=', 't.ownerId'))
       .innerJoin('repositories as r', join => join.onRef('r.id', '=', 's.repositoryId').onRef('r.ownerId', '=', 's.ownerId'))
@@ -37,7 +42,6 @@ export class WorkspaceNavigation {
       .$if(!allowLocal, q => q.where('r.sourceKind', '!=', 'local'))
       .select(['t.id', 't.storyId', 't.title', 't.defaultMode', 't.parentThreadId', 't.archivedAt', 't.lastAccessedAt'])
       .orderBy('t.createdAt').orderBy('t.id').execute()
-    const views = rows.map(storyView)
     const archivedStories = new Set(views.filter(s => s.effectivelyArchived).map(s => s.id))
     return { stories: views, threads: activeThreads.map(row => threadView(row, archivedStories.has(row.storyId))) }
   }

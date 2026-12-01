@@ -34,14 +34,14 @@ function RepositoryDetails() {
   const query = useQuery({ queryKey: ['repository-detail', repositoryId, user.id], queryFn: () => getRepositoryDetails({ data: { repositoryId: z.string().uuid().parse(repositoryId) } }), retry: false, refetchOnWindowFocus: false })
   const mutation = useMutation({
     mutationFn: () => rebindRepository({ data: { repositoryId, connectionId } }),
-    onSuccess: async () => { await Promise.all([query.refetch(), client.invalidateQueries({ queryKey: ['repository-catalog'] }), client.invalidateQueries({ queryKey: ['workspace'] }), client.invalidateQueries({ queryKey: ['dashboard'], refetchType: 'none' })]); setConnectionId('') },
+    onSuccess: async () => { await Promise.all([query.refetch(), client.invalidateQueries({ queryKey: ['repository-catalog'] }), client.invalidateQueries({ queryKey: ['workspace'] }), client.invalidateQueries({ queryKey: ['registered-stories'] }), client.invalidateQueries({ queryKey: ['dashboard'], refetchType: 'none' })]); setConnectionId('') },
   })
   const lifecycle = useMutation({
     mutationFn: (action: 'archive' | 'restore' | 'delete') => changeCatalogLifecycle({ data: action === 'delete'
       ? { kind: 'repository', id: repositoryId, action, confirmed: true }
       : { kind: 'repository', id: repositoryId, action } }),
     onSuccess: async (_, action) => {
-      await Promise.all([client.invalidateQueries({ queryKey: ['repository-catalog'] }), client.invalidateQueries({ queryKey: ['workspace'] }), client.invalidateQueries({ queryKey: ['dashboard'], refetchType: 'none' })])
+      await Promise.all([client.invalidateQueries({ queryKey: ['repository-catalog'] }), client.invalidateQueries({ queryKey: ['workspace'] }), client.invalidateQueries({ queryKey: ['registered-stories'] }), client.invalidateQueries({ queryKey: ['dashboard'], refetchType: 'none' })])
       if (action === 'delete') await navigate({ to: '/repos' })
       else await query.refetch()
       setDeleteOpen(false)
@@ -60,7 +60,7 @@ function RepositoryDetails() {
     },
     onSuccess: async result => {
       await Promise.all([client.invalidateQueries({ queryKey: ['repository-detail', repositoryId] }),
-        client.invalidateQueries({ queryKey: ['workspace'] }), client.invalidateQueries({ queryKey: ['dashboard'], refetchType: 'none' })])
+        client.invalidateQueries({ queryKey: ['workspace'] }), client.invalidateQueries({ queryKey: ['registered-stories'] }), client.invalidateQueries({ queryKey: ['dashboard'], refetchType: 'none' })])
       if (!result.diagnostics.length) await navigate({ to: '/stories/$storyId', params: { storyId: result.id } })
     },
   })
@@ -73,7 +73,7 @@ function RepositoryDetails() {
     onSuccess: async result => {
       setNewSubdir(null)
       await Promise.all([client.invalidateQueries({ queryKey: ['repository-detail', repositoryId] }),
-        client.invalidateQueries({ queryKey: ['repository-catalog'] }), client.invalidateQueries({ queryKey: ['workspace'] }),
+        client.invalidateQueries({ queryKey: ['repository-catalog'] }), client.invalidateQueries({ queryKey: ['workspace'] }), client.invalidateQueries({ queryKey: ['registered-stories'] }),
         client.invalidateQueries({ queryKey: ['dashboard'], refetchType: 'none' })])
       await navigate({ to: '/stories/$storyId', params: { storyId: result.id } })
     },

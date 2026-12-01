@@ -103,7 +103,7 @@ function DashboardContent({ data }: { data: Dashboard }) {
         </ThreadLink>)}</div> : <Empty>No recorded Thread activity yet.</Empty>}
         {data.activity.length > 0 && <p className="px-2 pt-2 text-xs text-muted-foreground">Latest persisted activity per Thread, not workspace access.</p>}
       </Section>
-      <Section title="Stories">
+      <Section title="Stories" action={<Link to="/stories" className="text-sm text-primary">View all</Link>}>
         {data.stories.length ? <div className="divide-y divide-border">{data.stories.map(s => <Link key={s.id} to="/stories/$storyId"
           params={{ storyId: s.id }} preload={false} className={rowClass}
           aria-description={sourceLabels[(s.sourceKind === 'remote' ? s.provider : s.sourceKind) as StorySource]}>
@@ -111,7 +111,7 @@ function DashboardContent({ data }: { data: Dashboard }) {
           <span className="min-w-0 flex-1 break-words font-medium">{s.title}</span>
           <span className="max-w-[45%] text-right text-xs text-muted-foreground">{s.effectivelyArchived ? 'Archived' : sourceLabels[(s.sourceKind === 'remote' ? s.provider : s.sourceKind) as StorySource]}</span>
         </Link>)}</div> : <Empty>Create or connect a Story to begin.</Empty>}
-        {data.moreStories && <p className="px-2 pt-2 text-xs text-muted-foreground">Showing 12 Stories. Browse all Stories from a Story workspace or its Repository.</p>}
+        {data.moreStories && <p className="px-2 pt-2 text-xs text-muted-foreground">Showing 12 Stories. View all to browse your Story catalog.</p>}
       </Section>
       <Section title="Registered repositories" action={<Link to="/repos" className="text-sm text-primary">View all</Link>}>
         {data.repositories.length ? <div className="divide-y divide-border">{data.repositories.map(r => <Link key={r.id}
@@ -143,7 +143,7 @@ export function StudioDashboard() {
     },
     onSuccess: async story => {
       setCreating(false)
-      await Promise.all([client.invalidateQueries({ queryKey: ['workspace'] }), client.invalidateQueries({ queryKey: ['repository-catalog'] }),
+      await Promise.all([client.invalidateQueries({ queryKey: ['workspace'] }), client.invalidateQueries({ queryKey: ['registered-stories'] }), client.invalidateQueries({ queryKey: ['repository-catalog'] }),
         client.invalidateQueries({ queryKey: ['repository-detail'] }), client.invalidateQueries({ queryKey: dashboardKey, refetchType: 'none' })])
       await navigate({ to: '/stories/$storyId', params: { storyId: story.id } })
     },

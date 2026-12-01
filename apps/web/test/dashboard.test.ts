@@ -49,8 +49,8 @@ async function exercise(options: DatabaseOptions) {
     await db.updateTable('repositories').set({ archivedAt: date(6) }).where('id', '=', 'owner-remote').execute()
     const archived = await store.dashboard.read('owner', true)
     assert.ok(!archived.candidates.some(t => t.storyId === 'owner-remote'))
-    assert.ok(archived.stories.find(s => s.id === 'owner-remote')?.effectivelyArchived)
-    assert.ok(archived.repositories.find(r => r.id === 'owner-remote')?.archivedAt)
+    assert.ok(!archived.stories.some(s => s.id === 'owner-remote' || s.effectivelyArchived))
+    assert.ok(!archived.repositories.some(r => r.id === 'owner-remote' || r.archivedAt))
     for (let i = 0; i < 50; i++) {
       const id = 'extra-'+i
       await db.insertInto('threads').values({ id, ownerId: 'owner', storyId: 'owner-managed', title: id, branchName: 'studio/'+id, worktreePath: '/worktrees/'+id,

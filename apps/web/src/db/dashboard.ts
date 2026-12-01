@@ -48,15 +48,13 @@ export class DashboardStore {
       threads.orderBy('lastActivityAt', 'desc').orderBy('t.id', 'desc').limit(DASHBOARD_LIMIT).execute(),
       this.db.selectFrom('stories as s')
         .innerJoin('repositories as r', j => j.onRef('r.id', '=', 's.repositoryId').onRef('r.ownerId', '=', 's.ownerId'))
-        .where('s.ownerId', '=', ownerId).$if(!allowLocal, q => q.where('r.sourceKind', '!=', 'local'))
+        .where('s.ownerId', '=', ownerId).where('s.archivedAt', 'is', null).where('r.archivedAt', 'is', null).$if(!allowLocal, q => q.where('r.sourceKind', '!=', 'local'))
         .select(['s.id', 's.title', 's.archivedAt', 'r.archivedAt as repositoryArchivedAt', 'r.sourceKind', 'r.provider'])
-        .orderBy(eb => eb.case().when(eb.or([eb('s.archivedAt', 'is not', null), eb('r.archivedAt', 'is not', null)])).then(1).else(0).end())
         .orderBy('s.updatedAt', 'desc').orderBy('s.id', 'desc').limit(DASHBOARD_LIMIT + 1).execute(),
       this.db.selectFrom('repositories as r')
         .leftJoin('gitConnections as c', j => j.onRef('c.ownerId', '=', 'r.ownerId').onRef('c.id', '=', 'r.connectionId').onRef('c.provider', '=', 'r.provider'))
-        .where('r.ownerId', '=', ownerId).$if(!allowLocal, q => q.where('r.sourceKind', '!=', 'local'))
+        .where('r.ownerId', '=', ownerId).where('r.archivedAt', 'is', null).$if(!allowLocal, q => q.where('r.sourceKind', '!=', 'local'))
         .select(['r.id', 'r.sourceKind', 'r.provider', 'r.remoteFullName', 'r.localRepoPath', 'r.archivedAt', 'c.state as connectionState'])
-        .orderBy(eb => eb.case().when('r.archivedAt', 'is', null).then(0).else(1).end())
         .orderBy('r.updatedAt', 'desc').orderBy('r.id', 'desc').limit(DASHBOARD_LIMIT + 1).execute(),
     ])
     return {

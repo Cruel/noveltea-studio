@@ -104,7 +104,11 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.waitForTimeout(3600)
     page.off('request', track)
     assert.deepEqual(dashboardRequests.filter(path => path.startsWith('/_serverFn/') || path.startsWith('/api/threads/')), [])
-    await recentThread.click()
+    await page.getByRole('region', { name: 'Stories', exact: true }).getByRole('link', { name: 'View all' }).click()
+    await page.waitForURL(url => /^\/stories\/?$/.test(url.pathname))
+    await page.getByRole('heading', { name: 'Stories', exact: true }).waitFor()
+    await page.getByLabel('Search Stories').fill('My managed')
+    await page.getByRole('link', { name: /My managed Story/ }).click()
     await page.waitForURL(base + firstThreadURL)
     // Actual production GET + SSE endpoints must be reachable.
     await page.getByText('Live', { exact: true }).waitFor()

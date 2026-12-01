@@ -36,6 +36,11 @@ export const getWorkspace = createServerFn({ method: 'GET' }).middleware([ownerB
     repositories: await store.listRepositories(user.id, config.mode === 'local') }
 })
 
+export const listStoryCatalog = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).handler(async () => {
+  const { user, store, config } = await studioContext()
+  return store.navigation.listStories(user.id, config.mode === 'local', true)
+})
+
 export const getDashboard = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).handler(async () => {
   const { user, turns, config } = await studioContext()
   return turns.dashboard(user.id, config.mode === 'local')
