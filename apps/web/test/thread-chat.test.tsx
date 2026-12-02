@@ -143,6 +143,27 @@ test('Archived Thread chat retains history without authoring or Turn controls', 
   assert.doesNotMatch(html, /aria-label="(?:Steering|Author prompt|Creative mode)"|>Pause<|>Cancel<|>Resume</)
 })
 
+test('historical Git commit failures and new Turn errors have compact notices with collapsed diagnostics', () => {
+  const raw = 'Command failed: git commit-tree deadbeef -m Long private objective\n\nAuthor identity unknown\n\nfatal: unable to auto-detect email address'
+  const rewind = 'Rewind to checkpoint previous'
+  const messages: ThreadView['messages'] = [
+    { ...view.messages[0]!, id: 'legacy-error', kind: 'system_notice', body: raw },
+    { ...view.messages[0]!, id: 'new-error', kind: 'system_notice', body: 'Provider unavailable\n<script>bad()</script>', payloadJson: JSON.stringify({ severity: 'error' }) },
+    { ...view.messages[0]!, id: 'rewind', kind: 'system_notice', body: rewind, payloadJson: JSON.stringify({ checkpointId: 'previous' }) },
+  ]
+  const html = renderToStaticMarkup(<ThreadChatView view={{ ...view, messages }} mode="collaborative"
+    setMode={noop} prompt="" setPrompt={noop} submit={noop} pending={false} connection="Live" control={noop} />)
+  const doc = new JSDOM(html).window.document
+  const errors = Array.from(doc.querySelectorAll('[data-turn-notice="error"]'))
+  assert.equal(errors.length, 2)
+  assert.match(errors[0]!.querySelector('[data-slot="alert-title"]')!.textContent!, /Git commit could not be created/)
+  assert.equal(errors[0]!.querySelector('details')!.hasAttribute('open'), false)
+  assert.equal(errors[0]!.querySelector('details pre')!.textContent, raw)
+  assert.equal(errors[1]!.querySelector('details pre')!.textContent, messages[1]!.body)
+  assert.equal(errors[1]!.querySelector('script'), null)
+  assert.equal(doc.querySelector('[data-turn-notice="info"]')?.textContent?.includes(rewind), true)
+})
+
 test('Thread chat renders durable messages and reconnect activity without duplication', () => {
   let trace = newTrace('segment', 'start')
   trace = projectTrace(trace, { ...key, type: 'unit_dispatched', unit: { objective: 'Fix typo', draftStep: 'step', skills: [] }, plan: [] })

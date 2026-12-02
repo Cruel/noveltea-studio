@@ -1,4 +1,5 @@
 import { repositorySubprocessEnv } from "./subprocess-env.js";
+import { studioGitCommitEnv } from "./studio-git-identity.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath } from "node:fs/promises";
@@ -24,7 +25,10 @@ export async function openThreadWorktree(storyRoot: string) {
   const storyRelative = relative(cwd, realStoryRoot);
   const storyPath = storyRelative.split(sep).join("/") || ".";
   async function git(...args: string[]) {
-    return (await exec("git", args, { cwd, env: repositorySubprocessEnv() })).stdout.trim();
+    const commit = args[0] === "commit-tree";
+    const env = repositorySubprocessEnv();
+    return (await exec("git", commit ? ["-c", "commit.gpgsign=false", ...args] : args,
+      { cwd, env: commit ? studioGitCommitEnv(env) : env })).stdout.trim();
   }
   const outsidePathspec = [".", `:(exclude,literal)${storyPath}`];
 

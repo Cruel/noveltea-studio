@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readAuthConfig } from '../src/lib/auth-config'
 import { applyStudioEnvFile } from '../src/db/options'
+import { readStudioGitIdentity } from '@noveltea/engine'
 const env = { STUDIO_AUTH_MODE: 'oauth', BETTER_AUTH_URL: 'https://studio.example', BETTER_AUTH_SECRET: 'x'.repeat(32),
   GITHUB_CLIENT_ID: 'id', GITHUB_CLIENT_SECRET: 'secret', NT_PI_CREDENTIAL_KEY: Buffer.alloc(32, 1).toString('base64') }
 test('local mode is loopback-only', () => {
@@ -97,5 +98,18 @@ test('self-hosted Git endpoints are validated consistently on web and worker', a
     const bad = { GITHUB_GIT_URL: value }
     assert.throws(() => readAuthConfig({ ...env, ...bad }), /GITHUB_GIT_URL/)
     assert.throws(() => readAgentWorkerConfig({ ...worker, ...bad }), /GITHUB_GIT_URL/)
+  }
+})
+
+
+test('Studio commit identity defaults, explicit overrides and invalid configuration', () => {
+  assert.deepEqual(readStudioGitIdentity({}), { name: 'NovelTea Studio', email: 'studio@noveltea.dev' })
+  const configured: NodeJS.ProcessEnv = { STUDIO_GIT_AUTHOR_NAME: 'Shell Studio' }
+  applyStudioEnvFile('STUDIO_GIT_AUTHOR_NAME="File Studio"\nSTUDIO_GIT_AUTHOR_EMAIL=author@example.test', configured)
+  assert.deepEqual(readStudioGitIdentity(configured), { name: 'Shell Studio', email: 'author@example.test' })
+  for (const [key, value] of [['STUDIO_GIT_AUTHOR_NAME', ''], ['STUDIO_GIT_AUTHOR_NAME', 'Bad <name>'], ['STUDIO_GIT_AUTHOR_EMAIL', ''], ['STUDIO_GIT_AUTHOR_EMAIL', 'not-an-email']] as const) {
+    const invalid: NodeJS.ProcessEnv = {}
+    applyStudioEnvFile(key + '=' + JSON.stringify(value), invalid)
+    assert.throws(() => readStudioGitIdentity(invalid), new RegExp(key))
   }
 })

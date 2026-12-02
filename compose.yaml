@@ -89,6 +89,8 @@ services:
       STUDIO_GIT_CACHE_DIR: /cache
       NOVELTEA_SKILLS_DIR: /opt/noveltea-skills
       NT_REQUIRE_SANDBOX_TOOLS: "1"
+      STUDIO_GIT_AUTHOR_NAME: ${STUDIO_GIT_AUTHOR_NAME-NovelTea Studio}
+      STUDIO_GIT_AUTHOR_EMAIL: ${STUDIO_GIT_AUTHOR_EMAIL-studio@noveltea.dev}
       NT_SANDBOX_SOCKET: /run/noveltea/controller.sock
       NT_SANDBOX_TOKEN_FILE: /run/noveltea/token
       NT_AGENT_RPC_HOST: 0.0.0.0

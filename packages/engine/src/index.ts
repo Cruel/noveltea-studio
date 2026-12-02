@@ -118,3 +118,5 @@ export type { TurnEvent, TurnEventListener, TurnNode } from "./turn-events.js";
 export { createDockerWorkspaceBackend, requiredSandboxFactory, SandboxClient, FILE_TOOLS, READ_ONLY_FILE_TOOLS, SANDBOX_REQUEST_LIMIT, SANDBOX_RESPONSE_LIMIT, type SandboxIdentity, type SandboxMode, type SandboxTransport, type FileTool } from "./docker-workspace-backend.js";
 
 export { sparseStoryPattern } from "./thread-worktree.js";
+
+export { readStudioGitIdentity, studioGitCommitEnv, StudioGitIdentityError } from "./studio-git-identity.js";

@@ -877,7 +877,12 @@ test('registered remote Story initialization is private, preserves the upstream 
   } catch (error) { if (error instanceof Response) throw new Error(await error.text()); throw error } finally { await f.close() }
 })
 
-test('GitHub and GitLab empty bootstrap is explicitly authorized, retained, and never includes Story files', async () => {
+test('GitHub and GitLab empty bootstrap is explicitly authorized, retained, and never includes Story files', async t => {
+  const keys = ['STUDIO_GIT_AUTHOR_NAME', 'STUDIO_GIT_AUTHOR_EMAIL'] as const
+  const previous = keys.map(key => process.env[key])
+  t.after(() => keys.forEach((key, i) => { if (previous[i] === undefined) delete process.env[key]; else process.env[key] = previous[i] }))
+  process.env.STUDIO_GIT_AUTHOR_NAME = 'Custom Studio'
+  process.env.STUDIO_GIT_AUTHOR_EMAIL = 'author@example.test'
   for (const kind of ['github', 'gitlab'] as const) {
     const f = await fixture(true)
     try {
@@ -901,6 +906,9 @@ test('GitHub and GitLab empty bootstrap is explicitly authorized, retained, and 
       assert.equal(await git(story.repoPath, 'rev-parse', 'refs/noveltea/bootstrap/' + intent!.id), intent!.proposedSha)
       assert.equal(story.initializationBaseSha, intent!.proposedSha)
       assert.notEqual(story.initializationSha, intent!.proposedSha)
+      const attribution = 'Custom Studio|author@example.test|Custom Studio|author@example.test'
+      assert.equal(await git(f.bare, 'show', '-s', '--format=%an|%ae|%cn|%ce', intent!.proposedSha), attribution)
+      assert.equal(await git(story.repoPath, 'show', '-s', '--format=%an|%ae|%cn|%ce', story.initializationSha!), attribution)
       const sibling = await f.manager.createStory('alice', { ...input, storySubdir: 'nested/sibling' })
       assert.equal(sibling.initializationBaseSha, intent!.proposedSha)
       assert.equal((await f.store.bootstrapIntent('alice', repo.id))!.id, intent!.id)

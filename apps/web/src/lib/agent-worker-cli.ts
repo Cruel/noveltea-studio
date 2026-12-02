@@ -1,3 +1,4 @@
+import { readStudioGitIdentity, StudioGitIdentityError } from '@noveltea/engine'
 import { lstat, readFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { databaseOptions, loadStudioEnv, studioDataDir, studioWorkspaceDir } from '../db/options'
@@ -38,6 +39,7 @@ async function checkSandbox() {
 
 async function main() {
   loadStudioEnv('agent-worker')
+  readStudioGitIdentity()
   const options = databaseOptions()
   const { token } = readAgentWorkerConfig()
   const port = Number(process.env.NT_AGENT_RPC_PORT ?? 3001)
@@ -63,4 +65,4 @@ async function main() {
       process.once(signal, () => { server.closeAllConnections(); server.close(() => process.exit(0)) })
   } catch (error) { await connection.shared.close(); throw error }
 }
-main().catch(() => { console.error('Agent worker startup failed. Verify role configuration and dependencies.'); process.exit(1) })
+main().catch(error => { console.error(error instanceof StudioGitIdentityError ? error.message : 'Agent worker startup failed. Verify role configuration and dependencies.'); process.exit(1) })

@@ -157,7 +157,7 @@ export class EmbeddedTurnService implements TurnService {
         try {
           await run()
         } catch (error) {
-          await this.append(key, 'system_notice', error instanceof Error ? error.message : 'Turn failed')
+          await this.append(key, 'system_notice', error instanceof Error ? error.message : 'Turn failed', { severity: 'error' })
         } finally {
           try {
             await this.summarize(key, await this.engine.inspectThread({ ...key, historyLimit: 1 }))

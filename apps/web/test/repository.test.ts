@@ -12,7 +12,12 @@ import { StoryRepoManager } from '../src/lib/story-repo.server'
 
 const git = async (cwd: string, ...args: string[]) => (await promisify(execFile)('git', args, { cwd })).stdout.trim()
 
-test('managed and connected Stories have independent Thread worktrees and preserve the primary checkout', async () => {
+test('managed and connected Stories have independent Thread worktrees and preserve the primary checkout', async t => {
+  const keys = ['STUDIO_GIT_AUTHOR_NAME', 'STUDIO_GIT_AUTHOR_EMAIL'] as const
+  const previous = keys.map(key => process.env[key])
+  t.after(() => keys.forEach((key, i) => { if (previous[i] === undefined) delete process.env[key]; else process.env[key] = previous[i] }))
+  process.env.STUDIO_GIT_AUTHOR_NAME = 'Custom Studio'
+  process.env.STUDIO_GIT_AUTHOR_EMAIL = 'author@example.test'
   const dir = await mkdtemp(join(tmpdir(), 'studio-repo-'))
   const connection = await openMigratedDatabase({ backend: 'sqlite', path: ':memory:' })
   try {
@@ -24,6 +29,9 @@ test('managed and connected Stories have independent Thread worktrees and preser
     assert.equal(await git(managed.repoPath, 'status', '--porcelain'), '')
     const [initial] = await store.listThreads(user.id, managed.id)
     assert.ok(initial)
+    const attribution = 'Custom Studio|author@example.test|Custom Studio|author@example.test'
+    assert.equal(await git(managed.repoPath, 'show', '-s', '--format=%an|%ae|%cn|%ce', 'main'), attribution)
+    assert.equal(await git(initial.worktreePath, 'show', '-s', '--format=%an|%ae|%cn|%ce', 'HEAD'), attribution)
     assert.equal(await git(initial.worktreePath, 'branch', '--show-current'), initial.branchName)
     assert.equal((await manager.resolveThread(user.id, initial.id)).storyRoot, join(initial.worktreePath, "story"))
     const other = await store.ensureUser({ id: 'other', name: 'Other', email: 'other@local.invalid', role: 'author' })

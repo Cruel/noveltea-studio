@@ -1,4 +1,5 @@
 import { definePlugin } from 'nitro'
+import { readStudioGitIdentity } from '@noveltea/engine'
 import { loadStudioEnv } from '../src/db/options'
 import { readAuthConfig } from '../src/lib/auth-config'
 import { studioServices } from '../src/lib/studio.server'
@@ -9,6 +10,7 @@ import { studioServices } from '../src/lib/studio.server'
 loadStudioEnv()
 if (!process.env.NITRO_HOST && !process.env.HOST) process.env.HOST = '127.0.0.1'
 readAuthConfig()
+readStudioGitIdentity()
 
 export default definePlugin(async () => {
   await studioServices()

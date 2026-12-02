@@ -85,8 +85,7 @@ export async function bootstrapRepository(options: {
   if (intent?.state !== 'prepared') {
     const id = randomUUID()
     const tree = await git(path, 'hash-object', '-t', 'tree', '-w', '/dev/null')
-    const proposedSha = await git(path, '-c', 'user.name=NovelTea Studio', '-c', 'user.email=studio@local.invalid',
-      '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-m', 'Initialize empty Repository (' + id + ')')
+    const proposedSha = await git(path, 'commit-tree', tree, '-m', 'Initialize empty Repository (' + id + ')')
     await git(path, 'update-ref', 'refs/noveltea/bootstrap/' + id, proposedSha)
     intent = await save({ id, repositoryId, provider: kind, remoteRepoId: observed.repo.id, targetBranch: branch,
       expectedState: 'empty', proposedSha, state: 'prepared', observedSha: null }, intent)

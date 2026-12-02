@@ -30,7 +30,9 @@ function isComposeOnlyEnvKey(key: string): boolean {
  * overwriting existing process.env values or importing split/Compose-only keys. */
 export function applyStudioEnvFile(content: string, target: NodeJS.ProcessEnv = process.env) {
   for (const [key, value] of Object.entries(parseEnv(content))) {
-    if (!value || isComposeOnlyEnvKey(key) || target[key] !== undefined) continue
+    // An explicitly empty Git identity is invalid, rather than a request to use defaults.
+    const identity = key === 'STUDIO_GIT_AUTHOR_NAME' || key === 'STUDIO_GIT_AUTHOR_EMAIL'
+    if ((!value && !identity) || isComposeOnlyEnvKey(key) || target[key] !== undefined) continue
     target[key] = value
   }
 }

@@ -90,6 +90,10 @@ Compose builds the sandbox alongside the trusted services and waits for its one-
 
 Only the web port is published (default `127.0.0.1:3000`). Put a TLS reverse proxy in front of it for remote access; preserve SSE streams and disable proxy buffering. Do not publish the internal agent or controller endpoints. The controller mounts the host rootless daemon socket; this is a **trusted** service with authority over that user's daemon, not an agent-accessible sandbox. Do not share this daemon with workloads requiring a stronger trust boundary. Use one Compose replica of each service; do not scale the worker or controller horizontally.
 
+### Git commit identity
+
+Studio-generated commits (repository and Story initialization, drafts, checkpoints and recovery) use `STUDIO_GIT_AUTHOR_NAME` and `STUDIO_GIT_AUTHOR_EMAIL`, defaulting to `NovelTea Studio <studio@noveltea.dev>`. These optional server-wide values determine both Git author and committer metadata. They do not grant repository access, do not depend on OAuth credentials or host Git configuration, and are validated at startup. Set them in the repo-root `.env` for embedded development or Compose; for a manually started split worker, provide them in the worker environment. Changing them affects future commits only.
+
 ### PostgreSQL overlay
 
 Set three distinct URL-safe random passwords in the same `.env`: `POSTGRES_PASSWORD`, `STUDIO_POSTGRES_PASSWORD`, and `STUDIO_CONTROLLER_PASSWORD` (hex is recommended). Start a fresh Compose project or separately migrate existing data before switching backends; selecting the overlay does not transfer SQLite data.

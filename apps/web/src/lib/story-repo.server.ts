@@ -4,7 +4,7 @@ import { lstat, mkdir, realpath, rm, rmdir, writeFile, readFile, readdir, copyFi
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod'
-import { sparseStoryPattern, piSessionPathSegment, SandboxClient } from '@noveltea/engine'
+import { sparseStoryPattern, piSessionPathSegment, SandboxClient, studioGitCommitEnv } from '@noveltea/engine'
 import { candidateRoot, gitObjectId, importSelection } from './story-discovery'
 import { validateImportedStory, type ImportDiagnostic } from './publication-git.server'
 import type { Threads } from '../db/studio-db'
@@ -27,7 +27,10 @@ function gitEnv() {
 }
 
 async function gitOutput(cwd: string, ...args: string[]) {
-  return (await exec('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, env: gitEnv(), maxBuffer: 32 * 1024 * 1024 })).stdout
+  const commit = args[0] === 'commit' || args[0] === 'commit-tree'
+  const env = gitEnv()
+  return (await exec('git', ['-c', 'core.hooksPath=/dev/null', ...(commit ? ['-c', 'commit.gpgsign=false'] : []), ...args],
+    { cwd, env: commit ? studioGitCommitEnv(env) : env, maxBuffer: 32 * 1024 * 1024 })).stdout
 }
 
 // Stream raw Git output under the same offline, sanitized environment as
@@ -477,8 +480,7 @@ export class StoryRepoManager {
         await mkdir(repoPath, { mode: 0o700 })
         createdRepo = true
         await git(repoPath, 'init', '-b', 'main')
-        await git(repoPath, '-c', 'user.name=NovelTea Studio', '-c', 'user.email=studio@local.invalid',
-          '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'Initialize Repository')
+        await git(repoPath, 'commit', '--allow-empty', '-m', 'Initialize Repository')
       } else if (remote) {
         const authorized = await assertRemoteAccess(access ?? await resolveRemoteAccess(this.hosting, this.store, ownerId, remote.sourceKind, remote.remoteRepoId, existing ? existing.connectionId : remote.connectionId, remote.importPin), this.store, ownerId, remote.sourceKind, remote.remoteRepoId, existing ? existing.connectionId : remote.connectionId)
         if (initializing) {
@@ -539,8 +541,7 @@ export class StoryRepoManager {
         if (await realpath(root) !== root) throw authError(409, 'Story directory aliases another filesystem path.')
         await writeFile(join(root, '.gitkeep'), '', { flag: 'wx' })
         await git(initial.worktreePath, 'add', '-f', '--', storySubdir + '/.gitkeep')
-        await git(initial.worktreePath, '-c', 'user.name=NovelTea Studio', '-c', 'user.email=studio@local.invalid',
-          '-c', 'commit.gpgsign=false', 'commit', '-m', 'Initialize Story')
+        await git(initial.worktreePath, 'commit', '-m', 'Initialize Story')
         const sha = await git(initial.worktreePath, 'rev-parse', 'HEAD')
         if (await git(initial.worktreePath, 'diff-tree', '--no-commit-id', '--name-only', '-r', '-z', base, sha) !== storySubdir + '/.gitkeep\0' ||
             await git(initial.worktreePath, 'cat-file', '-s', sha + ':' + storySubdir + '/.gitkeep') !== '0')

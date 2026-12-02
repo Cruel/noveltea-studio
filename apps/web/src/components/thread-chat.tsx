@@ -1,14 +1,14 @@
 import { PanelSkeleton } from './ui/panel-skeleton'
 import { useEffect, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { MessageSquare } from 'lucide-react'
+import { AlertCircle, Info, MessageSquare } from 'lucide-react'
 import type { ThreadView, CreativeMode } from '../lib/turn-service'
 import { getThreadView, postTurn, postResume } from '../lib/turn-client'
 import { applyTraceProgress, reconcileThreadFetch, subscribeThreadEvents, threadEventRefreshesView, type ConnectionState } from '../lib/thread-events'
 import { readTrace } from '../lib/turn-trace'
 import { Button } from './ui/button'
 import { Badge } from './ui/badge'
-import { Alert } from './ui/alert'
+import { Alert, AlertTitle, AlertDescription } from './ui/alert'
 import { Textarea } from './ui/textarea'
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from './ui/select'
 import { AlertDialog, AlertDialogTrigger, AlertDialogContent, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel, AlertDialogAction } from './ui/alert-dialog'
@@ -16,6 +16,31 @@ import { AuthorPromptCard, type ResumeResponse, type StagedDiff } from './author
 import { ThreadTrace, type TraceNavigation, type TracePin } from './thread-trace'
 
 const nodeLabel = (node: string) => node.replaceAll('_', ' ')
+
+/** Treat retained pre-upgrade notices the same as new structured errors. */
+function TurnNotice({ body, payloadJson }: { body: string; payloadJson: string | null }) {
+  let severity: unknown
+  try { severity = JSON.parse(payloadJson ?? '{}')?.severity } catch { /* Legacy notice */ }
+  const isError = severity === 'error' || (severity !== 'info' && /^Command failed:/i.test(body))
+  const missingIdentity = isError && /Author identity unknown|Committer identity unknown|unable to auto-detect email address|empty ident name/i.test(body)
+  const commandFailed = /^Command failed:/i.test(body)
+  const firstLine = body.split(/\r?\n/, 1)[0]!.trim()
+  const long = body.length > 240 || /\r?\n/.test(body)
+  const showDetails = commandFailed || long || missingIdentity
+  const title = missingIdentity ? 'Git commit could not be created' : isError ? 'Turn error' : 'System notice'
+  const summary = missingIdentity ? 'Git author identity was missing. Update Studio’s Git identity configuration and resume the Turn if available.'
+    : commandFailed ? 'A required command failed. See the technical details for diagnostics.'
+    : long ? (firstLine && firstLine.length <= 160 ? firstLine : 'Additional information is available in the details below.') : body
+  return <Alert variant={isError ? 'destructive' : 'default'} data-turn-notice={isError ? 'error' : 'info'} className="min-w-0 gap-y-1">
+    {isError ? <AlertCircle /> : <Info />}
+    <AlertTitle>{title}</AlertTitle>
+    <AlertDescription className="min-w-0 break-words">{summary}</AlertDescription>
+    {showDetails && <details className="col-start-2 min-w-0 text-xs text-muted-foreground">
+      <summary className="cursor-pointer py-1 font-medium">Technical details</summary>
+      <pre className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/60 p-2 font-mono text-xs text-foreground">{body}</pre>
+    </details>}
+  </Alert>
+}
 
 function MessageSummary({ message }: { message: ThreadView['messages'][number] }) {
   if (!message.payloadJson) return null
@@ -86,7 +111,7 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
         return historical ? <ThreadTrace key={message.id} trace={historical} approval={approval} pin={pin} onPinChange={setPin} {...navigation}>
           <MessageSummary message={message} />
           {message.commitSha && openDiff && <Button variant="ghost" size="sm" onClick={() => openDiff(message.commitSha!)}>Review commit</Button>}
-        </ThreadTrace> : <article key={message.id}><small className="muted">{nodeLabel(message.kind)}</small><p>{message.body}</p><MessageSummary message={message} />{message.commitSha && openDiff && <Button variant="ghost" size="sm" onClick={() => openDiff(message.commitSha!)}>Review commit</Button>}</article>
+        </ThreadTrace> : <article key={message.id}>{message.kind === 'system_notice' ? <TurnNotice body={message.body} payloadJson={message.payloadJson} /> : <><small className="muted">{nodeLabel(message.kind)}</small><p>{message.body}</p></>}<MessageSummary message={message} />{message.commitSha && openDiff && <Button variant="ghost" size="sm" onClick={() => openDiff(message.commitSha!)}>Review commit</Button>}</article>
       })}
       {view && !view.messages.length && !trace && <div className="empty"><MessageSquare size={26} /><strong>Your conversation starts here</strong>
         <p>Describe the Story you want to develop or a change to make.</p></div>}
@@ -97,7 +122,7 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
         submit={response => respond(inspection.checkpointId!, response)} />}
       {!view && <PanelSkeleton label="Loading Thread…" />}
     </div>
-    {error && <Alert variant="destructive">{error}</Alert>}
+    {error && <TurnNotice body={error} payloadJson='{"severity":"error"}' />}
     {!readOnly && <form className="composer" onSubmit={onSubmit}>
       <Textarea aria-label={active ? 'Steering' : 'Author prompt'} value={prompt} onChange={e => setPrompt(e.target.value)}
         onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) { e.preventDefault(); send() } }}
