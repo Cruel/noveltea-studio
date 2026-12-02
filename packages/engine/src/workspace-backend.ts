@@ -174,5 +174,8 @@ export interface WorkspaceToolBackend {
   ls(params?: LsParams): Promise<LsResult>;
   gitStatus(): Promise<GitStatusResult>;
   gitDiff(params?: GitDiffParams): Promise<GitDiffResult>;
+  /** Restricted agent invocation. Host consumers must use novelteaNarrative. */
+  agentNovelteaNarrative(request: NovelteaNarrativeRequest, options?: { readonly signal?: AbortSignal; readonly maxOutputBytes?: number }): Promise<NovelteaNarrativeResult>;
+  /** Trusted host-only report path, not exposed as a Pi tool. */
   novelteaNarrative(request: NovelteaNarrativeRequest, options?: { readonly signal?: AbortSignal; readonly maxOutputBytes?: number }): Promise<NovelteaNarrativeResult>;
 }

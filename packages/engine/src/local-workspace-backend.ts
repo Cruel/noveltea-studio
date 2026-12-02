@@ -15,6 +15,7 @@ import { isInsideRoot, truncateUtf8Bytes } from "./fs-utils.js";
 import { createLocalGitInspector } from "./local-git.js";
 import {
   runNovelteaNarrative,
+  runAgentNovelteaNarrative,
   type NovelteaNarrativeRequest,
   type NovelteaNarrativeResult,
 } from "./noveltea-narrative.js";
@@ -488,6 +489,15 @@ export async function createLocalWorkspaceBackend(
 
     gitStatus: () => git.gitStatus(),
     gitDiff: (params) => git.gitDiff(params),
+
+    async agentNovelteaNarrative(request, execution) {
+      return runAgentNovelteaNarrative(request, {
+        storyRoot: storyRootReal,
+        binary: options.novelteaBinary,
+        maxOutputBytes: execution?.maxOutputBytes ?? options.maxNarrativeOutputBytes,
+        signal: execution?.signal,
+      });
+    },
 
     async novelteaNarrative(
       request: NovelteaNarrativeRequest,

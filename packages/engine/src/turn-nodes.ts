@@ -254,7 +254,7 @@ export function createTurnNodes(
         ...leadTools((decision) => { decisions.push(decision); }, Boolean(state.draftSha)),
       ],
       prompt: prompt + steeringContext +
-        `\nReadiness: ${formatPlannerReadiness(readiness)}\nOnce a Creative Direction exists, for pacing, duration or content footprint, call noveltea_narrative metrics only when the current decision needs updated pacing or footprint evidence; use --full for specific route details.`,
+        `\nReadiness: ${formatPlannerReadiness(readiness)}\nOnce a Creative Direction exists, for pacing, duration or content footprint, call noveltea_narrative metrics only when the current decision needs updated pacing or footprint evidence; use --detail route-index to discover witnessed route fingerprints, then --detail route --id <fingerprint> for one route or --detail budget for budget findings.`,
     });
     if (!completed) return;
     const decision = decisions[0];

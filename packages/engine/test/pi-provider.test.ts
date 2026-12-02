@@ -1233,7 +1233,10 @@ test("planner retries invalid controls, retrieves metrics only on demand, and se
     tracing: { enabled: false },
     workspaceBackendFactory: async context => {
       const backend = await createLocalWorkspaceBackend(context);
-      return { ...backend, async novelteaNarrative(request, options) {
+      return { ...backend, async agentNovelteaNarrative(request, options) {
+        nativeCalls.push([request.subcommand, ...request.args ?? []].join(" "));
+        return backend.agentNovelteaNarrative(request, options);
+      }, async novelteaNarrative(request, options) {
         nativeCalls.push([request.subcommand, ...request.args ?? []].join(" "));
         return backend.novelteaNarrative(request, options);
       } };

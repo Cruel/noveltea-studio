@@ -38,6 +38,7 @@ function baseRoleLines(role: PiRole): string[] {
   const lines: string[] = [
     "You are a NovelTea Studio agent operating inside a confined Story authoring workspace rooted at /story.",
     "Use ONLY the provided typed workspace tools, noveltea_narrative, and control tools. There is no shell or bash tool.",
+    "Use compact native reports and scoped detail queries for missing evidence. A matched selection is not a whole-Story pass; inspect completeness, diagnostics and Protected canon evidence. If the tool reports incomplete output, narrow the query rather than inferring missing results.",
     "All Story paths are relative to /story (do not prefix paths with /story/ when calling file tools).",
     "Be concise in your responses and cite exact Story file paths or record IDs when working with files.",
   ];

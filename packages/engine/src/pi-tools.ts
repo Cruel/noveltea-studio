@@ -1,7 +1,7 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
 import { formatGitStatusEntries } from "./git-status-format.js";
-import { NARRATIVE_FLAG_GUIDE, NOVELTEA_NARRATIVE_SUBCOMMANDS } from "./noveltea-narrative.js";
+import { NARRATIVE_FLAG_GUIDE, NOVELTEA_NARRATIVE_SUBCOMMANDS, validateAgentNarrativeRequest } from "./noveltea-narrative.js";
 import type { WorkspaceToolBackend } from "./workspace-backend.js";
 
 export type PiWorkspaceToolProfile = "writer" | "read-only";
@@ -352,7 +352,7 @@ function createNovelteaNarrativeTool(backend: WorkspaceToolBackend): ToolDefinit
     description:
       "Run the native `noveltea narrative` CLI against the host-pinned Story root. Supported arguments by subcommand: " +
       Object.entries(NARRATIVE_FLAG_GUIDE).map(([name, flags]) => `${name}: ${flags}`).join("; ") +
-      ". Pass a flat object, e.g. {\"subcommand\":\"validate\",\"args\":[\"--readiness\"]}; never supply a parameters object. Validate, readiness and metrics default to summary; use --full for detail. Use --help (-h) for native subcommand help. Host supplies --json and --no-daemon; --project, --test-report and coverage are unavailable.",
+      ". Pass a flat object, e.g. {\"subcommand\":\"validate\",\"args\":[\"--readiness\"]}; never supply a parameters object. Validate, readiness and metrics default to compact reports. Use scoped detail on demand; use one detail kind and at most one exact ID (except context accepts multiple IDs). Selection matches do not establish whole-Story passes; check diagnostics, authorization and completeness. Use --help (-h) for supported subcommand help. Host supplies JSON and bypasses the daemon.",
     parameters: objectSchema(
       {
         subcommand: {
@@ -371,7 +371,7 @@ function createNovelteaNarrativeTool(backend: WorkspaceToolBackend): ToolDefinit
     ),
     async execute(_toolCallId, params) {
       const parsed = NovelteaNarrativeParamsSchema.parse(params);
-      const res = await backend.novelteaNarrative(parsed);
+      const res = await backend.agentNovelteaNarrative(validateAgentNarrativeRequest(parsed));
       return textResult(res.output || `noveltea exited with code ${res.exitCode}`);
     },
   };

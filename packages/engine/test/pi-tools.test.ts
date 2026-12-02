@@ -185,12 +185,35 @@ test("Pi writer and read-only tools execute file, git, skill-read, attachedSourc
     assert.match(narrativeText, /"success":true/);
 
     const narrativeDescription = readOnlyTools.find(tool => tool.name === "noveltea_narrative")!.description;
-    assert.match(narrativeDescription, /validate:.*--base.*--full.*--position.*--readiness/);
-    assert.match(narrativeDescription, /readiness:.*--stage.*--view.*--milestone.*--full\]; context:/);
-    const contextFlags = narrativeDescription.split("; context:")[1]!.split("; metrics:")[0]!;
-    assert.match(contextFlags, /--kind.*--id.*--position.*--scope/);
-    assert.doesNotMatch(contextFlags, /--full/);
-    assert.match(narrativeDescription, /metrics: \[--full\]/);
+    assert.match(narrativeDescription, /validate:.*--base.*--position.*--readiness.*--detail/);
+    assert.match(narrativeDescription, /readiness:.*--stage.*--view.*--milestone.*--detail/);
+    assert.match(narrativeDescription, /metrics:.*route-index.*route.*budget/);
+    assert.doesNotMatch(narrativeDescription, /--full|--summary/);
+    for (const args of [
+      ["--full"], ["--full=true"], ["--help", "--full"], ["--summary"],
+      ["--detail", "route"], ["--detail", "route-index", "--id", "a", "--id", "b"],
+      ["--detail", "event", "--id", "event.fake"], ["--unknown", "value"],
+      ["--detail=route-index", "--position", "position.fake"], ["--", "--full"],
+    ]) {
+      await assert.rejects(() => executeTool(readOnlyTools, "noveltea_narrative", { subcommand: "metrics", args }), /detail|flag|argument/i);
+    }
+    for (const [subcommand, args] of [["help", []], ["help", ["validate"]], ["metrics", ["--help"]]] as const) {
+      const help = await executeTool(readOnlyTools, "noveltea_narrative", { subcommand, args });
+      assert.match(help, /--detail/);
+      assert.doesNotMatch(help, /--full|--summary|--project|--test-report|--version/);
+    }
+    const index = JSON.parse(await executeTool(readOnlyTools, "noveltea_narrative", {
+      subcommand: "metrics", args: ["--detail=route-index"],
+    }));
+    assert.equal(index.detail.selection.status, "matched");
+    assert.ok(index.detail.items.length > 0);
+    const route = JSON.parse(await executeTool(readOnlyTools, "noveltea_narrative", {
+      subcommand: "metrics", args: ["--detail", "route", "--id", index.detail.items[0].id],
+    }));
+    assert.equal(route.detail.selection.status, "matched");
+    assert.equal(route.detail.items.length, 1);
+    const trusted = await backend.novelteaNarrative({ subcommand: "validate", args: ["--full"] });
+    assert.ok(JSON.parse(trusted.stdout).catalog.records.length > 0);
     const metricsText = await executeTool(readOnlyTools, "noveltea_narrative", {
       subcommand: "metrics",
       args: [],

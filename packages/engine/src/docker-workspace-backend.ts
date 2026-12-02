@@ -121,6 +121,7 @@ export async function createDockerWorkspaceBackend(context: WorkspaceBackendCont
     ls: (params = {}) => call("ls", params),
     gitStatus: () => host.gitStatus(),
     gitDiff: params => host.gitDiff(params),
+    agentNovelteaNarrative: (params, options) => host.agentNovelteaNarrative(params, options),
     novelteaNarrative: (params, options) => host.novelteaNarrative(params, options),
   };
 }
