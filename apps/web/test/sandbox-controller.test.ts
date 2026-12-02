@@ -177,6 +177,116 @@ test('Writer disposal stops a running exec and waits for its RPC to settle befor
   await assert.rejects(controller.execute(identity, lease, 'write', { path: 'x', content: 'late write' }), /not active/)
 })
 
+test('Read-only leases bound concurrent execs and do not poison shared readers on transient failures', async () => {
+  const ro: SandboxIdentity = { ownerId: 'owner', threadId: 'thread', mode: 'ro' }
+  const rw: SandboxIdentity = { ownerId: 'owner', threadId: 'thread', mode: 'rw' }
+  let inFlight = 0
+  let maxInFlight = 0
+  let failOnce = true
+  let calls = 0
+  const controller = new SandboxController(
+    async () => ({ storyRoot: '/cache/story', subpath: 'story', filesystemIdentity: '1:1' }),
+    {
+      async create() {},
+      async execute(_name, tool) {
+        calls++
+        inFlight++
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        try {
+          await delay(15)
+          if (tool === 'read' && failOnce) {
+            failOnce = false
+            throw new Error('Transient docker exec error')
+          }
+          if (tool === 'write') throw new Error('Writer docker exec error')
+          return { ok: true }
+        } finally {
+          inFlight--
+        }
+      },
+      async remove() {},
+      async list() { return [] },
+    },
+    5 * 60_000,
+    Date.now,
+    'studio',
+    3,
+  )
+  const roLease = await controller.acquire(ro)
+  const settled = await Promise.allSettled(
+    Array.from({ length: 10 }, (_, i) => controller.execute(ro, roLease, 'read', { path: `file-${i}.md` })),
+  )
+  assert.equal(calls, 10)
+  assert.equal(settled.filter(item => item.status === 'rejected').length, 1)
+  assert.equal(settled.filter(item => item.status === 'fulfilled').length, 9)
+  assert.ok(maxInFlight >= 2 && maxInFlight <= 3, `Expected 2..3 concurrent reads, got ${maxInFlight}`)
+  // Shared read-only lease remains usable after the transient exec error.
+  assert.deepEqual(await controller.execute(ro, roLease, 'read', { path: 'after.md' }), { ok: true })
+  // Writer leases still poison on non-SandboxError transport failures.
+  const rwLease = await controller.acquire(rw)
+  await assert.rejects(controller.execute(rw, rwLease, 'write', { path: 'x.md', content: 'hi' }), /Writer docker exec error/)
+  await assert.rejects(controller.execute(rw, rwLease, 'write', { path: 'x.md', content: 'hi' }), /not active/)
+})
+
+test('Delegated Foundation approval promotes status to approved through a Docker writer sandbox', async t => {
+  const f = await fixture(t, false)
+  await rm(join(f.storyRoot, 'creative-direction/harbor.md'))
+  await rm(join(f.storyRoot, 'characters/mara.md'))
+  git(f.thread.worktreePath, 'add', '-A')
+  git(f.thread.worktreePath, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'Empty story')
+  const draftFoundation = record('creative-direction', 'harbor',
+    'premise: A watchkeeper races the tide.\ncentral_conflict: The fleet cannot see the fog bank.\ngenre: Adventure\ntone: Quiet tension\nplayer_experience: Warn the fleet.\nscope: One evening on the quay.\n',
+    'Mara keeps watch.').replace('decisions: []', 'decisions:\n  - id: tone\n    statement: Quiet tension.\n    origin: agent\n    authority: delegated')
+  const factory = requiredSandboxFactory({
+    NT_REQUIRE_SANDBOX_TOOLS: '1',
+    NT_SANDBOX_SOCKET: join(f.dir, 'controller.sock'),
+    NT_SANDBOX_TOKEN_FILE: join(f.dir, 'token'),
+  })
+  assert.ok(factory)
+  const tool = async (request: PiRunRequest, name: string, args: object = {}) => {
+    const selected = request.tools.find(candidate => candidate.name === name)!
+    return selected.execute('test', args, undefined, undefined, {} as Parameters<typeof selected.execute>[4])
+  }
+  let plannerStep = 0
+  const engine = new StoryEngine({
+    checkpointPath: join(f.dir, 'checkpoints-delegated.sqlite'),
+    skillsDir: f.skills.path,
+    workspaceBackendFactory: factory,
+    runtime: {
+      async run(request) {
+        if (request.role === 'planner') {
+          if (plannerStep++ === 0) {
+            await tool(request, 'dispatch_units', { units: [{ objective: 'Draft Foundation', skills: ['nt-story-discovery'] }] })
+          } else {
+            await tool(request, 'complete_turn')
+          }
+        } else if (request.role === 'author') {
+          await tool(request, 'write', { path: 'creative-direction/harbor.md', content: draftFoundation })
+        } else {
+          await tool(request, 'submit_review', { verdict: 'pass', summary: 'Looks good.', blockers: [], suggestions: [] })
+        }
+        return { tokens: 5, costUsd: 0.01 }
+      },
+    },
+  })
+  try {
+    const state = await engine.startTurn({
+      ...f.key,
+      storyRoot: f.storyRoot,
+      objective: 'Create a harbor thriller',
+      mode: 'autonomous',
+      requireFoundationApproval: false,
+    })
+    assert.equal(state.pendingAuthorPrompt, null)
+    const committed = git(f.thread.worktreePath, 'show', state.commitSha + ':story/creative-direction/harbor.md')
+    assert.match(committed, /^status: approved$/m)
+    assert.match(committed, /origin: agent\s+authority: delegated/)
+    assert.equal([...f.containers.values()].some(container => container.mode === 'rw'), false)
+  } finally {
+    await engine.close()
+  }
+})
+
 test('Controller authorizes only owner-scoped, canonical catalog projections', async t => {
   const f = await fixture(t, false)
   assert.equal(await f.raw(f.ro, ''), 401)

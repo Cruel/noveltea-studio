@@ -715,7 +715,9 @@ test('API/SSE preserves skipped questions and explicit delegation in both Creati
     const last = done.messages.filter(m => m.kind === 'author_response').at(-1)!.body
     assert.match(last, /Pace\?: Delegated to Studio/)
     assert.match(last, /Delegate Foundation approval/)
-    assert.match(f.git('show', 'HEAD:creative-direction/harbor.md'), /origin: agent\s+authority: delegated/)
+    const committed = f.git('show', 'HEAD:creative-direction/harbor.md')
+    assert.match(committed, /^status: approved$/m)
+    assert.match(committed, /origin: agent\s+authority: delegated/)
   })
 })
 

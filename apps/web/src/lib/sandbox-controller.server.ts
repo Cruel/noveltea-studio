@@ -152,14 +152,16 @@ export async function createSandboxDocker(config: { cacheVolume: string; skillsV
   }
 }
 
-interface Lease { id: string; name: string; identity: SandboxIdentity; mount: SandboxMount; active: number; idle: Promise<void>; settleIdle?: () => void; touched: number; poisoned: boolean; queue: Promise<void> }
+interface Lease { id: string; name: string; identity: SandboxIdentity; mount: SandboxMount; active: number; idle: Promise<void>; settleIdle?: () => void; touched: number; poisoned: boolean; queue: Promise<void>; runningReads: number; readWaiters: Array<() => void> }
+
+const DEFAULT_MAX_READ_CONCURRENCY = 4
 
 export class SandboxController {
   private readonly leases = new Map<string, Lease>()
   private readonly locks = new Map<string, Promise<void>>()
   constructor(private readonly resolveMount: (identity: SandboxIdentity) => Promise<SandboxMount>,
     private readonly docker: SandboxDocker, private readonly ttlMs = 5 * 60_000, private readonly now = Date.now,
-    private readonly namespace = 'studio') {}
+    private readonly namespace = 'studio', private readonly maxReadConcurrency = DEFAULT_MAX_READ_CONCURRENCY) {}
   private key(identity: SandboxIdentity) { return JSON.stringify([identity.ownerId, identity.threadId, identity.mode]) }
   private async locked<T>(key: string, task: () => Promise<T>): Promise<T> {
     const prior = this.locks.get(key) ?? Promise.resolve()
@@ -190,7 +192,7 @@ export class SandboxController {
       }
       const id = randomUUID()
       const name = 'nt-sandbox-' + createHash('sha256').update(this.namespace + key + id).digest('hex').slice(0, 32)
-      const lease: Lease = { id, name, mount, identity, active: 0, idle: Promise.resolve(), touched: this.now(), poisoned: false, queue: Promise.resolve() }
+      const lease: Lease = { id, name, mount, identity, active: 0, idle: Promise.resolve(), touched: this.now(), poisoned: false, queue: Promise.resolve(), runningReads: 0, readWaiters: [] }
       // Track before create: a lost Docker response must not orphan a writer.
       this.leases.set(key, lease)
       try {
@@ -220,14 +222,27 @@ export class SandboxController {
       if (lease.poisoned) throw new SandboxError(409, 'Sandbox lease is not active.')
       try { return await this.docker.execute(lease.name, tool, parsed) }
       catch (error) {
-        // A Docker transport failure can leave an exec running. Poison the
-        // lease; no further writes are allowed until verified stop/removal.
-        if (!(error instanceof SandboxError)) lease.poisoned = true
+        // A Docker transport failure on a writer can leave a mutating exec
+        // running. Poison writer leases until verified stop/removal; keep
+        // shared read-only leases available so concurrent readers do not cascade.
+        if (identity.mode === 'rw' && !(error instanceof SandboxError)) lease.poisoned = true
         throw error
       }
     }
     try {
-      if (identity.mode === 'ro') return await run()
+      if (identity.mode === 'ro') {
+        while (lease.runningReads >= this.maxReadConcurrency) {
+          if (lease.poisoned) throw new SandboxError(409, 'Sandbox lease is not active.')
+          await new Promise<void>(resolve => { lease.readWaiters.push(resolve) })
+        }
+        if (lease.poisoned) throw new SandboxError(409, 'Sandbox lease is not active.')
+        lease.runningReads++
+        try { return await run() }
+        finally {
+          lease.runningReads--
+          lease.readWaiters.shift()?.()
+        }
+      }
       const result = lease.queue.then(run)
       lease.queue = result.then(() => {}, () => {})
       return await result
@@ -247,6 +262,7 @@ export class SandboxController {
   }
   private async stopLease(key: string, lease: Lease) {
     lease.poisoned = true
+    while (lease.readWaiters.length) lease.readWaiters.shift()?.()
     await this.docker.remove(lease.name)
     // stop/rm kills running exec processes; also settle their RPC handlers
     // before returning the successful quiescence receipt to the worker.

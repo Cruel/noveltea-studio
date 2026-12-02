@@ -228,17 +228,21 @@ export async function stageApprovedFoundation({
   workspace: WorkspaceToolBackend;
   commitSha: string;
   threadId: string;
-  prompt: FoundationApprovalPrompt;
+  prompt: Pick<FoundationApprovalPrompt, "foundationPath" | "decisions">;
   acceptedDecisionIds: readonly string[];
   approvedRef: string;
   commitMessage: string;
 }): Promise<string> {
-  await approveFoundationRecord({
-    workspace,
-    foundationPath: prompt.foundationPath,
-    expectedDecisions: prompt.decisions,
-    acceptedDecisionIds,
-  });
+  try {
+    await approveFoundationRecord({
+      workspace,
+      foundationPath: prompt.foundationPath,
+      expectedDecisions: prompt.decisions,
+      acceptedDecisionIds,
+    });
+  } finally {
+    await workspace.dispose?.();
+  }
   return worktree.snapshotDraft({
     baseSha: commitSha,
     ref: approvedRef,

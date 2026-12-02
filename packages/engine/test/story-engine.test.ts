@@ -806,7 +806,13 @@ test("a read-only final review escalates persistent blockers against the latest 
   assert.equal(paused.pendingAuthorPrompt.draftSha, paused.draftSha);
   assert.equal(f.git("rev-parse", "HEAD"), f.base);
   assert.equal(f.git("diff", f.base, paused.draftSha), "");
-  const resumed = new StoryEngine({ ...f, roles, runtime: scripted(complete) });
+  const resumed = new StoryEngine({ ...f, roles, runtime: scripted(async (request) => {
+    assert.equal(request.role, "planner");
+    assert.match(request.prompt, /waiving its remaining escalation blockers\/diagnostics/i);
+    assert.match(request.prompt, /decision: "accept".*waiving/i);
+    assert.doesNotMatch(request.prompt, /Last Work unit Editorial review:/);
+    await complete(request);
+  }) });
   t.after(() => resumed.close());
   const state = await resumed.resumeTurn({ ...turn, response: {
     kind: "editorial_escalation", draftSha: paused.draftSha, decision: "accept",
@@ -815,6 +821,37 @@ test("a read-only final review escalates persistent blockers against the latest 
   assert.equal(state.commitSha, f.base);
   assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
   assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("review-intent final dispatches normalize to reviewOnly: true and skip author_unit when no draft is staged", async (t) => {
+  const f = await fixture(t);
+  const rolesSeen: string[] = [];
+  const engine = new StoryEngine({ ...f, roles, runtime: scripted(
+    async (request) => {
+      rolesSeen.push(request.role);
+      await tool(request, "dispatch_units", { units: [{
+        title: "Holistic final review",
+        objective: "Review the complete Story with no edits planned.",
+        skills: ["nt-catalog", "nt-narrative-review", "nt-narrative-composition"],
+        review: "final",
+      }] });
+    },
+    async (request) => { rolesSeen.push(request.role); await passReview(request); },
+    async (request) => { rolesSeen.push(request.role); await passReview(request); },
+    async (request) => { rolesSeen.push(request.role); await passReview(request); },
+    async (request) => {
+      rolesSeen.push(request.role);
+      assert.match(request.prompt, /"title":"Holistic final review","review":"final","reviewOnly":true,"status":"committed"/);
+      assert.doesNotMatch(request.prompt, /Review the complete Story with no edits planned/);
+      await complete(request);
+    },
+  ) });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective: "Review the Story" });
+  assert.deepEqual(rolesSeen, ["planner", "reviewer", "reviewer", "reviewer", "planner"]);
+  assert.equal(state.plan[0]?.reviewOnly, true);
+  assert.equal(state.commitSha, f.base);
+  assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "0");
 });
 
 test("a read-only final review starts from the current Turn baseline and resumes after a budget pause", async (t) => {
@@ -2065,7 +2102,10 @@ test("delegating Foundation approval via a Question set response skips the subse
     async (request) => {
       await tool(request, "write", { path: "creative-direction/delegated.md", content: draftFoundation });
     },
-    passReview,
+    async (request) => {
+      assert.match(request.prompt, /Host-approved Foundation/);
+      await passReview(request);
+    },
     complete,
   );
 
@@ -2091,6 +2131,9 @@ test("delegating Foundation approval via a Question set response skips the subse
   assert.equal(completed.pendingAuthorPrompt, null);
   assert.equal(completed.requireFoundationApproval, false);
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
+  const committed = f.git("show", "HEAD:creative-direction/delegated.md");
+  assert.match(committed, /^status: approved$/m);
+  assert.match(committed, /origin: agent\s+authority: delegated/);
 });
 
 test("guardrails reject invalid resumeTurn payloads and recover from author_unit ask_author after file writes", async (t) => {

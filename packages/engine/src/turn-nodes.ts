@@ -8,6 +8,7 @@ import {
 } from "./author-prompt.js";
 import { readDraftValidation, type ValidationFeedback } from "./draft-validation.js";
 import { inspectFoundationRecord, inspectValidationSummary, stageApprovedFoundation } from "./foundation.js";
+import type { NovelteaNarrativeResult } from "./noveltea-narrative.js";
 import { buildRoleSystemAddendum } from "./pi-methodology.js";
 import { createPiWorkspaceTools } from "./pi-tools.js";
 import type { NovelTeaSkillName } from "./skills.js";
@@ -38,6 +39,89 @@ function unitCommitMessage({ title, objective }: UnitDispatch): string {
   }
   const subject = title ?? fallback;
   return subject === objective.trim() ? subject : `${subject}\n\n${objective}`;
+}
+
+function summarizeCommittedUnit(unit: PlanUnit) {
+  return {
+    title: unit.title ?? unitCommitMessage(unit).split("\n", 1)[0],
+    ...(unit.review ? { review: unit.review } : {}),
+    ...(unit.reviewOnly ? { reviewOnly: unit.reviewOnly } : {}),
+    ...(unit.milestone ? { milestone: unit.milestone } : {}),
+    status: unit.status,
+  };
+}
+
+function compactGapList(list: { total?: number; truncated?: boolean; items?: Array<Record<string, unknown>> } | undefined) {
+  if (!list) return undefined;
+  const items = Array.isArray(list.items) ? list.items : [];
+  const byCode: Record<string, number> = {};
+  for (const item of items) {
+    const code = typeof item.code === "string" ? item.code : "other";
+    byCode[code] = (byCode[code] ?? 0) + 1;
+  }
+  return {
+    total: typeof list.total === "number" ? list.total : items.length,
+    ...(list.truncated ? { truncated: true } : {}),
+    ...(Object.keys(byCode).length ? { byCode } : {}),
+    ...(items.length ? {
+      sample: items.slice(0, 6).map((item) => ({
+        ...(typeof item.code === "string" ? { code: item.code } : {}),
+        ...(typeof item.requiredBy === "string" ? { requiredBy: item.requiredBy } : {}),
+        ...(typeof item.subjectId === "string" ? { subjectId: item.subjectId } : {}),
+        ...(typeof item.id === "string" ? { id: item.id } : {}),
+        ...(typeof item.path === "string" ? { path: item.path } : {}),
+      })),
+    } : {}),
+  };
+}
+
+function formatPlannerReadiness(readiness: NovelteaNarrativeResult): string {
+  if (readiness.truncated) return readiness.output;
+  try {
+    const parsed = JSON.parse(readiness.stdout) as {
+      exitCode?: number;
+      diagnostics?: Array<Record<string, unknown>>;
+      summary?: {
+        recordCount?: number;
+        coverage?: { minimumProgress?: unknown; statusCounts?: unknown; search?: unknown };
+        readiness?: {
+          stage?: string;
+          view?: string;
+          wholeStoryMinima?: unknown;
+          wholeStoryFocus?: {
+            minimum?: string;
+            blockingGaps?: { total?: number; truncated?: boolean; items?: Array<Record<string, unknown>> };
+          };
+          clusters?: Array<{ id?: string; minimum?: string; blockingGaps?: { total?: number } }>;
+          outstanding?: { total?: number; truncated?: boolean; items?: Array<Record<string, unknown>> };
+        };
+      };
+    };
+    const summary = parsed?.summary;
+    const r = summary?.readiness;
+    if (!parsed || typeof parsed !== "object" || !summary || !r) return readiness.output;
+    const diagnostics = Array.isArray(parsed.diagnostics) ? parsed.diagnostics : [];
+    return JSON.stringify({
+      exitCode: parsed.exitCode ?? readiness.exitCode,
+      diagnostics: diagnostics.slice(0, 12),
+      ...(diagnostics.length > 12 ? { diagnosticsTotal: diagnostics.length } : {}),
+      recordCount: summary.recordCount,
+      ...(summary.coverage ? { coverage: { minimumProgress: summary.coverage.minimumProgress, statusCounts: summary.coverage.statusCounts } } : {}),
+      readiness: {
+        stage: r.stage,
+        view: r.view,
+        wholeStoryMinima: r.wholeStoryMinima,
+        ...(r.wholeStoryFocus ? {
+          focusMinimum: r.wholeStoryFocus.minimum,
+          blockingGaps: compactGapList(r.wholeStoryFocus.blockingGaps),
+        } : {}),
+        ...(r.clusters?.length ? { clusters: r.clusters.map((c) => ({ id: c.id, minimum: c.minimum, blockingGaps: c.blockingGaps?.total ?? 0 })) } : {}),
+        ...(r.outstanding?.total ? { outstanding: compactGapList(r.outstanding) } : {}),
+      },
+    });
+  } catch {
+    return readiness.output;
+  }
 }
 
 type LeadDecision =
@@ -72,7 +156,12 @@ function leadTools(choose: (decision: LeadDecision) => void, hasDraft: boolean):
         if (hasDraft && units[0]?.reviewOnly) {
           throw new Error("A staged draft must be resolved through authoring and validation before read-only final review.");
         }
-        return { kind: "dispatch_units", units };
+        const normalized = units.map((unit, index) =>
+          (!hasDraft || index > 0) && unit.review === "final" && !unit.reviewOnly && unit.skills.includes("nt-narrative-review")
+            ? { ...unit, reviewOnly: true as const }
+            : unit,
+        );
+        return { kind: "dispatch_units", units: normalized };
       }),
     control("complete_turn", "Finish when the Turn objective is met. For a full-Story objective, first dispatch " +
       "and complete a holistic Work unit with review: final.", z.object({}),
@@ -119,12 +208,24 @@ export function createTurnNodes(
     const feedbackFingerprint = createHash("sha256").update(JSON.stringify(feedback)).digest("hex");
     const decisions: LeadDecision[] = [];
     const stagedContext = state.draftSha ? `\nStaged draftSha: ${state.draftSha}` : "";
-    const lastValidation = state.validationFeedback &&
+    const isEscalationAccept = (exchange: TurnState["authorResponses"][number] | undefined) =>
+      (exchange?.response.kind === "editorial_escalation" || exchange?.response.kind === "validation_escalation") &&
+      exchange.response.decision === "accept";
+    const newAuthorResponses = previous ? state.authorResponses.slice(previous.authorResponseCount) : state.authorResponses;
+    const hasUnresolvedFeedback = state.reviewerFeedback.some((review) => review.blockers.length > 0) ||
+      Boolean(state.validationFeedback &&
+        (state.validationFeedback.diagnostics.length || state.validationFeedback.protectionUnverified ||
+          state.validationFeedback.milestoneReadiness?.minimum === "needs-work"));
+    const acceptedEscalation = !state.draftSha && hasUnresolvedFeedback &&
+      (previous ? newAuthorResponses.some(isEscalationAccept) : isEscalationAccept(state.authorResponses.at(-1)));
+    const lastValidation = !acceptedEscalation && state.validationFeedback &&
       (state.validationFeedback.diagnostics.length || state.validationFeedback.protectionUnverified || state.validationFeedback.milestoneReadiness)
       ? `\nLast Work unit validation: ${JSON.stringify(state.validationFeedback)}`
       : "";
-    const editorial = state.reviewerFeedback.length
+    const editorial = !acceptedEscalation && state.reviewerFeedback.length
       ? `\nLast Work unit Editorial review: ${JSON.stringify(state.reviewerFeedback)}` : "";
+    const acceptedNotice = acceptedEscalation
+      ? "\nThe author accepted and committed the escalated draft as-is, waiving its remaining escalation blockers/diagnostics." : "";
     const foundationContext = `Story has Foundation: ${storyHasFoundation}\nFoundation approval required: ${!storyHasFoundation && state.requireFoundationApproval}\n`;
     const action = "Reassess any pending Work units against the current Story. Dispatch the next bounded Work unit with an updated plan, ask the author a Question set, or finish the Turn. Use exactly one control tool.\n";
     const steeringContext = steering.length ? `\nSteering for the remaining Work units: ${JSON.stringify(steering)}` : "";
@@ -134,16 +235,16 @@ export function createTurnNodes(
       const changedPaths = previous.commitSha !== state.commitSha
         ? await worktree.changedPaths(previous.commitSha, state.commitSha) : [];
       const progress = newlyCommitted.length
-        ? `\nNewly committed Work units: ${JSON.stringify(newlyCommitted)}\nAuthoritative committed revision: ${state.commitSha}\nChanged records: ${JSON.stringify(changedPaths)}` : "";
+        ? `\nNewly committed Work units: ${JSON.stringify(newlyCommitted.map(summarizeCommittedUnit))}\nAuthoritative committed revision: ${state.commitSha}\nChanged records: ${JSON.stringify(changedPaths)}` : "";
       const draftUpdate = previous.draftSha !== state.draftSha
         ? `\nStaged draftSha: ${state.draftSha ?? "none"}` : "";
       prompt = action + "Planning boundary update (retain the prior objective and pending plan from this session).\n" +
         foundationContext + progress + draftUpdate +
-        (previous.feedbackFingerprint !== feedbackFingerprint ? (lastValidation + editorial || "\nPrevious validation and Editorial feedback cleared.") : "") +
-        formatAuthorContext(state.authorResponses.slice(previous.authorResponseCount));
+        (acceptedNotice || (previous.feedbackFingerprint !== feedbackFingerprint ? (lastValidation + editorial || "\nPrevious validation and Editorial feedback cleared.") : "")) +
+        formatAuthorContext(newAuthorResponses);
     } else {
       prompt = action + `Objective: ${state.objective}\nMode: ${state.mode}\n` + foundationContext +
-        `Plan: ${JSON.stringify(state.plan)}${stagedContext}${lastValidation}${editorial}${formatAuthorContext(state.authorResponses)}`;
+        `Plan: ${JSON.stringify(state.plan)}${stagedContext}${acceptedNotice}${lastValidation}${editorial}${formatAuthorContext(state.authorResponses)}`;
     }
     const completed = await runPi(state, context, {
       role: "planner", sessionId: plannerSessionId, skills,
@@ -153,7 +254,7 @@ export function createTurnNodes(
         ...leadTools((decision) => { decisions.push(decision); }, Boolean(state.draftSha)),
       ],
       prompt: prompt + steeringContext +
-        `\nReadiness: ${readiness.output}\nOnce a Creative Direction exists, for pacing, duration or content footprint, call noveltea_narrative metrics --summary (or full metrics when route details are needed).`,
+        `\nReadiness: ${formatPlannerReadiness(readiness)}\nOnce a Creative Direction exists, for pacing, duration or content footprint, call noveltea_narrative metrics --summary (or full metrics when route details are needed).`,
     });
     if (!completed) return;
     const decision = decisions[0];
@@ -308,7 +409,7 @@ export function createTurnNodes(
           cancel?.throwIfAborted();
           approvedDraftSha = await stageApprovedFoundation({
             worktree,
-            workspace: (await piWorkspace(state, "validation")).workspace,
+            workspace: (await piWorkspace(state, "author")).workspace,
             commitSha: state.commitSha,
             threadId: state.threadId,
             prompt,
@@ -436,7 +537,7 @@ export function createTurnNodes(
   async function mergeAndValidate(state: TurnState, context: NodeContext) {
     const unit = state.activeUnits[0];
     if (!state.draftSha || !unit) throw new Error("No staged draft to validate.");
-    await openReconciledWorktree(state, state.draftSha, context);
+    const { worktree } = await openReconciledWorktree(state, state.draftSha, context);
     const { workspace } = await piWorkspace(state, "validation");
     const milestoneArgs = unit.milestone
       ? ["--stage", unit.milestone.stage, "--milestone", unit.milestone.id]
@@ -491,6 +592,32 @@ export function createTurnNodes(
         direction: foundation.direction,
         decisions: [...foundation.decisions],
       });
+    }
+    if (!state.storyHasFoundation && !state.requireFoundationApproval &&
+      state.approvedFoundationDraftSha !== state.draftSha) {
+      const foundation = await inspectFoundationRecord(workspace);
+      if (foundation.status !== "approved") {
+        const approvedStep = `${unit.draftStep}-approved`;
+        const approvedRef = draftRef(state, approvedStep);
+        const approvedDraftSha = await stageApprovedFoundation({
+          worktree,
+          workspace: (await piWorkspace(state, "author")).workspace,
+          commitSha: state.commitSha,
+          threadId: state.threadId,
+          prompt: { foundationPath: foundation.path, decisions: [...foundation.decisions] },
+          acceptedDecisionIds: [],
+          approvedRef,
+          commitMessage: unitCommitMessage(unit),
+        });
+        await emitSnapshot(state, worktree, "draft_snapshotted", approvedDraftSha);
+        return {
+          validationFeedback,
+          draftSha: approvedDraftSha,
+          approvedFoundationDraftSha: approvedDraftSha,
+          draftRefs: [...new Set([...state.draftRefs, approvedRef])],
+          activeUnits: [{ ...unit, draftStep: approvedStep }],
+        };
+      }
     }
     return { validationFeedback };
   }
