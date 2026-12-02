@@ -1,9 +1,9 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { Command, Send, type LangGraphRunnableConfig } from "@langchain/langgraph";
 import { formatAuthorContext } from "./author-prompt.js";
 import { createSubmitReviewTool, FINAL_REVIEW_LENSES, type ReviewFeedback, type ReviewLens } from "./editorial-review.js";
 import { readDraftValidation, type ValidationFeedback } from "./draft-validation.js";
-import { buildRoleSystemAddendum } from "./pi-methodology.js";
+import { buildRoleMethodology } from "./pi-methodology.js";
 import { openThreadWorktree } from "./thread-worktree.js";
 import { createPiWorkspaceTools } from "./pi-tools.js";
 import { exhaustedLimit, remainingBudget, type BudgetLimit, type TurnBudget } from "./turn-budget.js";
@@ -42,8 +42,8 @@ export function createReviewNode({
     const reviews: ReviewFeedback[] = [];
     const key = lens ?? "unit";
     const skills = [inventory.get("nt-catalog"), inventory.get("nt-narrative-review")];
-    const systemAddendum = await buildRoleSystemAddendum("reviewer", skills);
-    const skillFingerprint = createHash("sha256").update(systemAddendum).digest("hex");
+    const methodology = await buildRoleMethodology("reviewer", skills);
+    const skillFingerprint = methodology.fullFingerprint;
     const previous = state.reviewerSessionIds?.[key];
     const session: ReviewerSession = previous?.skillFingerprint === skillFingerprint
       ? previous : { sessionId: `reviewer-${key}-${randomUUID()}`, lastReviewedSha: null, skillFingerprint };
@@ -91,7 +91,7 @@ export function createReviewNode({
       : fullPrompt;
     const completed = await runPi(state, context, {
       role: "reviewer", sessionId: session.sessionId,
-      skills, systemAddendum,
+      skills, methodology,
       tools: [
         ...createPiWorkspaceTools(workspace, {
           profile: "read-only", gitDiffRange: { baseSha, targetSha, incrementalBaseSha },

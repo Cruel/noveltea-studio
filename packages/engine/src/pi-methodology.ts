@@ -1,16 +1,45 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { relative, sep } from "node:path";
 import type { PiRole } from "./pi-runtime.js";
-import type { InstalledSkill } from "./skills.js";
+import type { InstalledSkill, NovelTeaSkillName } from "./skills.js";
 
-export async function buildRoleSystemAddendum(
-  role: PiRole,
-  skills: readonly InstalledSkill[],
-): Promise<string> {
+/** Constant virtual workspace root placed in the Pi `<cwd>` section so host/Thread paths never enter prompts. */
+export const VIRTUAL_STORY_CWD = "/story";
+
+/** Minimum stable role-core skills placed in the immutable primed prefix before any specialist skills. */
+export const ROLE_CORE_SKILLS: Readonly<Record<PiRole, readonly NovelTeaSkillName[]>> = {
+  planner: ["nt-catalog", "nt-story-orchestrate"],
+  author: ["nt-catalog"],
+  reviewer: ["nt-catalog", "nt-narrative-review"],
+};
+
+export interface RoleMethodologyTemplate {
+  readonly role: PiRole;
+  /** Immutable NovelTea system prompt + role contract + stable role-core methodology. */
+  readonly primedPrefix: string;
+  /** Optional deterministic suffix holding task-selected specialist skills not in the role core. */
+  readonly specialistSuffix: string;
+  /** Full combined methodology text (primedPrefix followed by specialistSuffix when present). */
+  readonly fullPrompt: string;
+  /** SHA-256 fingerprint of the immutable primed prefix and virtual cwd (for provider cache identity). */
+  readonly primedFingerprint: string;
+  /** SHA-256 fingerprint of the full prompt including specialist skills (for local session invalidation). */
+  readonly fullFingerprint: string;
+  readonly coreSkills: readonly NovelTeaSkillName[];
+  readonly specialistSkills: readonly NovelTeaSkillName[];
+}
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+function baseRoleLines(role: PiRole): string[] {
   const lines: string[] = [
-    "You are operating inside NovelTea Studio's confined authoring workspace.",
+    "You are a NovelTea Studio agent operating inside a confined Story authoring workspace rooted at /story.",
     "Use ONLY the provided typed workspace tools, noveltea_narrative, and control tools. There is no shell or bash tool.",
     "All Story paths are relative to /story (do not prefix paths with /story/ when calling file tools).",
+    "Be concise in your responses and cite exact Story file paths or record IDs when working with files.",
   ];
 
   if (role === "planner") {
@@ -36,21 +65,94 @@ export async function buildRoleSystemAddendum(
     );
   }
 
-  const selected = [...new Map(skills.map(skill => [skill.name, skill])).values()]
-    .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
-  if (selected.length > 0) {
-    lines.push("", "Task-selected skill methodology (already loaded; do not re-read the primary skill files).");
-    for (const skill of selected) {
-      lines.push("", `--- BEGIN ${skill.name} ---`, await readFile(skill.skillFile, "utf8"), `--- END ${skill.name} ---`);
-    }
-    lines.push("", "On-demand skill references (use the exact logical paths with read; relative references in a skill are relative to that skill):");
-    for (const skill of selected) {
-      for (const refPath of [...skill.referenceFiles].sort()) {
-        lines.push(`- skill://${skill.name}/${relative(skill.rootDir, refPath).split(sep).join("/")}`);
-      }
-    }
-  }
-
-  return lines.join("\n");
+  return lines;
 }
 
+async function renderSkillBlock(heading: string, skills: readonly InstalledSkill[]): Promise<string[]> {
+  if (skills.length === 0) return [];
+  const lines: string[] = [heading];
+  for (const skill of skills) {
+    lines.push("", `--- BEGIN ${skill.name} ---`, await readFile(skill.skillFile, "utf8"), `--- END ${skill.name} ---`);
+  }
+  const refs: string[] = [];
+  for (const skill of skills) {
+    for (const refPath of [...skill.referenceFiles].sort()) {
+      refs.push(`- skill://${skill.name}/${relative(skill.rootDir, refPath).split(sep).join("/")}`);
+    }
+  }
+  if (refs.length > 0) {
+    lines.push(
+      "",
+      "On-demand skill references (use the exact logical paths with read; relative references in a skill are relative to that skill):",
+      ...refs,
+    );
+  }
+  return lines;
+}
+
+export async function buildRoleMethodology(
+  role: PiRole,
+  skills: readonly InstalledSkill[],
+): Promise<RoleMethodologyTemplate> {
+  const uniqueByName = new Map(skills.map((skill) => [skill.name, skill]));
+  const coreOrder = ROLE_CORE_SKILLS[role];
+  const coreSet = new Set<NovelTeaSkillName>(coreOrder);
+
+  const coreSkills: InstalledSkill[] = [];
+  for (const name of coreOrder) {
+    const skill = uniqueByName.get(name);
+    if (skill) coreSkills.push(skill);
+  }
+
+  const specialistSkills = [...uniqueByName.values()]
+    .filter((skill) => !coreSet.has(skill.name))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+  const coreLines = await renderSkillBlock(
+    "Core role methodology (already loaded; do not re-read these primary skill files).",
+    coreSkills,
+  );
+  const primedPrefix = [
+    ...baseRoleLines(role),
+    ...(coreLines.length > 0 ? ["", ...coreLines] : []),
+  ].join("\n");
+
+  const specialistLines = await renderSkillBlock(
+    "Task-selected specialist methodology (already loaded; do not re-read these primary skill files).",
+    specialistSkills,
+  );
+  const specialistSuffix = specialistLines.join("\n");
+  const fullPrompt = specialistSuffix ? `${primedPrefix}\n\n${specialistSuffix}` : primedPrefix;
+
+  return {
+    role,
+    primedPrefix,
+    specialistSuffix,
+    fullPrompt,
+    primedFingerprint: sha256(`${VIRTUAL_STORY_CWD}\0${primedPrefix}`),
+    fullFingerprint: sha256(`${VIRTUAL_STORY_CWD}\0${fullPrompt}`),
+    coreSkills: coreSkills.map((skill) => skill.name),
+    specialistSkills: specialistSkills.map((skill) => skill.name),
+  };
+}
+
+export function methodologyFromOverride(role: PiRole, rawPrompt: string): RoleMethodologyTemplate {
+  const fingerprint = sha256(`${VIRTUAL_STORY_CWD}\0${rawPrompt}`);
+  return {
+    role,
+    primedPrefix: rawPrompt,
+    specialistSuffix: "",
+    fullPrompt: rawPrompt,
+    primedFingerprint: fingerprint,
+    fullFingerprint: fingerprint,
+    coreSkills: [],
+    specialistSkills: [],
+  };
+}
+
+export async function buildRoleSystemAddendum(
+  role: PiRole,
+  skills: readonly InstalledSkill[],
+): Promise<string> {
+  return (await buildRoleMethodology(role, skills)).fullPrompt;
+}

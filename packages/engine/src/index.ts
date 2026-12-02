@@ -70,6 +70,12 @@ export type {
 export type { DraftDiagnostic, MilestoneReadiness, ProtectedDecisionFinding, ValidationFeedback } from "./draft-validation.js";
 export { createMixedRoleConfigs, type PiRole, type PiRoleConfig, type PiRoleConfigs, type RoleScope, type RoleProfiles, type PiRunRequest, type PiRunResult, type PiRuntimeProvider } from "./pi-runtime.js";
 export {
+  buildRoleMethodology,
+  ROLE_CORE_SKILLS,
+  VIRTUAL_STORY_CWD,
+  type RoleMethodologyTemplate,
+} from "./pi-methodology.js";
+export {
   createPiRuntimeProvider,
   piSessionPathSegment,
   isOwnerPiAuth,

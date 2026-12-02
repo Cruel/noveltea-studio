@@ -9,7 +9,7 @@ import {
 import { readDraftValidation, type ValidationFeedback } from "./draft-validation.js";
 import { inspectFoundationRecord, inspectValidationSummary, stageApprovedFoundation } from "./foundation.js";
 import type { NovelteaNarrativeResult } from "./noveltea-narrative.js";
-import { buildRoleSystemAddendum } from "./pi-methodology.js";
+import { buildRoleMethodology } from "./pi-methodology.js";
 import { createPiWorkspaceTools } from "./pi-tools.js";
 import type { NovelTeaSkillName } from "./skills.js";
 import type { StudioGraphOptions } from "./story-engine.js";
@@ -196,8 +196,8 @@ export function createTurnNodes(
     const plannerSkills: NovelTeaSkillName[] = ["nt-catalog", "nt-story-orchestrate"];
     if (!storyHasFoundation) plannerSkills.push("nt-story-discovery");
     const skills = plannerSkills.sort().map(name => inventory.get(name));
-    const systemAddendum = await buildRoleSystemAddendum("planner", skills);
-    const fingerprint = createHash("sha256").update(systemAddendum).digest("hex");
+    const methodology = await buildRoleMethodology("planner", skills);
+    const fingerprint = methodology.fullFingerprint;
     const previous = state.plannerSessionId && state.plannerContext?.fingerprint === fingerprint
       ? state.plannerContext : null;
     if (state.plannerSessionId && !previous) context.plannerInvalidated = true;
@@ -247,8 +247,8 @@ export function createTurnNodes(
         `Plan: ${JSON.stringify(state.plan)}${stagedContext}${acceptedNotice}${lastValidation}${editorial}${formatAuthorContext(state.authorResponses)}`;
     }
     const completed = await runPi(state, context, {
-      role: "planner", sessionId: plannerSessionId, skills,
-      plannerBoundary: { id: boundaryId, previousId: previous?.boundaryId ?? null, systemAddendum },
+      role: "planner", sessionId: plannerSessionId, skills, methodology,
+      plannerBoundary: { id: boundaryId, previousId: previous?.boundaryId ?? null, systemAddendum: methodology.fullPrompt },
       tools: [
         ...createPiWorkspaceTools(workspace, { profile: "read-only" }),
         ...leadTools((decision) => { decisions.push(decision); }, Boolean(state.draftSha)),

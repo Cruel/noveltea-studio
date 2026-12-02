@@ -20,8 +20,9 @@ import {
   SettingsManager,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
+import { applyCodexSharedCachePolicy, type CodexCacheIdentityContext } from "./pi-codex-cache.js";
 import type { PiRunRequest, PiRunResult, PiRuntimeProvider } from "./pi-runtime.js";
-import { buildRoleSystemAddendum } from "./pi-methodology.js";
+import { buildRoleMethodology, methodologyFromOverride, VIRTUAL_STORY_CWD } from "./pi-methodology.js";
 import { exhaustedLimit, remainingBudget, type BudgetLimit, type TurnUsage } from "./turn-budget.js";
 
 export type PiThinkingLevel = ThinkingLevel | "off";
@@ -50,6 +51,14 @@ export interface PiRuntimeProviderOptions {
   readonly defaultThinking?: PiThinkingLevel;
   /** Enable Pi's built-in retries for transient transport/rate-limit errors. Defaults to `true`. */
   readonly retryEnabled?: boolean;
+  /**
+   * Codex prompt-cache identity policy for `openai-codex-responses` models.
+   * - `"shared"` (default): derives a deterministic provider cache key from owner/credential scope,
+   *   physical model, leading declared tool schema, primed methodology, and reasoning effort, and
+   *   uses stateless SSE transport so independent/concurrent sessions never share WebSocket continuation state.
+   * - `"session"`: retains Pi's default per-session UUID key and transport behavior (useful for A/B baselines).
+   */
+  readonly codexPromptCache?: "shared" | "session";
 }
 
 const DEFAULT_PROVIDER = "openai-codex";
@@ -217,6 +226,8 @@ function wrapModelRuntimeForRun(
   checkBeforeCall: () => { readonly allow: true } | { readonly allow: false; readonly limit?: BudgetLimit },
   onCallStarted: () => void,
   isolated: boolean,
+  codexCache: CodexCacheIdentityContext,
+  ambientScope: { readonly authSource: string; readonly baseUrl?: string },
 ): ModelRuntime {
   return new Proxy(base, {
     get(target, prop, receiver) {
@@ -236,7 +247,18 @@ function wrapModelRuntimeForRun(
             return stream;
           }
           onCallStarted();
-          if (!isolated) return target.streamSimple(model, context, streamOptions);
+          if (!isolated) {
+            const effectiveOptions = applyCodexSharedCachePolicy(
+              codexCache,
+              model,
+              context,
+              streamOptions,
+              "ambient",
+              ambientScope.authSource,
+              ambientScope.baseUrl ?? model.baseUrl,
+            );
+            return target.streamSimple(model, context, effectiveOptions);
+          }
           const stream = createAssistantMessageEventStream();
           void (async () => {
             try {
@@ -245,8 +267,21 @@ function wrapModelRuntimeForRun(
               if (String(model.api) === "pi-virtual") throw new Error("Resolve the owner model route before streaming.");
               const auth = await resolveOwnerAuth(target, model, streamOptions?.signal);
               const requestModel = auth.auth.baseUrl ? { ...model, baseUrl: auth.auth.baseUrl } : model;
-              const source = target.streamSimple(requestModel, context, { ...streamOptions, apiKey: auth.auth.apiKey,
-                headers: { ...streamOptions?.headers, ...auth.auth.headers }, env: auth.env });
+              const effectiveOptions = applyCodexSharedCachePolicy(
+                codexCache,
+                requestModel,
+                context,
+                streamOptions,
+                "isolated",
+                auth.source ?? "isolated",
+                requestModel.baseUrl,
+              );
+              const source = target.streamSimple(requestModel, context, {
+                ...effectiveOptions,
+                apiKey: auth.auth.apiKey,
+                headers: { ...effectiveOptions?.headers, ...auth.auth.headers },
+                env: auth.env,
+              });
               // Provider diagnostics and error bodies can echo request headers or
               // credential values. Never persist them in an isolated Pi session.
               const sanitize = (message: AssistantMessage): AssistantMessage => {
@@ -292,6 +327,7 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
   const defaultModel = options.defaultModel ?? DEFAULT_MODEL;
   const defaultThinking = options.defaultThinking ?? DEFAULT_THINKING;
   const retryEnabled = options.retryEnabled ?? true;
+  const codexSharedCache = (options.codexPromptCache ?? "shared") === "shared";
   const sessionsBaseDir = options.sessionsDir
     ? resolve(options.sessionsDir)
     : join(agentDir, "noveltea-studio-sessions");
@@ -340,6 +376,9 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
       if (isolated) await requireOwnerCredential(baseRuntime, provider);
       const model = await resolveUsableModel(baseRuntime, provider, modelId);
       if (isolated) await resolveOwnerAuth(baseRuntime, model, request.signal);
+      const ambientAuth = isolated
+        ? undefined
+        : await baseRuntime.getAuth?.(model, { signal: request.signal }).catch(() => undefined);
       const thinkingLevel = request.roleConfig.thinking ?? defaultThinking;
 
       const threadSessionDir = join(
@@ -349,9 +388,14 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
       );
       await mkdir(threadSessionDir, { recursive: true });
 
-      const systemAddendum = request.plannerBoundary?.systemAddendum ?? request.systemAddendum
-        ?? await buildRoleSystemAddendum(request.role, request.skills);
-      const fingerprint = createHash("sha256").update(systemAddendum).digest("hex");
+      const rawOverride = request.plannerBoundary?.systemAddendum ?? request.systemAddendum;
+      const methodology =
+        request.methodology && (rawOverride === undefined || rawOverride === request.methodology.fullPrompt)
+          ? request.methodology
+          : rawOverride !== undefined
+            ? methodologyFromOverride(request.role, rawOverride)
+            : await buildRoleMethodology(request.role, request.skills);
+      const fingerprint = methodology.fullFingerprint;
       const fingerprintType = "noveltea-skill-fingerprint";
       const logicalSessionDir = join(threadSessionDir, piSessionPathSegment(request.sessionId));
       await mkdir(logicalSessionDir, { recursive: true });
@@ -419,6 +463,10 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
         return { allow: true };
       };
 
+      const credentialScopeTag = isolated
+        ? "isolated-vault"
+        : `agent-dir:${resolve(agentDir)}${options.modelRuntime ? ":injected" : ""}`;
+
       const wrappedRuntime = wrapModelRuntimeForRun(
         baseRuntime,
         checkBudgetBeforeCall,
@@ -426,7 +474,28 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
           callsStarted++;
         },
         isolated,
+        {
+          enabled: codexSharedCache,
+          retryEnabled,
+          ownerId: request.ownerId,
+          credentialScopeTag,
+          localSessionId: sessionManager.getSessionId(),
+          primedMethodologyFingerprint: methodology.primedFingerprint,
+          fallbackTools: request.tools,
+        },
+        {
+          authSource: ambientAuth?.source ?? "ambient",
+          baseUrl: ambientAuth?.auth?.baseUrl,
+        },
       );
+
+      // Pin the prompt's `<cwd>` section to the constant virtual `/story` root so host
+      // filesystem paths and Thread IDs never enter the provider system prompt prefix.
+      const promptNormalizationExtension: ExtensionFactory = (pi) => {
+        pi.on("before_agent_start", (event) => {
+          event.systemPromptOptions.cwd = VIRTUAL_STORY_CWD;
+        });
+      };
 
       const guardExtension: ExtensionFactory = (pi) => {
         pi.on("tool_call", () => {
@@ -452,15 +521,15 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
         settingsManager,
         noExtensions: true,
         disabledBuiltinExtensions: ["mcp"],
-        extensionFactories: [...request.extensions, guardExtension],
+        extensionFactories: [promptNormalizationExtension, ...request.extensions, guardExtension],
         noSkills: true,
         skillsOverride: () => ({ skills: [], diagnostics: [] }),
         noPromptTemplates: true,
         noThemes: true,
         noContextFiles: true,
         agentsFilesOverride: () => ({ agentsFiles: [] }),
-        systemPromptOverride: () => undefined,
-        appendSystemPromptOverride: () => [systemAddendum],
+        systemPromptOverride: () => methodology.primedPrefix,
+        appendSystemPromptOverride: () => (methodology.specialistSuffix ? [methodology.specialistSuffix] : []),
       });
       await loader.reload();
 

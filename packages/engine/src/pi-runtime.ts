@@ -1,5 +1,6 @@
 import type { ThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionFactory, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { RoleMethodologyTemplate } from "./pi-methodology.js";
 import type { InstalledSkill } from "./skills.js";
 import type { BudgetLimit, TurnBudget } from "./turn-budget.js";
 
@@ -43,6 +44,8 @@ export interface PiRunRequest {
   };
   /** Host-preloaded immutable methodology, matching the reviewer's checkpoint fingerprint. */
   readonly systemAddendum?: string;
+  /** Structured immutable role methodology template (primed prefix + optional specialist suffix). */
+  readonly methodology?: RoleMethodologyTemplate;
   /** Full context when a requested warm transcript is missing or invalidated. */
   readonly fullPromptFallback?: string;
   readonly skills: readonly InstalledSkill[];
