@@ -1,4 +1,4 @@
-import { Check, ChevronRight, Circle, LoaderCircle, TriangleAlert } from 'lucide-react'
+import { Check, CheckCircle2, ChevronRight, Circle, LoaderCircle, TriangleAlert } from 'lucide-react'
 import type { InspectorSelection, TraceHighlight } from '../lib/story-inspector'
 import type { StagedDiff } from './author-prompt-card'
 import type { TraceStep, TurnTrace } from '../lib/turn-trace'
@@ -20,10 +20,11 @@ export function ThreadTrace({ trace, active = false, children, threadId, onHighl
   function highlight(step: TraceStep, pin: boolean) {
     if (threadId) onHighlight?.({ threadId, paths: step.paths ?? [], milestoneId: step.milestoneId, pinned: pin })
   }
-  return <section className="min-w-0 rounded-lg bg-muted/40 p-3" aria-label={active ? 'Active Trace' : 'Settled Trace'}>
+  const completed = !active && trace.status === 'completed'
+  return <section className={"min-w-0 rounded-lg p-3 " + (completed ? 'bg-verified-bg/35' : 'bg-muted/40')} aria-label={active ? 'Active Trace' : 'Settled Trace'}>
     <TraceCollapsible defaultOpen={active}>
       <TraceCollapsibleTrigger className="w-full items-center font-medium"><ChevronRight className="size-4 shrink-0" />
-        <span>{active ? 'Turn running' : 'Turn ' + trace.status}</span><Badge variant="outline">{trace.steps.length} steps</Badge>{trace.incompleteAfterCrash && <Badge variant="outline">Incomplete after crash</Badge>}
+        <span className={completed ? 'flex items-center gap-1.5 text-verified' : undefined}>{completed && <CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />}{active ? 'Turn running' : 'Turn ' + trace.status}</span><Badge variant="outline">{trace.steps.length} steps</Badge>{trace.incompleteAfterCrash && <Badge variant="outline">Incomplete after crash</Badge>}
       </TraceCollapsibleTrigger>
       <TraceCollapsibleContent className="pt-2">
         {trace.incompleteAfterCrash && <p role="status" className="text-sm text-muted-foreground">In-memory steps prior to the worker crash were not recorded. Showing durable Checkpoint facts only.</p>}

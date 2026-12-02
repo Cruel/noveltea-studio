@@ -188,6 +188,29 @@ test('Thread chat renders durable messages and reconnect activity without duplic
 })
 
 
+test('a completed Turn has a visible outcome and the composer announces readiness without expanding the Trace', () => {
+  const commitSha = 'b'.repeat(40)
+  const settledInspection = { ...view.inspection!, status: 'completed' as const, commitSha, activeNodes: [] }
+  const trace = settleTrace(newTrace('finished', 'resume'), settledInspection)
+  const summary = { ...view.messages[0]!, id: 'finished', kind: 'turn_summary' as const,
+    body: 'Turn completed', commitSha, payloadJson: JSON.stringify({ status: 'completed', trace, committedUnits: 3 }) }
+  const settled = { ...view, busy: false, inspection: settledInspection, messages: [...view.messages, summary] }
+  const render = (current: ThreadView, readOnly = false) => new JSDOM(renderToStaticMarkup(<ThreadChatView view={current} mode="collaborative"
+    setMode={noop} prompt="" setPrompt={noop} submit={noop} pending={false} connection="Live" control={noop} openDiff={noop} readOnly={readOnly} />)).window.document
+  const doc = render(settled)
+  const outcome = doc.querySelector('[aria-label="Settled Trace"]')!
+  assert.equal(outcome.querySelector('[aria-expanded]')?.getAttribute('aria-expanded'), 'false')
+  assert.match(outcome.textContent!, /Requested work finished/)
+  assert.match(outcome.textContent!, /3 Work units committed/)
+  assert.match(outcome.textContent!, /Review commit/)
+  assert.match(doc.querySelector('form [role="status"][data-turn-ready]')?.textContent ?? '', /Ready for your next request/)
+  assert.equal(render({ ...settled, busy: true, inspection: view.inspection }).querySelector('[data-turn-ready]'), null)
+  assert.equal(render({ ...settled, inspection: { ...settledInspection, status: 'interrupted' } }).querySelector('[data-turn-ready]'), null)
+  assert.equal(render(settled, true).querySelector('[data-turn-ready]'), null)
+  const legacy = render({ ...settled, messages: [{ ...summary, payloadJson: JSON.stringify({ status: 'completed' }) }] })
+  assert.match(legacy.querySelector('.transcript')?.textContent ?? '', /Requested work finished/)
+})
+
 test('Trace hover is passive, keyboard pinning is exclusive, and navigation preserves full SHAs and approval binding', async () => {
   const { render, cleanup, screen, within } = await import('@testing-library/react')
   const { default: userEvent } = await import('@testing-library/user-event')

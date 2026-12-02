@@ -230,6 +230,7 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     const firstTrace = readTrace(view.messages[2]!.payloadJson)
     assert.equal(firstTrace?.id, mid.view.activeTrace?.id)
     assert.equal(firstTrace?.status, 'completed')
+    assert.equal(JSON.parse(view.messages[2]!.payloadJson!).committedUnits, 2)
     assert.equal(firstTrace?.usage.tokens, 35)
     assert.ok(firstTrace?.steps.some(step => step.kind === 'checkpoint'))
     assert.equal(view.messages[2]?.commitSha, git(thread.worktreePath, 'rev-parse', 'HEAD'))

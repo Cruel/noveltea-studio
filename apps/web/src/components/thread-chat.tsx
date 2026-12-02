@@ -1,7 +1,7 @@
 import { PanelSkeleton } from './ui/panel-skeleton'
 import { useEffect, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertCircle, Info, MessageSquare } from 'lucide-react'
+import { AlertCircle, CheckCircle2, Info, MessageSquare } from 'lucide-react'
 import type { ThreadView, CreativeMode } from '../lib/turn-service'
 import { getThreadView, postTurn, postResume } from '../lib/turn-client'
 import { applyTraceProgress, reconcileThreadFetch, subscribeThreadEvents, threadEventRefreshesView, type ConnectionState } from '../lib/thread-events'
@@ -40,6 +40,25 @@ function TurnNotice({ body, payloadJson }: { body: string; payloadJson: string |
       <pre className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/60 p-2 font-mono text-xs text-foreground">{body}</pre>
     </details>}
   </Alert>
+}
+
+function completedSummary(message: ThreadView['messages'][number]) {
+  if (message.kind !== 'turn_summary') return false
+  try {
+    const status = JSON.parse(message.payloadJson ?? '{}')?.status
+    if (typeof status === 'string') return status === 'completed'
+  } catch { /* Historical summary without structured payload. */ }
+  return /^Turn completed(?: · [a-f0-9]+)?$/.test(message.body)
+}
+
+function CompletionSummary({ message }: { message: ThreadView['messages'][number] }) {
+  let committedUnits: unknown
+  try { committedUnits = JSON.parse(message.payloadJson ?? '{}')?.committedUnits } catch { /* Legacy summary */ }
+  return <div className="mt-2 text-sm leading-relaxed">
+    <p>Requested work finished.</p>
+    <p className="text-xs text-muted-foreground">{typeof committedUnits === 'number' && Number.isSafeInteger(committedUnits) && committedUnits > 0
+      ? `${committedUnits} Work unit${committedUnits === 1 ? '' : 's'} committed. ` : ''}{message.commitSha ? 'Checkpoint saved to this Thread.' : 'Turn complete.'}</p>
+  </div>
 }
 
 function MessageSummary({ message }: { message: ThreadView['messages'][number] }) {
@@ -108,10 +127,21 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
     <div className="transcript" aria-live="polite">
       {view?.messages.map(message => {
         const historical = historicalTraces.get(message.id)
-        return historical ? <ThreadTrace key={message.id} trace={historical} approval={approval} pin={pin} onPinChange={setPin} {...navigation}>
+        const completed = historical ? historical.status === 'completed' : completedSummary(message)
+        const actions = <>
+          {completed && <CompletionSummary message={message} />}
           <MessageSummary message={message} />
           {message.commitSha && openDiff && <Button variant="ghost" size="sm" onClick={() => openDiff(message.commitSha!)}>Review commit</Button>}
-        </ThreadTrace> : <article key={message.id}>{message.kind === 'system_notice' ? <TurnNotice body={message.body} payloadJson={message.payloadJson} /> : <><small className="muted">{nodeLabel(message.kind)}</small><p>{message.body}</p></>}<MessageSummary message={message} />{message.commitSha && openDiff && <Button variant="ghost" size="sm" onClick={() => openDiff(message.commitSha!)}>Review commit</Button>}</article>
+        </>
+        if (historical) return <ThreadTrace key={message.id} trace={historical} approval={approval} pin={pin} onPinChange={setPin} {...navigation}>{actions}</ThreadTrace>
+        if (completed) return <article key={message.id} className="min-w-0 rounded-lg bg-verified-bg/35 p-3">
+          <div className="flex items-center gap-2 font-medium text-verified"><CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />Turn completed</div>
+          {actions}
+        </article>
+        return <article key={message.id}>
+          {message.kind === 'system_notice' ? <TurnNotice body={message.body} payloadJson={message.payloadJson} /> : <><small className="muted">{nodeLabel(message.kind)}</small><p>{message.body}</p></>}
+          {actions}
+        </article>
       })}
       {view && !view.messages.length && !trace && <div className="empty"><MessageSquare size={26} /><strong>Your conversation starts here</strong>
         <p>Describe the Story you want to develop or a change to make.</p></div>}
@@ -124,6 +154,7 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
     </div>
     {error && <TurnNotice body={error} payloadJson='{"severity":"error"}' />}
     {!readOnly && <form className="composer" onSubmit={onSubmit}>
+      {!active && !pending && !error && inspection?.status === 'completed' && <div role="status" data-turn-ready="" className="flex items-center gap-1.5 text-xs font-medium text-verified"><CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />Ready for your next request</div>}
       <Textarea aria-label={active ? 'Steering' : 'Author prompt'} value={prompt} onChange={e => setPrompt(e.target.value)}
         onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) { e.preventDefault(); send() } }}
         placeholder={active ? 'Steer remaining work…' : 'Describe what to develop…'} disabled={!canCompose || pending} maxLength={100_000}

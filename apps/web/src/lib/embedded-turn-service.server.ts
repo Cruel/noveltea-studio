@@ -141,7 +141,9 @@ export class EmbeddedTurnService implements TurnService {
     await this.store.appendSummary(key.ownerId, {
       id: summaryId, threadId: key.threadId, kind: 'turn_summary',
       body: 'Turn ' + status + (status === 'completed' ? ' · ' + commitSha.slice(0, 8) : ''),
-      payloadJson: JSON.stringify({ status, usage, rescueRef: inspection.rescueRef, ...(trace ? { trace } : {}) }), commitSha,
+      payloadJson: JSON.stringify({ status, usage, rescueRef: inspection.rescueRef,
+        ...(status === 'completed' ? { committedUnits: inspection.plan.filter(unit => unit.status === 'committed').length } : {}),
+        ...(trace ? { trace } : {}) }), commitSha,
     })
     if (active && this.traces.get(id) === active) this.traces.delete(id)
   }
