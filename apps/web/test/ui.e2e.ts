@@ -404,6 +404,11 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await page.getByRole('button', { name: 'Send', exact: true }).click()
     await page.getByText('Work unit: Fix typo', { exact: true }).waitFor()
     await writing
+    if (!mobile) {
+      const sidebar = page.getByRole('complementary', { name: 'Stories and Threads' })
+      await sidebar.getByRole('link', { name: story.title, exact: true }).locator('[data-activity-status="active"]').waitFor()
+      await sidebar.getByRole('link', { name: thread.title, exact: true }).locator('[data-activity-status="active"]').waitFor()
+    }
     await page.reload()
     await page.getByText('Live', { exact: true }).waitFor()
     await page.getByText('Work unit: Fix typo', { exact: true }).waitFor()
@@ -654,14 +659,39 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     const managed = (await store.listStories(user.id)).find(item => item.title === 'Foundation Story')!
     const [main] = await store.listThreads(user.id, managed.id)
     const managedKey = { ownerId: user.id, threadId: main!.id }
+    let releaseDiscovery!: () => void
+    const discoveryGate = new Promise<void>(resolve => { releaseDiscovery = resolve })
+    t.after(releaseDiscovery)
     steps.push(
-      request => tool(request, 'ask_author', { questions: [{ id: 'setting', prompt: 'Where?', options: [], allowFreeText: true, allowDelegation: true }] }),
+      async request => { await discoveryGate; await tool(request, 'ask_author', { questions: [{ id: 'setting', prompt: 'Where?', options: [], allowFreeText: true, allowDelegation: true }] }) },
       dispatch('Draft Creative Direction', 'standard', 'nt-story-discovery'),
       request => tool(request, 'write', { path: 'creative-direction/harbor.md', content: foundation }),
       pass, finish,
     )
     await send('Develop the harbor Story')
+    try {
+      if (!mobile) {
+        const sidebar = page.getByRole('complementary', { name: 'Stories and Threads' })
+        const runningStory = sidebar.getByRole('link', { name: managed.title, exact: true })
+        await runningStory.locator('[data-activity-status="active"]').waitFor()
+        const streamCount = requests.filter(path => path === '/api/dashboard/stream').length
+        await navigation(story.title)
+        await page.locator('.chat-header').getByText(story.title, { exact: true }).waitFor()
+        // The active Story must remain visible from another Story's workspace.
+        await runningStory.locator('[data-activity-status="active"]').waitFor()
+        assert.equal(await sidebar.getByRole('link', { name: thread.title, exact: true }).locator('[data-activity-status]').count(), 0)
+        await navigation(managed.title)
+        await page.locator('.chat-header').getByText(managed.title, { exact: true }).waitFor()
+        await sidebar.getByRole('link', { name: main!.title, exact: true }).locator('[data-activity-status="active"]').waitFor()
+        assert.equal(requests.filter(path => path === '/api/dashboard/stream').length, streamCount, 'Story navigation must reuse the owner stream')
+      }
+    } finally { releaseDiscovery() }
     await author.getByText('Question set', { exact: true }).waitFor()
+    if (!mobile) {
+      const sidebar = page.getByRole('complementary', { name: 'Stories and Threads' })
+      await sidebar.getByRole('link', { name: managed.title, exact: true }).locator('[data-activity-status="paused"]').waitFor()
+      await sidebar.getByRole('link', { name: main!.title, exact: true }).locator('[data-activity-status="paused"]').waitFor()
+    }
     const dashboard = await page.context().newPage()
     try {
       await dashboard.goto(base)

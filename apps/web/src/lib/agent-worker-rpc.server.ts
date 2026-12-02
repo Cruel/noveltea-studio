@@ -131,8 +131,8 @@ export function createAgentWorkerServer(services: WorkerServices, token: string,
         const [id] = z.tuple([thread]).parse(args)
         await send(await threadEventResponse(services.turns, key(ownerId, id), abort.signal))
       } else if (name === 'dashboardEvents') {
-        z.tuple([]).parse(args)
-        await send(services.turns.dashboardEvents(ownerId, abort.signal))
+        const [allowLocal] = z.tuple([z.boolean()]).parse(args)
+        await send(services.turns.dashboardEvents(ownerId, abort.signal, allowLocal))
       } else if (name === 'piCredentials') {
         const [method, body] = z.tuple([z.enum(['GET', 'POST']), z.string().max(16384).nullable()]).parse(args)
         await send(await piCredentialsResponse(services.vault, ownerId, new Request('http://worker/credentials', {

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowRight, BookOpen, Clock, GitBranch, Plus } from 'lucide-react'
@@ -9,6 +9,7 @@ import { PanelSkeleton } from './ui/panel-skeleton'
 import { NewStoryForm, sourceLabels, type StorySource } from './remote-repository-browser'
 import { repositoryName } from './repository-catalog'
 import { GitProviderIcon } from './git-provider-icon'
+import { useOwnerActivity } from './owner-activity'
 
 type Dashboard = Awaited<ReturnType<typeof getDashboard>>
 type Thread = Dashboard['recent'][number]
@@ -133,7 +134,7 @@ export function StudioDashboard() {
   const navigate = useNavigate()
   const query = useQuery({ queryKey: dashboardKey, queryFn: ({ signal }) => getDashboard({ signal }), staleTime: 0 })
   const [creating, setCreating] = useState(false)
-  const [connected, setConnected] = useState(false)
+  const connected = useOwnerActivity().connection === 'live'
   const repositories = useQuery({ queryKey: ['repository-catalog'], queryFn: () => getRepositoryCatalog(), enabled: creating, staleTime: 0 })
   const create = useMutation({
     mutationFn: async (data: Parameters<typeof createStory>[0]['data']) => {
@@ -148,19 +149,6 @@ export function StudioDashboard() {
       await navigate({ to: '/stories/$storyId', params: { storyId: story.id } })
     },
   })
-  // Subscribe after the first successful read; ready/reconnect closes the
-  // snapshot-to-subscription gap. Only invalidations are streamed, not content.
-  const hasData = !!query.data
-  useEffect(() => {
-    if (!hasData) return
-    const source = new EventSource('/api/dashboard/stream')
-    const refresh = () => void client.invalidateQueries({ queryKey: dashboardKey })
-    const ready = () => { setConnected(true); refresh() }
-    source.addEventListener('ready', ready)
-    source.addEventListener('changed', refresh)
-    source.onerror = () => setConnected(false)
-    return () => source.close()
-  }, [client, hasData])
   return <main aria-label="Dashboard" className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
     <div className="mx-auto grid w-full max-w-5xl content-start gap-6">
       <header className="flex flex-wrap items-center justify-between gap-3">

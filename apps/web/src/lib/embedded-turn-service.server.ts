@@ -12,6 +12,7 @@ import { summarizeAuthorResponse } from './author-response-summary'
 import { StudioClientError } from './session.server'
 import { newTrace, projectTrace, settleTrace, interruptedTrace, readTrace, type TurnTrace } from './turn-trace'
 import { dashboardEventResponse } from './dashboard-http.server'
+import type { ThreadActivity } from './thread-activity'
 import type { ForkRequest, ResumeRequest, ServiceEvent, StartRequest, TurnService } from './turn-service'
 
 const keyOf = (key: ThreadKey) => JSON.stringify([key.ownerId, key.threadId])
@@ -26,9 +27,10 @@ export class EmbeddedTurnService implements TurnService {
   private readonly versions = new Map<string, number>()
   private readonly epoch = randomUUID()
   private readonly running = new Set<string>()
+  private readonly executing = new Map<string, ThreadKey>()
   private readonly lifecycle = new Set<string>()
   private readonly listeners = new Map<string, Set<(event: ServiceEvent) => void>>()
-  private readonly dashboardListeners = new Map<string, Set<() => void>>()
+  private readonly dashboardListeners = new Map<string, Set<(threadId?: string) => void>>()
 
   constructor(private readonly store: StudioStore, private readonly repos: StoryRepoManager,
     private readonly settingsService: Pick<SettingsService, 'resolve'>,
@@ -59,19 +61,19 @@ export class EmbeddedTurnService implements TurnService {
     const sequence = (this.versions.get(id) ?? 0) + 1
     this.versions.set(id, sequence)
     event = { ...event, activeTrace: this.traces.get(id) ?? null, traceVersion: { epoch: this.epoch, sequence } }
-    if (['turn_started', 'thread_changed', 'author_prompt_ready', 'turn_settled'].includes(event.type)) this.dashboardChanged(event.ownerId)
+    if (['turn_started', 'thread_changed', 'author_prompt_ready', 'turn_settled'].includes(event.type)) this.dashboardChanged(event.ownerId, event.threadId)
     for (const listener of this.listeners.get(id) ?? []) {
       try { listener(event) } catch { /* Disconnecting clients never interrupt a Turn. */ }
     }
   }
 
-  private dashboardChanged(ownerId: string) {
+  private dashboardChanged(ownerId: string, threadId?: string) {
     for (const listener of this.dashboardListeners.get(ownerId) ?? []) {
-      try { listener() } catch { /* A disconnected Dashboard never interrupts a Turn. */ }
+      try { listener(threadId) } catch { /* A disconnected Dashboard never interrupts a Turn. */ }
     }
   }
 
-  subscribeDashboard(ownerId: string, listener: () => void) {
+  subscribeDashboard(ownerId: string, listener: (threadId?: string) => void) {
     const listeners = this.dashboardListeners.get(ownerId) ?? new Set()
     listeners.add(listener)
     this.dashboardListeners.set(ownerId, listeners)
@@ -81,8 +83,38 @@ export class EmbeddedTurnService implements TurnService {
     }
   }
 
-  dashboardEvents(ownerId: string, signal: AbortSignal) {
-    return dashboardEventResponse(listener => this.subscribeDashboard(ownerId, listener), signal)
+  private async readActivity(ownerId: string, thread: { id: string; storyId: string }): Promise<ThreadActivity | null> {
+    const key = { ownerId, threadId: thread.id }
+    const identity = { threadId: thread.id, storyId: thread.storyId }
+    if (this.executing.has(keyOf(key))) return { ...identity, status: 'active' }
+    try {
+      const view = await this.engine.inspectThreadStatus(key)
+      if (view?.status === 'active' || view?.status === 'paused' || view?.status === 'interrupted')
+        return { ...identity, status: view.status }
+      return null
+    } catch { return { ...identity, status: 'unavailable' } }
+  }
+
+  async activitySnapshot(ownerId: string, allowLocal: boolean): Promise<ThreadActivity[]> {
+    const executing = [...this.executing.values()].filter(key => key.ownerId === ownerId).map(key => key.threadId)
+    const candidates = await this.store.dashboard.activityCandidates(ownerId, allowLocal, executing)
+    const threads: ThreadActivity[] = []
+    for (let i = 0; i < candidates.length; i += 4) {
+      const batch = await Promise.all(candidates.slice(i, i + 4).map(thread => this.readActivity(ownerId, thread)))
+      threads.push(...batch.flatMap(thread => thread ? [thread] : []))
+    }
+    return threads
+  }
+
+  dashboardEvents(ownerId: string, signal: AbortSignal, allowLocal = false) {
+    return dashboardEventResponse({
+      subscribe: listener => this.subscribeDashboard(ownerId, listener),
+      snapshot: () => this.activitySnapshot(ownerId, allowLocal),
+      lookup: async threadId => {
+        const thread = await this.store.dashboard.activityThread(ownerId, allowLocal, threadId)
+        return thread ? this.readActivity(ownerId, thread) : null
+      },
+    }, signal)
   }
 
   async dashboard(ownerId: string, allowLocal: boolean) {
@@ -154,6 +186,7 @@ export class EmbeddedTurnService implements TurnService {
     this.running.add(id)
     try {
       const run = await prepare()
+      this.executing.set(id, key)
       // The service owns this invocation, not the lifetime of an HTTP request.
       void (async () => {
         try {
@@ -164,6 +197,7 @@ export class EmbeddedTurnService implements TurnService {
           try {
             await this.summarize(key, await this.engine.inspectThread({ ...key, historyLimit: 1 }))
           } finally {
+            this.executing.delete(id)
             this.running.delete(id)
             this.pendingUsage.delete(id)
             this.changed(key)
@@ -347,7 +381,7 @@ export class EmbeddedTurnService implements TurnService {
       this.running.delete(id)
       // A successfully deleted Thread has no durable view to refresh.
       if (!deletesThread || !succeeded) this.changed(key)
-      else { this.versions.delete(id); this.dashboardChanged(key.ownerId) }
+      else { this.versions.delete(id); this.dashboardChanged(key.ownerId, key.threadId) }
     }
   }
 
@@ -475,7 +509,7 @@ export class EmbeddedTurnService implements TurnService {
     await this.store.createThread(input.ownerId, { ...target, parentThreadId: source.id,
       baseSha: source.baseSha, publicationTargetBranch: source.publicationTargetBranch, publicationTargetState: source.publicationTargetState, forkedFromCheckpointId: result.sourceCheckpointId, forkedFromCommitSha: result.commitSha,
       defaultMode: source.defaultMode, roleOverridesJson: source.roleOverridesJson, budgetOverridesJson: source.budgetOverridesJson })
-    this.dashboardChanged(input.ownerId)
+    this.dashboardChanged(input.ownerId, target.id)
     return { threadId: target.id }
   }
 }

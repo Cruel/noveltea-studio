@@ -6,18 +6,22 @@ export const DASHBOARD_TURN_LIMIT = 40
 
 /** One indexed latest-message lookup per Thread inside SQL, not a transcript
  * fetch. All joins retain owner identity. Access is never activity. */
-function activeThreads(db: QueryExecutor<StudioDb>, ownerId: string, allowLocal: boolean) {
+function visibleThreads(db: QueryExecutor<StudioDb>, ownerId: string, allowLocal: boolean) {
   return db.selectFrom('threads as t')
     .innerJoin('stories as s', j => j.onRef('s.id', '=', 't.storyId').onRef('s.ownerId', '=', 't.ownerId'))
     .innerJoin('repositories as r', j => j.onRef('r.id', '=', 's.repositoryId').onRef('r.ownerId', '=', 's.ownerId'))
+    .where('t.ownerId', '=', ownerId)
+    .where('t.archivedAt', 'is', null).where('s.archivedAt', 'is', null).where('r.archivedAt', 'is', null)
+    .$if(!allowLocal, q => q.where('r.sourceKind', '!=', 'local'))
+}
+
+function activeThreads(db: QueryExecutor<StudioDb>, ownerId: string, allowLocal: boolean) {
+  return visibleThreads(db, ownerId, allowLocal)
     .leftJoin('threadMessages as m', j => j.onRef('m.ownerId', '=', 't.ownerId').onRef('m.threadId', '=', 't.id')
       .on(eb => eb('m.id', '=', eb.selectFrom('threadMessages as latest').select('latest.id')
         .whereRef('latest.ownerId', '=', 't.ownerId').whereRef('latest.threadId', '=', 't.id')
         .orderBy('latest.createdAt', 'desc').orderBy('latest.id', 'desc').limit(1))))
     .leftJoin('publications as p', j => j.onRef('p.ownerId', '=', 't.ownerId').onRef('p.threadId', '=', 't.id'))
-    .where('t.ownerId', '=', ownerId)
-    .where('t.archivedAt', 'is', null).where('s.archivedAt', 'is', null).where('r.archivedAt', 'is', null)
-    .$if(!allowLocal, q => q.where('r.sourceKind', '!=', 'local'))
     .select(['t.id', 't.storyId', 't.title', 's.title as storyTitle', 't.lastAccessedAt', 't.updatedAt', 't.createdAt',
       'm.kind as messageKind', 'm.createdAt as messageAt', 'p.updatedAt as publicationAt', 'p.phase as publicationPhase'])
     .select(eb => eb.case()
@@ -30,6 +34,24 @@ export type DashboardThread = Awaited<ReturnType<ReturnType<typeof activeThreads
 
 export class DashboardStore {
   constructor(private readonly db: QueryExecutor<StudioDb>) {}
+  /** Unbounded candidate IDs for one activity subscription, never dashboard's
+   * recency-limited presentation. Idle Threads without history are excluded. */
+  async activityCandidates(ownerId: string, allowLocal: boolean, executing: readonly string[]) {
+    // Use an indexed latest-message lookup; live invocations cover transitions
+    // whose terminal summary has not yet been superseded by a new message.
+    return activeThreads(this.db, ownerId, allowLocal).where(eb => eb.or([
+      ...(executing.length ? [eb('t.id', 'in', executing)] : []),
+      eb.and([eb('m.id', 'is', null), eb('t.forkedFromCheckpointId', 'is not', null)]),
+      eb.and([eb('m.id', 'is not', null), eb.or([
+        eb('m.kind', '!=', 'turn_summary'),
+        eb.and([eb('m.body', 'not like', 'Turn completed%'), eb('m.body', '!=', 'Turn cancelled')]),
+      ])]),
+    ])).clearSelect().select(['t.id', 't.storyId']).execute()
+  }
+  activityThread(ownerId: string, allowLocal: boolean, threadId: string) {
+    return visibleThreads(this.db, ownerId, allowLocal).where('t.id', '=', threadId)
+      .select(['t.id', 't.storyId']).executeTakeFirst()
+  }
   async read(ownerId: string, allowLocal: boolean) {
     const threads = activeThreads(this.db, ownerId, allowLocal)
     const [candidates, recent, activity, stories, repositories] = await Promise.all([

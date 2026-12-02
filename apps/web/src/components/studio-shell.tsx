@@ -8,8 +8,10 @@ import { workspaceReturnPath } from '../lib/workspace-path'
 import { createAuthClient } from 'better-auth/react'
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from './ui/dropdown-menu'
 
+import { OwnerActivity } from './owner-activity'
+
 const auth = createAuthClient()
-type Identity = { name: string; email: string; image?: string | null }
+type Identity = { id: string; name: string; email: string; image?: string | null }
 
 export function StudioShell({ user, authMode, children }: {
   user: Identity; authMode: 'local' | 'oauth'; children: ReactNode
@@ -68,6 +70,6 @@ export function StudioShell({ user, authMode, children }: {
       </DropdownMenu>
     </header>
     {error && <p role="alert" className="shrink-0 px-4 py-2 text-destructive">{error}</p>}
-    {children}
+    <OwnerActivity ownerId={user.id}>{children}</OwnerActivity>
   </div>
 }

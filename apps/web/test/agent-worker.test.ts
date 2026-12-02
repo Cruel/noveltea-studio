@@ -75,19 +75,36 @@ test('Worker authenticates requests, scopes every resource, forwards SSE without
   assert.deepEqual(aliceDashboard.stories.map(s => s.id), [story.id])
   assert.deepEqual(aliceDashboard.recent.map(t => t.id), [thread.id])
   assert.deepEqual((await worker.turns.dashboard('bob', false)).stories, [])
-  // Invalidation stream has no transcript or owner identity in its frames.
+  // Activity and Dashboard stream is owner-scoped and contains no transcript.
   const dashboardAbort = new AbortController()
   const otherAbort = new AbortController()
   const dashboardReader = (await worker.turns.dashboardEvents('alice', dashboardAbort.signal)).body!.getReader()
   const otherReader = (await worker.turns.dashboardEvents('bob', otherAbort.signal)).body!.getReader()
   try {
-    const decoder = new TextDecoder()
-    assert.match(decoder.decode((await dashboardReader.read()).value), /event: ready/)
-    assert.match(decoder.decode((await otherReader.read()).value), /event: ready/)
-    const otherNext = otherReader.read()
+    // HTTP may coalesce multiple SSE frames into a single transport chunk.
+    const frames = (reader: ReadableStreamDefaultReader<Uint8Array>) => {
+      const decoder = new TextDecoder()
+      let pending = ''
+      return async () => {
+        while (!pending.includes('\n\n')) {
+          const chunk = await reader.read()
+          assert.equal(chunk.done, false)
+          pending += decoder.decode(chunk.value, { stream: true })
+        }
+        const end = pending.indexOf('\n\n')
+        const frame = pending.slice(0, end)
+        pending = pending.slice(end + 2)
+        return frame
+      }
+    }
+    const next = frames(dashboardReader), nextOther = frames(otherReader)
+    assert.equal(await next(), 'event: ready\ndata: null')
+    assert.equal(await nextOther(), 'event: ready\ndata: null')
+    assert.equal(await next(), 'event: activity_snapshot\ndata: {"threads":[]}')
+    assert.equal(await nextOther(), 'event: activity_snapshot\ndata: {"threads":[]}')
+    const otherNext = nextOther().catch(() => 'closed')
     await turns.withIdleThread(key, async () => {})
-    const changed = decoder.decode((await dashboardReader.read()).value)
-    assert.match(changed, /^event: changed\ndata: null/)
+    assert.equal(await next(), 'event: changed\ndata: null')
     assert.equal(await Promise.race([otherNext.then(() => 'leaked'), delay(100).then(() => 'quiet')]), 'quiet')
   } finally {
     dashboardAbort.abort(); otherAbort.abort()

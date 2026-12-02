@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Link, useNavigate, useRouter } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Archive, FolderGit2, Folder, GitBranch, GitFork, MessageSquare, Pencil, Plus, Settings, Trash2 } from 'lucide-react'
@@ -20,6 +20,9 @@ import { IconButton } from './ui/icon-button'
 import { Dialog, DialogContent, DialogTitle } from './ui/dialog'
 import { DeleteThreadDialog } from './delete-thread-dialog'
 import { Skeleton } from './ui/skeleton'
+import { useOwnerActivity } from './owner-activity'
+import { storyActivity } from '../lib/thread-activity'
+import { ActivityIndicator, StoryActivityIndicators, activityLabels, storyActivityLabel } from './sidebar-activity'
 
 type Selection = NonNullable<Awaited<ReturnType<typeof resolveWorkspace>>>
 type Action = () => Promise<void | 'navigated'>
@@ -47,6 +50,8 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
     title: catalogThread?.title ?? selectedThread.title, defaultMode: catalogThread?.defaultMode ?? selectedThread.defaultMode }
   const stories = [...(data?.stories ?? []), ...(showArchives ? data?.archivedStories ?? [] : [])]
   const threads = [...(data?.threads ?? []), ...(showArchives || story?.effectivelyArchived ? data?.archivedThreads ?? [] : [])].filter(t => t.storyId === story?.id)
+  const activity = useOwnerActivity()
+  const storyStatuses = useMemo(() => storyActivity(activity.threads), [activity.threads])
   const archived = !!thread?.effectivelyArchived || !!story?.effectivelyArchived
   const goStory = (storyId: string) => navigate({ to: '/stories/$storyId', params: { storyId } })
   const goThread = (storyId: string, threadId: string) => navigate({ to: '/stories/$storyId/$threadId', params: { storyId, threadId } })
@@ -108,12 +113,28 @@ export function StudioWorkspace({ selection }: { selection?: Selection } = {}) {
   return <main className="workspace">
     <WorkspaceLayout inspectorRequest={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} sidebar={close => <>
           <div className="section-heading"><span>Stories</span><IconButton label={showArchives ? 'Hide archives' : 'Show archives'} aria-pressed={showArchives} onClick={() => setShowArchives(value => !value)}><Archive /></IconButton><IconButton label="New Story" disabled={busy} onClick={() => { close(); openForm('story') }}><Plus /></IconButton></div>
-          {stories.map(s => <Link to="/stories/$storyId" params={{ storyId: s.id }} preload={false} key={s.id} className="navigation no-underline" aria-description={s.sourceKind === 'managed' ? 'Studio-managed repository' : s.sourceKind === 'local' ? 'Connected local repository' : 'Connected ' + sourceLabels[s.sourceKind as StorySource] + ' repository'} aria-current={story?.id === s.id ? 'true' : undefined}
-            aria-disabled={busy || undefined} onClick={event => { if (busy) event.preventDefault(); else close() }}>{s.sourceKind !== 'managed' ? <FolderGit2 size={16} aria-hidden="true" /> : <Folder size={16} aria-hidden="true" />}<span>{s.title}{s.effectivelyArchived ? ' (Archived)' : ''}</span><small className="nav-badge" title={s.sourceKind === 'managed' ? 'Studio-managed repository' : s.sourceKind === 'local' ? 'Connected local repository' : 'Connected ' + sourceLabels[s.sourceKind as StorySource] + ' repository'} aria-hidden="true">{s.sourceKind === 'managed' ? 'Managed' : s.sourceKind === 'local' ? 'Local' : sourceLabels[s.sourceKind as StorySource]}</small></Link>)}
+          {activity.connection === 'reconnecting' && <p role="status" className="px-2 text-xs text-muted-foreground">Reconnecting activity…</p>}
+          {stories.map(s => {
+            const status = !s.effectivelyArchived ? storyStatuses.get(s.id) : undefined
+            const source = s.sourceKind === 'managed' ? 'Studio-managed repository' : s.sourceKind === 'local' ? 'Connected local repository' : 'Connected ' + sourceLabels[s.sourceKind as StorySource] + ' repository'
+            return <Link to="/stories/$storyId" params={{ storyId: s.id }} preload={false} key={s.id} className="navigation no-underline" aria-description={[source, status && storyActivityLabel(status)].filter(Boolean).join(' · ')} aria-current={story?.id === s.id ? 'true' : undefined}
+              aria-disabled={busy || undefined} onClick={event => { if (busy) event.preventDefault(); else close() }}>{s.sourceKind !== 'managed' ? <FolderGit2 size={16} aria-hidden="true" /> : <Folder size={16} aria-hidden="true" />}
+              <span className="min-w-0 flex-1">{s.title}{s.effectivelyArchived ? ' (Archived)' : ''}</span>
+              {status && <StoryActivityIndicators activity={status} />}
+              <small className="nav-badge" title={source} aria-hidden="true">{s.sourceKind === 'managed' ? 'Managed' : s.sourceKind === 'local' ? 'Local' : sourceLabels[s.sourceKind as StorySource]}</small>
+            </Link>
+          })}
           {!stories.length && <p className="hint">Create or connect a Story to begin.</p>}
           <div className="section-heading thread-heading"><span>Threads</span><IconButton label="New Thread" disabled={busy || !story || !!story.effectivelyArchived} onClick={() => { close(); openForm('thread') }}><Plus /></IconButton></div>
-          {threads.map(t => <Link to="/stories/$storyId/$threadId" params={{ storyId: t.storyId, threadId: t.id }} preload={false} key={t.id} className="navigation no-underline" aria-description={t.parentThreadId ? 'Forked Thread' : undefined} aria-current={thread?.id === t.id ? 'true' : undefined}
-            aria-disabled={busy || undefined} onClick={event => { if (busy) event.preventDefault(); else close() }}><GitBranch size={15} aria-hidden="true" /><span>{t.title}{t.effectivelyArchived ? ' (Archived)' : ''}</span>{t.parentThreadId && <small className="nav-badge" title="Forked Thread" aria-hidden="true"><GitFork size={12} />Fork</small>}</Link>)}
+          {threads.map(t => {
+            const status = !t.effectivelyArchived ? activity.threads.get(t.id)?.status : undefined
+            const description = [t.parentThreadId ? 'Forked Thread' : undefined, status && activityLabels[status]].filter(Boolean).join(' · ')
+            return <Link to="/stories/$storyId/$threadId" params={{ storyId: t.storyId, threadId: t.id }} preload={false} key={t.id} className="navigation no-underline" aria-description={description || undefined} aria-current={thread?.id === t.id ? 'true' : undefined}
+              aria-disabled={busy || undefined} onClick={event => { if (busy) event.preventDefault(); else close() }}><GitBranch size={15} aria-hidden="true" /><span className="min-w-0 flex-1">{t.title}{t.effectivelyArchived ? ' (Archived)' : ''}</span>
+              {status && <ActivityIndicator status={status} />}
+              {t.parentThreadId && <small className="nav-badge" title="Forked Thread" aria-hidden="true"><GitFork size={12} />Fork</small>}
+            </Link>
+          })}
         </>} chat={<>
           <div className="chat-header"><div><strong>{thread?.title ?? 'No Thread selected'}</strong><div className="muted">{story?.title ?? 'Story workspace'}</div></div>
             {thread && !archived && <div className="actions">

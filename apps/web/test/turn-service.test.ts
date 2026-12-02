@@ -586,6 +586,8 @@ async function hitlFixture(t: import('node:test').TestContext, steps: Step[], ex
   }
   return { key, base, steps, inspect, settle, snapshot, request, store, source, gitAt: git, repos, story, root,
     subscribeDashboard: (listener: () => void) => embedded.subscribeDashboard(ownerId, listener),
+    activityResponse: (signal: AbortSignal) => (worker?.turns ?? embedded).dashboardEvents(ownerId, signal, true),
+    fork: (checkpointId: string, title: string) => service.forkThread({ ...key, checkpointId, title }),
     lifecycle: (kind: 'repository' | 'story' | 'thread', id: string, action: 'archive' | 'restore' | 'delete', owner = key.ownerId) => service.catalogLifecycle(owner, kind, id, action),
     get inspector() { return worker?.inspector ?? embedded.inspector },
     deleteThread: (target = key) => service.deleteThread(target),
@@ -648,6 +650,54 @@ async function assertStagedReview(f: Awaited<ReturnType<typeof hitlFixture>>, vi
   const stale = await f.request('GET', undefined, '?stagedDiff=stale-checkpoint')
   assert.equal(stale.status, 409)
 }
+
+test('owner activity follows active, paused, forked, completed and cancelled Turns over worker RPC', { timeout: 30_000 }, async t => {
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const f = await hitlFixture(t, [async request => {
+    await gate
+    await tool(request, 'ask_author', { questions: [{ id: 'setting', prompt: 'Where?' }] })
+  }, finish], true, undefined, true)
+  const abort = new AbortController()
+  const reader = (await f.activityResponse(abort.signal)).body!.getReader()
+  const next = async (name: string) => {
+    for (;;) { const frame = await readFrame(reader); if (frame.name === name) return frame.data }
+  }
+  const entry = (threadId: string, status: string) => ({ kind: 'upsert', thread: { threadId, storyId: f.story.id, status } })
+  try {
+    assert.deepEqual(await next('activity_snapshot'), { threads: [] })
+    const started = f.start()
+    assert.deepEqual(await next('activity_update'), entry(f.key.threadId, 'active'))
+    release()
+    const paused = await started
+    assert.equal(paused.inspection?.status, 'paused')
+    assert.deepEqual(await next('activity_update'), entry(f.key.threadId, 'paused'))
+    const fork = await f.fork(paused.inspection!.checkpointId!, 'Alternate')
+    assert.deepEqual(await next('activity_update'), entry(fork.threadId, 'paused'))
+    // Reconnect sees both paused Threads without replay or polling.
+    const reconnect = new AbortController()
+    const snapshot = (await f.activityResponse(reconnect.signal)).body!.getReader()
+    try {
+      assert.equal((await readFrame(snapshot)).name, 'ready')
+      const frame = await readFrame(snapshot)
+      assert.equal(frame.name, 'activity_snapshot')
+      assert.deepEqual(frame.data.threads.sort((a: { threadId: string }, b: { threadId: string }) => a.threadId.localeCompare(b.threadId)),
+        [entry(f.key.threadId, 'paused').thread, entry(fork.threadId, 'paused').thread].sort((a, b) => a.threadId.localeCompare(b.threadId)))
+    } finally { reconnect.abort(); await snapshot.cancel().catch(() => {}) }
+    const done = await f.resume(paused, { kind: 'question_set', answers: [{ kind: 'free_text', questionId: 'setting', text: 'Harbor' }] })
+    assert.equal(done.inspection?.status, 'completed')
+    // Very short executions may coalesce before the worker's status lookup.
+    let update = await next('activity_update')
+    if (update.kind === 'upsert') { assert.deepEqual(update, entry(f.key.threadId, 'active')); update = await next('activity_update') }
+    assert.deepEqual(update, { kind: 'remove', threadId: f.key.threadId })
+    const forkKey = { ...f.key, threadId: fork.threadId }
+    assert.equal((await f.request('POST', { action: 'cancel' }, '', forkKey)).status, 202)
+    assert.equal((await f.settle(forkKey)).inspection?.status, 'cancelled')
+    update = await next('activity_update')
+    if (update.kind === 'upsert') { assert.deepEqual(update, entry(fork.threadId, 'active')); update = await next('activity_update') }
+    assert.deepEqual(update, { kind: 'remove', threadId: fork.threadId })
+  } finally { release(); abort.abort(); await reader.cancel().catch(() => {}) }
+})
 
 test('API/SSE Baseline discovery and selective Foundation approval survive a restart', { timeout: 30_000 }, async t => {
   const f = await hitlFixture(t, [

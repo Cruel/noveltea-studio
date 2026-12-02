@@ -60,14 +60,14 @@ export class RemoteTurnService implements TurnService {
   forkThread(input: ForkRequest) { return this.rpc.call('forkThread', input.ownerId, input.threadId, input.title, input.checkpointId ?? null) }
 
   dashboard(ownerId: string, allowLocal: boolean) { return this.rpc.call('dashboard', ownerId, allowLocal) }
-  dashboardEvents(ownerId: string, signal: AbortSignal) { return this.proxyEvents('dashboardEvents', ownerId, [], signal) }
+  dashboardEvents(ownerId: string, signal: AbortSignal, allowLocal = false) { return this.proxyEvents('dashboardEvents', ownerId, [allowLocal], signal) }
 
   /** The browser route proxies the worker's exact snapshot/progress boundary.
    * No second inspection or polling loop is introduced on web. */
   eventResponse(key: ThreadKey, signal: AbortSignal) {
     return this.proxyEvents('events', key.ownerId, [key.threadId], signal)
   }
-  private async proxyEvents(name: 'events' | 'dashboardEvents', ownerId: string, args: string[], signal: AbortSignal) {
+  private async proxyEvents(name: 'events' | 'dashboardEvents', ownerId: string, args: unknown[], signal: AbortSignal) {
     const controller = new AbortController()
     const abort = () => controller.abort()
     signal.addEventListener('abort', abort, { once: true })

@@ -37,6 +37,11 @@ async function exercise(options: DatabaseOptions) {
     await db.insertInto('threadMessages').values({ id: 'earlier-ask', ownerId: 'owner', threadId: 'owner-managed-done', kind: 'author_prompt',
       body: 'An earlier question', createdAt: date(3) }).execute()
     const result = await store.dashboard.read('owner', false)
+    assert.deepEqual((await store.dashboard.activityCandidates('owner', false, [])).map(t => t.id).sort(), ['owner-managed-pending', 'owner-remote-pending'])
+    assert.deepEqual((await store.dashboard.activityCandidates('owner', false, ['owner-managed-done', 'other-managed-pending'])).map(t => t.id).sort(), ['owner-managed-done', 'owner-managed-pending', 'owner-remote-pending'])
+    assert.equal(await store.dashboard.activityThread('owner', false, 'other-managed-pending'), undefined)
+    assert.equal(await store.dashboard.activityThread('owner', false, 'owner-local-pending'), undefined)
+    assert.equal(await store.dashboard.activityThread('owner', false, 'owner-managed-archived'), undefined)
     assert.deepEqual(result.candidates.map(t => t.id).sort(), ['owner-managed-pending', 'owner-remote-pending'])
     assert.deepEqual(result.recent.slice(0, 2).map(t => t.id).sort(), ['owner-managed-accessed', 'owner-remote-accessed'])
     assert.equal(result.recent.find(t => t.id === 'owner-managed-pending')?.lastAccessedAt, null)
@@ -60,6 +65,10 @@ async function exercise(options: DatabaseOptions) {
     const bounded = await store.dashboard.read('owner', true)
     assert.equal(bounded.candidates.length, 40)
     assert.equal(bounded.moreCandidates, true)
+    const all = await store.dashboard.activityCandidates('owner', true, [])
+    assert.equal(all.length, 52)
+    assert.ok(all.some(t => t.id === 'owner-managed-pending'))
+    assert.equal(await store.dashboard.activityThread('owner', true, 'owner-remote-pending'), undefined)
     assert.equal(bounded.recent.length, 12)
     assert.equal(bounded.activity.length, 12)
   } finally { await shared.close() }
