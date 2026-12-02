@@ -284,8 +284,8 @@ export class StoryInspectorService {
   private async readCatalog(reader: RevisionReader, revision: string, commitSha: string, draftSha: string | null): Promise<Omit<Catalog, 'milestoneIds'>> {
     return reader.withSnapshot(revision, async (root, entries) => {
       const [validation, metrics, stagedPaths, verifiedPaths] = await Promise.all([
-        native<NativeValidation>(root, 'validate', ['--readiness']),
-        native<NativeMetrics>(root, 'metrics'),
+        native<NativeValidation>(root, 'validate', ['--full', '--readiness']),
+        native<NativeMetrics>(root, 'metrics', ['--full']),
         draftSha ? reader.changed(commitSha, draftSha) : [],
         reader.parent(commitSha).then(parent => reader.changed(parent, commitSha)),
       ])
@@ -332,7 +332,7 @@ export class StoryInspectorService {
     const source = await this.source(key)
     const { revision: selected } = await this.select(source, revision)
     return source.reader.withSnapshot(selected, async root => {
-      const validation = await native<NativeValidation>(root, 'validate')
+      const validation = await native<NativeValidation>(root, 'validate', ['--full'])
       if (!validation.catalog?.records.some(record => record.metadata?.id === id)) throw new StudioClientError(404, 'Story record not found')
       return native<StoryContext>(root, 'context', ['--kind', 'review', '--id', id, '--scope', 'related'])
     })
@@ -408,7 +408,7 @@ export class StoryInspectorService {
   private async readGraph(reader: RevisionReader, revision: string, id: string, scope: GraphScope, signal?: AbortSignal): Promise<StoryGraph> {
     return reader.withSnapshot(revision, async (root, entries) => {
       if (signal?.aborted) throw abortError(signal)
-      const valResult = await runNovelteaNarrative({ subcommand: 'validate' }, { storyRoot: root, maxOutputBytes: 16 * 1024 * 1024, signal })
+      const valResult = await runNovelteaNarrative({ subcommand: 'validate', args: ['--full'] }, { storyRoot: root, maxOutputBytes: 16 * 1024 * 1024, signal })
       if (valResult.truncated) throw new StudioClientError(409, 'Native Story validation exceeded output limit.')
       let validation: NativeValidation
       try { validation = JSON.parse(valResult.stdout) as NativeValidation }

@@ -180,20 +180,20 @@ test("Pi writer and read-only tools execute file, git, skill-read, attachedSourc
     await executeTool(writerTools, "delete", { path: "facts/harbor-bell.md" });
     const narrativeText = await executeTool(readOnlyTools, "noveltea_narrative", {
       subcommand: "validate",
-      args: ["--summary", "--readiness"],
+      args: ["--readiness"],
     });
     assert.match(narrativeText, /"success":true/);
 
     const narrativeDescription = readOnlyTools.find(tool => tool.name === "noveltea_narrative")!.description;
-    assert.match(narrativeDescription, /validate:.*--base.*--summary.*--position.*--readiness/);
-    assert.match(narrativeDescription, /readiness:.*--stage.*--view.*--milestone.*--summary\]; context:/);
+    assert.match(narrativeDescription, /validate:.*--base.*--full.*--position.*--readiness/);
+    assert.match(narrativeDescription, /readiness:.*--stage.*--view.*--milestone.*--full\]; context:/);
     const contextFlags = narrativeDescription.split("; context:")[1]!.split("; metrics:")[0]!;
     assert.match(contextFlags, /--kind.*--id.*--position.*--scope/);
-    assert.doesNotMatch(contextFlags, /--summary/);
-    assert.match(narrativeDescription, /metrics: \[--summary\]/);
+    assert.doesNotMatch(contextFlags, /--full/);
+    assert.match(narrativeDescription, /metrics: \[--full\]/);
     const metricsText = await executeTool(readOnlyTools, "noveltea_narrative", {
       subcommand: "metrics",
-      args: ["--summary"],
+      args: [],
     });
     assert.equal(JSON.parse(metricsText).success, true);
 

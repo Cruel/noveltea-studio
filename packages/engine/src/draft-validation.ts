@@ -51,7 +51,7 @@ export type MilestoneReadiness = z.infer<typeof milestoneReadinessSchema>;
 const draftValidationSchema = z.object({
   exitCode: z.union([z.literal(0), z.literal(1)]),
   diagnostics: z.array(diagnosticSchema),
-  summary: z.object({
+  summary: z.looseObject({
     authorization: z.object({
       status: z.enum(["unchanged", "approval-required", "indeterminate", "not-assessed"]),
     }),
@@ -60,11 +60,20 @@ const draftValidationSchema = z.object({
       base: z.string().optional(),
       findings: z.array(protectedDecisionFindingSchema),
     }),
-    readiness: z.object({ clusters: z.array(milestoneReadinessSchema) }),
+    readiness: z.looseObject({ clusters: z.array(milestoneReadinessSchema) }),
   }),
 });
 
+export interface NativeReviewEvidence {
+  revision: string;
+  baseSha: string;
+  args: string[];
+  report: z.infer<typeof draftValidationSchema>;
+}
+
 export interface ValidationFeedback {
+  /** Revision-bound native evidence; absent in older checkpoints. */
+  reviewEvidence?: NativeReviewEvidence;
   diagnostics: DraftDiagnostic[];
   protectionUnverified: boolean;
   milestoneReadiness: MilestoneReadiness | null;
@@ -95,5 +104,5 @@ export function readDraftValidation(result: NovelteaNarrativeResult, baseSha: st
     (exitCode !== 0 && !diagnostics.length && !protection.findings.length);
   const needsRepair = diagnostics.length > 0 || protectionUnverified || milestoneReadiness?.minimum === "needs-work";
   const feedback: ValidationFeedback = { diagnostics, protectionUnverified, milestoneReadiness };
-  return { feedback, needsRepair, protectedFindings: protection.findings };
+  return { feedback, needsRepair, protectedFindings: protection.findings, report };
 }

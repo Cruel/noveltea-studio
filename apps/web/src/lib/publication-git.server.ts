@@ -115,7 +115,7 @@ export async function validateImportedStory(revision: PublicationRevision, head:
   await assertClean(revision, head)
   try {
     const result = await withCommittedStory(revision, head, storyRoot =>
-      runNovelteaNarrative({ subcommand: 'validate', args: ['--summary'] }, { storyRoot, maxOutputBytes: 16 * 1024 * 1024 }))
+      runNovelteaNarrative({ subcommand: 'validate', args: [] }, { storyRoot, maxOutputBytes: 16 * 1024 * 1024 }))
     if (!result.truncated) {
       const report = reportSchema.omit({ summary: true }).parse(JSON.parse(result.stdout))
       if (report.exitCode === result.exitCode && report.success === (result.exitCode === 0)) return report.diagnostics
@@ -133,7 +133,7 @@ export async function preflightRevision(revision: PublicationRevision, commitSha
   let report: z.infer<typeof reportSchema> | undefined
   try {
     const result = await withCommittedStory(revision, commitSha, storyRoot =>
-      runNovelteaNarrative({ subcommand: 'validate', args: ['--base', revision.baseSha, '--summary'] },
+      runNovelteaNarrative({ subcommand: 'validate', args: ['--base', revision.baseSha] },
         { storyRoot, maxOutputBytes: 16 * 1024 * 1024 }))
     if (!result.truncated) {
       const parsed = reportSchema.parse(JSON.parse(result.stdout))

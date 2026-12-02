@@ -70,7 +70,7 @@ export function inspectValidationSummary(stdout: string): ValidationSummaryInspe
 export async function inspectFoundationRecord(
   workspace: WorkspaceToolBackend,
 ): Promise<FoundationRecord> {
-  const res = await workspace.novelteaNarrative({ subcommand: "validate" });
+  const res = await workspace.novelteaNarrative({ subcommand: "validate", args: ["--full"] });
   if (res.exitCode !== 0) {
     throw new Error(`Foundation validation failed: ${res.output}`);
   }
@@ -181,7 +181,7 @@ export async function approveFoundationRecord({
 
   const validation = await workspace.novelteaNarrative({
     subcommand: "validate",
-    args: ["--summary", "--readiness"],
+    args: ["--readiness"],
   });
   if (validation.exitCode !== 0) {
     throw new Error(`Approved Foundation failed native validation: ${validation.output}`);

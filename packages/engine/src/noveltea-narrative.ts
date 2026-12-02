@@ -19,10 +19,10 @@ export type NovelteaNarrativeSubcommand = (typeof NOVELTEA_NARRATIVE_SUBCOMMANDS
 
 /** The native CLI owns validation; these contracts document its supported Story-scoped arguments. */
 export const NARRATIVE_FLAG_GUIDE = {
-  validate: "[--base <verified-commit>] [--summary [--position <narrative-position-id>]...] [--readiness [--stage <foundation|architecture|interactive|composition|review>] [--view <design|approved>] [--milestone <milestone-id>]...]",
-  readiness: "[--stage <foundation|architecture|interactive|composition|review>] [--view <design|approved>] [--milestone <milestone-id>]... [--summary]",
+  validate: "[--base <verified-commit>] [--full] [--position <narrative-position-id>]... [--readiness [--stage <foundation|architecture|interactive|composition|review>] [--view <design|approved>] [--milestone <milestone-id>]...]",
+  readiness: "[--stage <foundation|architecture|interactive|composition|review>] [--view <design|approved>] [--milestone <milestone-id>]... [--full]",
   context: "--kind <dialogue|event|character|puzzle|milestone|review> [--id <typed-id>]... [--position <narrative-position-id>] [--scope <focused|related>]; without --id or --position only --kind review is valid",
-  metrics: "[--summary] (omit route enumeration, source revisions and detailed budget findings)",
+  metrics: "[--full] (summary is default; --full includes routes, source revisions and detailed findings)",
   help: "[validate|readiness|context|metrics]",
 } as const satisfies Record<NovelteaNarrativeSubcommand, string>;
 
@@ -35,9 +35,9 @@ function truncationHint(request: NovelteaNarrativeRequest): string {
     case "validate":
     case "readiness":
     case "metrics":
-      return args.includes("--summary")
-        ? "compact output still exceeds the limit; inspect relevant Story records directly"
-        : "re-run with --summary to keep output compact";
+      return args.includes("--full")
+        ? "re-run without --full to keep output compact"
+        : "compact output still exceeds the limit; inspect relevant Story records directly";
     case "context":
       return "narrow the request with --id <typed-id> or --position <narrative-position-id> and --scope focused";
   }
@@ -80,7 +80,7 @@ const HARMLESS_STORY_PREFIXES = new Set([
   "/story/",
 ]);
 const BOOLEAN_FLAGS = new Set([
-  "--summary",
+  "--full",
   "--readiness",
   "--help",
   "-h",

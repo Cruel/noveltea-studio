@@ -294,6 +294,11 @@ test("LocalWorkspaceToolBackend reports working-tree and commit-to-commit Story 
 
     const workingDiff = await backend.gitDiff({ baseSha: initialSha });
     assert.match(workingDiff.diff, /lantern on the pier/);
+    assert.match(workingDiff.diff, /diff --git a\/characters\/ada.md b\/characters\/ada.md/);
+    assert.doesNotMatch(workingDiff.diff, /[ab]\/story\/characters/);
+    const stat = await backend.gitDiff({ baseSha: initialSha, statOnly: true });
+    assert.match(stat.diff, /characters\/ada.md/);
+    assert.doesNotMatch(stat.diff, /story\/characters/);
     assert.ok(!workingDiff.diff.includes("Changed outside story"));
 
     // Commit Story changes and verify commit-to-commit diff

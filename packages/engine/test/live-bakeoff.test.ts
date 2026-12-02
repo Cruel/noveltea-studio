@@ -284,7 +284,7 @@ async function createHarborFixture(root: string, skillsDir: string): Promise<{ s
 
   const initialSha = await initGitStory(storyRoot, "Initial Harbor Note baseline");
   const check = await runNovelteaNarrative(
-    { subcommand: "validate", args: ["--base", initialSha, "--summary"] },
+    { subcommand: "validate", args: ["--base", initialSha] },
     { storyRoot },
   );
   assert.equal(check.exitCode, 0, `Harbor fixture baseline must validate cleanly: ${check.output}`);
@@ -487,7 +487,7 @@ for (const modelId of DEFAULT_MODELS) {
         assert.ok(commits.length >= 2, `Expected at least 1 new commit on Thread branch, got ${commits.length}`);
 
         const val = await runNovelteaNarrative(
-          { subcommand: "validate", args: ["--base", initialSha, "--summary", "--readiness"] },
+          { subcommand: "validate", args: ["--base", initialSha, "--readiness"] },
           { storyRoot, maxOutputBytes: 4 * 1024 * 1024 },
         );
         assert.equal(val.exitCode, 0, `Expected native validate exit 0, got ${val.exitCode}: ${val.output}`);
@@ -665,7 +665,7 @@ for (const modelId of DEFAULT_MODELS) {
         assert.ok(commits.length >= 3, `Expected multiple clean Work-unit commits, got ${commits.length}`);
 
         const val = await runNovelteaNarrative(
-          { subcommand: "validate", args: ["--base", initialSha, "--summary", "--readiness"] },
+          { subcommand: "validate", args: ["--base", initialSha, "--readiness"] },
           { storyRoot, maxOutputBytes: 4 * 1024 * 1024 },
         );
         assert.equal(val.exitCode, 0, `Expected native validate exit 0, got ${val.exitCode}: ${val.output}`);
@@ -704,7 +704,7 @@ for (const modelId of DEFAULT_MODELS) {
         };
 
         const metricsRes = await runNovelteaNarrative(
-          { subcommand: "metrics" }, { storyRoot, maxOutputBytes: 4 * 1024 * 1024 },
+          { subcommand: "metrics", args: ["--full"] }, { storyRoot, maxOutputBytes: 4 * 1024 * 1024 },
         );
         assert.equal(metricsRes.exitCode, 0, `metrics failed: ${metricsRes.output}`);
         assert.equal(metricsRes.truncated, false, "Expected complete native route metrics");

@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileSteeringStore } from "./steering-test-store.js";
 import {
-  ACTIVE_NOVELTEA_SKILLS, StoryEngine, runNovelteaNarrative,
+  ACTIVE_NOVELTEA_SKILLS, StoryEngine, runNovelteaNarrative, createLocalWorkspaceBackend,
   type PiRunRequest, type PiRunResult, type PiRuntimeProvider, type QuestionSetResponseInput, type ThreadInspection, type UnitDispatch,
 } from "../src/index.js";
 
@@ -135,6 +135,7 @@ test("Editorial blockers revise the staged draft in the same writer session befo
       const context = await tool(request, "noveltea_narrative", { subcommand: "context", args: ["--kind", "review"] });
       assert.match(JSON.stringify(context.content), /harbor/);
       firstDraft = f.git("for-each-ref", "--format=%(objectname)", "refs/noveltea/drafts");
+      assert.ok(request.prompt.includes(`Host native validation for exact target ${firstDraft} (baseline ${f.base};`));
       assert.equal(f.git("rev-parse", "HEAD"), f.base);
       await assert.rejects(tool(request, "submit_review", { verdict: "pending", summary: "Wait", blockers: [], suggestions: [] }));
       await tool(request, "submit_review", {
@@ -643,8 +644,12 @@ test("final Story review runs three read-only lenses in parallel and joins their
 test("read-only final Editorial review sees the whole Turn without a writer or empty commit", async (t) => {
   const f = await fixture(t);
   const path = "characters/mara.md";
+  let finalValidations = 0;
   const review = async (request: PiRunRequest) => {
     assert.equal(request.role, "reviewer");
+    assert.ok(request.prompt.includes(`Host native validation for exact target ${f.git("rev-parse", "HEAD")} (baseline ${f.base};`));
+    assert.match(request.prompt, /"wholeStoryMinima"/);
+    assert.equal(finalValidations, 1);
     assert.ok(!request.tools.some(({ name }) => ["write", "edit", "delete", "move"].includes(name)));
     const diff = JSON.stringify((await tool(request, "git_diff")).content);
     assert.match(diff, /Mara watches for returning boats/);
@@ -673,11 +678,18 @@ test("read-only final Editorial review sees the whole Turn without a writer or e
       await complete(request);
     },
   );
-  const engine = new StoryEngine({ ...f, runtime, roles });
+  const engine = new StoryEngine({ ...f, runtime, roles, workspaceBackendFactory: async context => {
+    const backend = await createLocalWorkspaceBackend(context);
+    return { ...backend, async novelteaNarrative(request, options) {
+      if (context.step === "validation" && context.unit?.review === "final") finalValidations++;
+      return backend.novelteaNarrative(request, options);
+    }};
+  }});
   t.after(() => engine.close());
   const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
   assert.equal(state.turnBaseSha, f.base);
   assert.equal(state.reviewerFeedback.length, 3);
+  assert.equal(finalValidations, 1);
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "2");
   assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
   assert.equal(f.git("status", "--porcelain"), "");
@@ -1023,7 +1035,7 @@ test("Protected canon changes require explicit approval of the staged draft afte
   assert.equal(f.git("rev-parse", "HEAD"), f.base);
   assert.match(f.git("show", `${paused.draftSha}:creative-direction/harbor.md`), /Set in the mountains/);
   const validation = await runNovelteaNarrative(
-    { subcommand: "validate", args: ["--base", f.base, "--summary", "--readiness"] },
+    { subcommand: "validate", args: ["--base", f.base, "--readiness"] },
     { storyRoot: f.storyRoot },
   );
   assert.equal(validation.exitCode, 1);
@@ -1176,7 +1188,7 @@ test("a complete Milestone Work unit passes its scoped minimum with three later 
   assert.equal(state.plan[0]?.status, "committed");
   assert.equal(state.validationFeedback?.milestoneReadiness?.minimum, "passed");
   const validation = await runNovelteaNarrative(
-    { subcommand: "validate", args: ["--summary", "--readiness", "--stage", "composition", "--milestone", milestone.id] },
+    { subcommand: "validate", args: ["--readiness", "--stage", "composition", "--milestone", milestone.id] },
     { storyRoot: f.storyRoot },
   );
   const readiness = JSON.parse(validation.stdout).summary.readiness;
@@ -1808,7 +1820,7 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
   assert.equal(await readFile(join(fork.storyRoot, "creative-direction/lighthouse.md"), "utf8"), foundationMd);
   assert.equal(f.git("rev-parse", "HEAD"), completed.commitSha);
 
-  const validated = await runNovelteaNarrative({ subcommand: "validate" }, { storyRoot: f.storyRoot });
+  const validated = await runNovelteaNarrative({ subcommand: "validate", args: ["--full"] }, { storyRoot: f.storyRoot });
   assert.equal(validated.exitCode, 0);
   const full = JSON.parse(validated.stdout) as {
     catalog: {
@@ -1834,7 +1846,7 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
     ],
   );
   const readiness = await runNovelteaNarrative(
-    { subcommand: "validate", args: ["--summary", "--readiness"] },
+    { subcommand: "validate", args: ["--readiness"] },
     { storyRoot: f.storyRoot },
   );
   assert.equal(readiness.exitCode, 0);
@@ -2056,7 +2068,7 @@ test("explicit unattended delegation skips Foundation approval while validating 
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "2");
   assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
   const validated = await runNovelteaNarrative(
-    { subcommand: "validate", args: ["--summary", "--readiness"] },
+    { subcommand: "validate", args: ["--readiness"] },
     { storyRoot: f.storyRoot },
   );
   assert.equal(validated.exitCode, 0);
@@ -2296,7 +2308,7 @@ test("Foundation approval handles CRLF YAML, flow decisions with braces/text, an
   assert.equal(done.pendingAuthorPrompt, null);
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
 
-  const validated = await runNovelteaNarrative({ subcommand: "validate" }, { storyRoot: f.storyRoot });
+  const validated = await runNovelteaNarrative({ subcommand: "validate", args: ["--full"] }, { storyRoot: f.storyRoot });
   assert.equal(validated.exitCode, 0);
   const full = JSON.parse(validated.stdout) as {
     catalog: {

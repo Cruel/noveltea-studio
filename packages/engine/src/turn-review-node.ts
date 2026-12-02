@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Command, Send, type LangGraphRunnableConfig } from "@langchain/langgraph";
 import { formatAuthorContext } from "./author-prompt.js";
 import { createSubmitReviewTool, FINAL_REVIEW_LENSES, type ReviewFeedback, type ReviewLens } from "./editorial-review.js";
+import { readDraftValidation, type ValidationFeedback } from "./draft-validation.js";
 import { buildRoleSystemAddendum } from "./pi-methodology.js";
 import { openThreadWorktree } from "./thread-worktree.js";
 import { createPiWorkspaceTools } from "./pi-tools.js";
@@ -61,7 +62,11 @@ export function createReviewNode({
         ? "Host-approved Foundation: the author approved this exact staged revision; status: approved is required and supersedes earlier instructions to keep the Foundation proposed. Do not request a downgrade or repeat approval merely because earlier instructions predate acceptance. Inspect for substantive defects normally.\n"
         : "The author approved an earlier Foundation revision. The host will require approval of any changed Foundation draft before commit; do not treat an earlier proposed-status instruction as overriding a subsequent approval.\n")
       : "";
-    const verdictInstruction = foundationApproval + "Submit exactly one verdict with submit_review. Reserve blockers for defects that must be fixed before the Work unit is complete. Put optional improvements in suggestions.";
+    const validated = state.validationFeedback?.reviewEvidence;
+    const nativeEvidence = validated?.revision === targetSha
+      ? `Host native validation for exact target ${targetSha} (baseline ${validated.baseSha}; arguments ${JSON.stringify(validated.args)}): ${JSON.stringify(validated.report)}. Reuse this evidence; rerun only for additional scope or specific diagnostics. This is not an Editorial verdict.\n`
+      : "";
+    const verdictInstruction = nativeEvidence + foundationApproval + "Submit exactly one verdict with submit_review. Reserve blockers for defects that must be fixed before the Work unit is complete. Put optional improvements in suggestions.";
     // The first pending plan entry is the active Work unit; the rest are deferred.
     const deferred = state.plan.filter(({ status }) => status === "pending").slice(1)
       .map(({ title, objective }) => ({ title, objective }));
@@ -137,6 +142,27 @@ export function createReviewNode({
     return finalReviewLenses.filter((lens) => !state.completedLenses?.[lens]);
   }
 
+  // A review-only Turn has no staged validation gate. Also recheck if the
+  // host changed a draft during approval or the final lens needs the Turn baseline.
+  async function reviewValidation(state: TurnState, context: NodeContext): Promise<ValidationFeedback> {
+    const unit = state.activeUnits[0]!;
+    const targetSha = reviewTargetSha(state);
+    const baseSha = unit.review === "final" ? state.turnBaseSha : state.commitSha;
+    const milestoneArgs = unit.review !== "final" && unit.milestone
+      ? ["--stage", unit.milestone.stage, "--milestone", unit.milestone.id] : [];
+    const args = ["--base", baseSha, "--readiness", ...milestoneArgs];
+    const existing = state.validationFeedback?.reviewEvidence;
+    if (existing?.revision === targetSha && existing.baseSha === baseSha &&
+      JSON.stringify(existing.args) === JSON.stringify(args)) return state.validationFeedback!;
+    await openReconciledWorktree(state, targetSha, context);
+    const { workspace } = await piWorkspace(state, "validation");
+    const result = await narrative(workspace, context, { subcommand: "validate", args }, 16 * 1024 * 1024);
+    const { feedback, report } = readDraftValidation(result, baseSha, unit.review === "final" ? undefined : unit.milestone?.id);
+    // Preserve the admission-gate result. Additional review evidence is not a
+    // second consent or commit gate and can refer to the wider Turn baseline.
+    return { ...(state.validationFeedback ?? feedback), reviewEvidence: { revision: targetSha, baseSha, args, report } };
+  }
+
   const beginReview = atBoundary("independent_review", async (state, context) => {
     const targetSha = reviewTargetSha(state);
     if (state.activeUnits[0]?.review === "final") {
@@ -145,12 +171,17 @@ export function createReviewNode({
       const { maxModelCalls, maxTokens } = remainingBudget(state.budget, usageAtBoundary(context));
       if (maxModelCalls !== undefined && maxModelCalls < count) context.stoppedForBudget = "model_calls";
       else if (maxTokens !== undefined && maxTokens < count) context.stoppedForBudget = "tokens";
-      if (context.stoppedForBudget) await openReconciledWorktree(state, targetSha, context);
-      return;
+      if (context.stoppedForBudget) {
+        await openReconciledWorktree(state, targetSha, context);
+        return;
+      }
+      return { validationFeedback: await reviewValidation(state, context) };
     }
     await openReconciledWorktree(state, targetSha, context);
-    const { feedback, session } = await runReviewer(state, context);
+    const validationFeedback = await reviewValidation(state, context);
+    const { feedback, session } = await runReviewer({ ...state, validationFeedback }, context);
     return {
+      validationFeedback,
       reviewerSessionIds: { ...state.reviewerSessionIds, unit: session },
       ...(feedback ? finishReview(state, [feedback]) : {}),
     };

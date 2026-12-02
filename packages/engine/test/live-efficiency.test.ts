@@ -98,7 +98,7 @@ async function prepareStory(workRoot: string, pin: string | null, source?: strin
 }
 
 async function validation(storyRoot: string, baseSha: string) {
-  const result = await runNovelteaNarrative({ subcommand: "validate", args: ["--base", baseSha, "--summary", "--readiness"] },
+  const result = await runNovelteaNarrative({ subcommand: "validate", args: ["--base", baseSha, "--readiness"] },
     { storyRoot, binary, maxOutputBytes: 4 * 1024 * 1024 });
   assert.ok(!result.truncated && [0, 1].includes(result.exitCode), "Native validation failed: " + result.output);
   const report = JSON.parse(result.stdout);
@@ -214,7 +214,7 @@ for (const config of [...scenarios, ...responseScenarios]) {
         assert.equal(git(repo, "status", "--porcelain"), "");
         quality = await validation(storyRoot, baseSha);
         assert.equal(quality.exitCode, 0);
-        const full = await runNovelteaNarrative({ subcommand: "validate" }, { storyRoot, binary });
+        const full = await runNovelteaNarrative({ subcommand: "validate", args: ["--full"] }, { storyRoot, binary });
         assert.equal(full.exitCode, 0);
         assert.equal(full.truncated, false);
         const records = JSON.parse(full.stdout).catalog.records as { metadata: { type: string; status: string; decisions: { origin: string; authority: string }[] } }[];

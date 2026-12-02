@@ -1198,18 +1198,18 @@ test("planner retries invalid controls, retrieves metrics only on demand, and se
   const fake = createFakeModelRuntime([model], (call, index): ScriptedTurn => {
     assert.equal(roleFromTools(call.toolNames), "planner");
     if (index === 0) {
-      assert.deepEqual(nativeCalls, ["validate --summary --readiness"]);
+      assert.deepEqual(nativeCalls, ["validate --readiness"]);
       const prompt = JSON.stringify(call.context.messages.find(m => m.role === "user")?.content);
       assert.match(prompt, /Readiness:/);
       assert.doesNotMatch(prompt, /Metrics:|contentFootprint/);
-      assert.match(prompt, /metrics --summary/);
+      assert.match(prompt, /metrics/);
       return { toolCalls: [{ name: "dispatch_units", arguments: { units: [] } }] };
     }
     if (index === 1) {
       const rejected = call.context.messages.at(-1);
       assert.equal(rejected?.role, "toolResult");
       assert.equal(rejected.isError, true);
-      return { toolCalls: [{ name: "noveltea_narrative", arguments: { subcommand: "metrics", args: ["--summary"] } }] };
+      return { toolCalls: [{ name: "noveltea_narrative", arguments: { subcommand: "metrics", args: [] } }] };
     }
     if (index === 2) {
       const metrics = call.context.messages.at(-1);
@@ -1246,7 +1246,7 @@ test("planner retries invalid controls, retrieves metrics only on demand, and se
   assert.equal(state.usage.calls, 3);
   assert.equal(state.usage.tokens, 375);
   assert.equal(state.usage.costUsd, 0.006);
-  assert.deepEqual(nativeCalls, ["validate --summary --readiness", "metrics --summary"]);
+  assert.deepEqual(nativeCalls, ["validate --readiness", "metrics"]);
   const checkpoint = await engine.inspectThread(key);
   assert.deepEqual(checkpoint?.pendingAuthorPrompt, state.pendingAuthorPrompt);
   assert.equal(checkpoint?.usage.calls, 3);

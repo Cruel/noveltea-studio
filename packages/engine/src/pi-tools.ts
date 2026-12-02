@@ -61,7 +61,7 @@ const GitDiffParamsSchema = z.object({
   path: z.string().optional(),
   statOnly: z.boolean().optional(),
 });
-const NovelteaNarrativeParamsSchema = z.object({
+const NovelteaNarrativeParamsSchema = z.strictObject({
   subcommand: z.enum(NOVELTEA_NARRATIVE_SUBCOMMANDS),
   args: z.array(z.string()).optional(),
 });
@@ -352,7 +352,7 @@ function createNovelteaNarrativeTool(backend: WorkspaceToolBackend): ToolDefinit
     description:
       "Run the native `noveltea narrative` CLI against the host-pinned Story root. Supported arguments by subcommand: " +
       Object.entries(NARRATIVE_FLAG_GUIDE).map(([name, flags]) => `${name}: ${flags}`).join("; ") +
-      ". Use --help (-h) for native subcommand help. Host supplies --json and --no-daemon; --project, --test-report and coverage are unavailable.",
+      ". Pass a flat object, e.g. {\"subcommand\":\"validate\",\"args\":[\"--readiness\"]}; never supply a parameters object. Validate, readiness and metrics default to summary; use --full for detail. Use --help (-h) for native subcommand help. Host supplies --json and --no-daemon; --project, --test-report and coverage are unavailable.",
     parameters: objectSchema(
       {
         subcommand: {

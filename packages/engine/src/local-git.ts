@@ -128,7 +128,7 @@ export function createLocalGitInspector(
           : storyRelToGit || ".";
       }
 
-      const args = ["--literal-pathspecs", "diff"];
+      const args = ["--literal-pathspecs", "diff", storyRelToGit ? `--relative=${storyRelToGit}` : "--relative"];
       if (params.statOnly) args.push("--stat");
       if (baseSha !== null) args.push(baseSha);
       if (targetSha !== null) args.push(targetSha);

@@ -190,7 +190,7 @@ export function createTurnNodes(
     steering: readonly string[], steeringAccess: SteeringAccess): Promise<Partial<TurnState> | undefined> {
     const { worktree } = await openReconciledWorktree(state, state.draftSha ?? state.commitSha, context);
     const { workspace, inventory } = await piWorkspace(state, "planner");
-    const readiness = await narrative(workspace, context, { subcommand: "validate", args: ["--summary", "--readiness"] });
+    const readiness = await narrative(workspace, context, { subcommand: "validate", args: ["--readiness"] });
     const storyHasFoundation = state.storyHasFoundation ||
       (!state.draftSha && inspectValidationSummary(readiness.stdout).hasCreativeDirection);
     const plannerSkills: NovelTeaSkillName[] = ["nt-catalog", "nt-story-orchestrate"];
@@ -204,7 +204,7 @@ export function createTurnNodes(
     const plannerSessionId = previous ? state.plannerSessionId! : randomUUID();
     const boundaryId = randomUUID();
     const committed = state.plan.filter(unit => unit.status === "committed");
-    const feedback = { validation: state.validationFeedback, editorial: state.reviewerFeedback };
+    const feedback = { validation: state.validationFeedback ? { ...state.validationFeedback, reviewEvidence: undefined } : null, editorial: state.reviewerFeedback };
     const feedbackFingerprint = createHash("sha256").update(JSON.stringify(feedback)).digest("hex");
     const decisions: LeadDecision[] = [];
     const stagedContext = state.draftSha ? `\nStaged draftSha: ${state.draftSha}` : "";
@@ -220,7 +220,7 @@ export function createTurnNodes(
       (previous ? newAuthorResponses.some(isEscalationAccept) : isEscalationAccept(state.authorResponses.at(-1)));
     const lastValidation = !acceptedEscalation && state.validationFeedback &&
       (state.validationFeedback.diagnostics.length || state.validationFeedback.protectionUnverified || state.validationFeedback.milestoneReadiness)
-      ? `\nLast Work unit validation: ${JSON.stringify(state.validationFeedback)}`
+      ? `\nLast Work unit validation: ${JSON.stringify({ ...state.validationFeedback, reviewEvidence: undefined })}`
       : "";
     const editorial = !acceptedEscalation && state.reviewerFeedback.length
       ? `\nLast Work unit Editorial review: ${JSON.stringify(state.reviewerFeedback)}` : "";
@@ -254,7 +254,7 @@ export function createTurnNodes(
         ...leadTools((decision) => { decisions.push(decision); }, Boolean(state.draftSha)),
       ],
       prompt: prompt + steeringContext +
-        `\nReadiness: ${formatPlannerReadiness(readiness)}\nOnce a Creative Direction exists, for pacing, duration or content footprint, call noveltea_narrative metrics --summary (or full metrics when route details are needed).`,
+        `\nReadiness: ${formatPlannerReadiness(readiness)}\nOnce a Creative Direction exists, for pacing, duration or content footprint, call noveltea_narrative metrics only when the current decision needs updated pacing or footprint evidence; use --full for specific route details.`,
     });
     if (!completed) return;
     const decision = decisions[0];
@@ -479,7 +479,7 @@ export function createTurnNodes(
         : "";
       const validationContext = state.validationFeedback &&
         (state.validationFeedback.diagnostics.length || state.validationFeedback.protectionUnverified || state.validationFeedback.milestoneReadiness)
-        ? `\nRepair the staged draft using these native validation findings: ${JSON.stringify(state.validationFeedback)}\n`
+        ? `\nRepair the staged draft using these native validation findings: ${JSON.stringify({ ...state.validationFeedback, reviewEvidence: undefined })}\n`
         : "";
       const assignment = repair
         ? `Repair assignment: Resolve these Editorial review blockers in the Story: ${JSON.stringify(blockers)}\n` +
@@ -542,13 +542,14 @@ export function createTurnNodes(
     const milestoneArgs = unit.milestone
       ? ["--stage", unit.milestone.stage, "--milestone", unit.milestone.id]
       : [];
+    const args = ["--base", state.commitSha, "--readiness", ...milestoneArgs];
     const validation = await narrative(workspace, context, {
-      subcommand: "validate", args: ["--base", state.commitSha, "--summary", "--readiness", ...milestoneArgs],
+      subcommand: "validate", args,
     }, 16 * 1024 * 1024);
-    const { feedback, needsRepair, protectedFindings } = readDraftValidation(validation, state.commitSha, unit.milestone?.id);
+    const { feedback, needsRepair, protectedFindings, report } = readDraftValidation(validation, state.commitSha, unit.milestone?.id);
     // Keep successful native results as well as diagnostics in the existing
     // checkpoint channel, so reconnect can distinguish passed from not run.
-    const validationFeedback = feedback;
+    const validationFeedback = { ...feedback, reviewEvidence: { revision: state.draftSha, baseSha: state.commitSha, args, report } };
     if (context.activity) context.activity.liveState = { ...state, validationFeedback };
     emit(state, { type: "validation_completed", feedback, needsRepair });
     const needsFoundation = needsFoundationApproval(state);
