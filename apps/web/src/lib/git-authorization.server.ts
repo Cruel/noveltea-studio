@@ -24,6 +24,7 @@ export class GitAuthorizationService {
   readonly connections: GitConnectionService
   readonly oauth: GitOAuthFlow
   readonly independentProviders: GitProvider[]
+  private readonly provisioning = new Map<string, Promise<void>>()
   constructor(private readonly db: SharedDatabase<StudioDb>, private readonly config: OAuthConfig,
     private readonly auth: StudioAuth, readonly authority: LoginAuthority,
     providerOAuth: IndependentGitOAuth, key: Buffer | undefined,
@@ -53,6 +54,31 @@ export class GitAuthorizationService {
       id: r.id, provider: r.provider as GitProvider, remoteRepoId: r.remoteRepoId!,
       name: r.remoteFullName ?? r.remoteRepoId!, connectionId: r.connectionId,
     })), loginProviders: Object.keys(this.config.providers) as GitProvider[], independentProviders: this.independentProviders }
+  }
+  /** Materialize previously unused login identities at the authenticated request boundary.
+   * Existing rows, including disconnected or independent grants, are authoritative. */
+  async ensureLoginConnections(ownerId: string): Promise<void> {
+    const pending = this.provisioning.get(ownerId)
+    if (pending) return pending
+    const providers = Object.keys(this.config.providers)
+    if (!providers.length) return
+    const missing = () => this.db.read.selectFrom('accounts').select('accounts.id')
+      .where('accounts.userId', '=', ownerId).where('accounts.providerId', 'in', providers)
+      .where(({ not, exists, selectFrom }) => not(exists(selectFrom('gitConnections').select('id')
+        .whereRef('gitConnections.ownerId', '=', 'accounts.userId')
+        .whereRef('gitConnections.provider', '=', 'accounts.providerId')
+        .whereRef('gitConnections.providerAccountId', '=', 'accounts.accountId')))).execute()
+    const provision = async () => {
+      // Steady-state requests are read-only. Recheck under LoginAuthority to
+      // serialize with Better Auth callbacks/removal, then use owner guards.
+      if (!(await missing()).length) return
+      await this.authority.run(async () => {
+        for (const account of await missing()) await this.connections.authorizeLogin(ownerId, account.id, true)
+      })
+    }
+    const work = provision().finally(() => this.provisioning.delete(ownerId))
+    this.provisioning.set(ownerId, work)
+    return work
   }
   useLogin(ownerId: string, accountId: string) {
     return this.authority.run(() => this.connections.authorizeLogin(ownerId, accountId))

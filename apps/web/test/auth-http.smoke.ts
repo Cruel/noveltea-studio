@@ -137,7 +137,10 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
     assert.equal((await request(callback, a.cookie)).headers.get('location'), '/settings?section=git&gitResult=failed')
     assert.equal((await request(callback, a.cookie)).headers.get('location'), '/settings?section=git&gitResult=failed')
     assert.deepEqual((await (await request(git, b.cookie)).json()).connections, [])
-    assert.deepEqual((await (await request(git, a.cookie)).json()).connections, [])
+    const automaticallyConnected = (await (await request(git, a.cookie)).json()).connections
+    assert.equal(automaticallyConnected.length, 1)
+    assert.equal(automaticallyConnected[0].loginAccountId, loginAccount.id)
+    assert.equal(automaticallyConnected[0].state, 'reauthorize')
     const pi = '/api/pi-credentials'
     const credentialAction = (cookie: string, action: object, origin = base) => request(pi, cookie, {
       method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify(action),
@@ -249,8 +252,8 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
     await page.getByRole('button', { name: 'Link GitHub login' }).waitFor()
     assert.equal(await page.getByRole('button', { name: 'Link GitLab login' }).count(), 0)
     await page.getByRole('tab', { name: 'Git connections' }).click()
-    await page.getByRole('button', { name: 'Use login for Git' }).click()
     await page.getByText('Reauthorization required', { exact: true }).waitFor()
+    assert.equal(await page.getByRole('button', { name: 'Use login for Git' }).count(), 0)
     await page.getByRole('tab', { name: 'Model connections' }).waitFor()
     await page.getByRole('link', { name: 'NovelTea Studio home' }).waitFor()
     assert.equal(await page.getByRole('button', { name: 'Sign out', exact: true }).count(), 0)

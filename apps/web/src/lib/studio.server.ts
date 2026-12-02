@@ -66,6 +66,7 @@ export async function studioContext(request?: Request) {
   const services = await studioServices()
   const { store, config, auth } = services
   const user = await requireUser(store, config, auth, request ?? (config.mode === 'oauth' ? getRequest() : undefined))
+  await services.gitAuthorization?.ensureLoginConnections(user.id)
   return { ...services, user }
 }
 

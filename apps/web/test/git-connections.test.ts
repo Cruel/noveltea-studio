@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { randomBytes } from 'node:crypto'
+import { symmetricEncrypt } from 'better-auth/crypto'
 import { openCurrentTestDatabase } from './current-schema-fixture'
 import { withDisposablePostgres } from '../src/db/disposable-postgres'
 import type { DatabaseOptions } from '../src/db/kysely-connection'
@@ -148,8 +149,24 @@ async function sessionTest(options: DatabaseOptions) {
       return Response.json({ id: identity, login: 'work', username: 'work', state: 'active' })
     })
     const service = new GitAuthorizationService(shared, config, auth, new LoginAuthority(options), oauth, key)
-    const connection = await service.useLogin(user.id, github.id)
-    assert.equal(connection.loginAccountId, github.id)
+    // Already authorized login identities need no second activation step.
+    await ctx.internalAdapter.updateAccount(github.id, { accessToken: await symmetricEncrypt({ key: ctx.secretConfig, data: 'fixture-login-grant' }) })
+    await Promise.all([service.ensureLoginConnections(user.id), service.ensureLoginConnections(user.id)])
+    const initial = await service.view(user.id)
+    assert.equal(initial.connections.length, 2)
+    const connection = initial.connections.find(c => c.loginAccountId === github.id)!
+    assert.equal(connection.state, 'connected')
+    assert.equal(await service.connections.token(user.id, connection.id), 'fixture-login-grant')
+    assert.equal(initial.connections.find(c => c.loginAccountId === gitlab.id)?.state, 'reauthorize')
+    await service.connections.disconnect(user.id, connection.id)
+    await service.ensureLoginConnections(user.id)
+    assert.equal((await service.connections.get(user.id, connection.id)).state, 'disconnected')
+    // Even fresh login authorization cannot silently undo a disconnect.
+    await ctx.internalAdapter.updateAccount(github.id, { accessToken: await symmetricEncrypt({ key: ctx.secretConfig, data: 'fixture-new-grant' }), updatedAt: new Date(Date.now() + 1000) })
+    await service.ensureLoginConnections(user.id)
+    assert.equal((await service.connections.get(user.id, connection.id)).state, 'disconnected')
+    assert.equal((await service.useLogin(user.id, github.id)).id, connection.id)
+    assert.equal((await service.connections.get(user.id, connection.id)).state, 'connected')
     await assert.rejects(service.removeLogin(user.id, github.id, headers), /Independently authorize/)
     await assert.rejects(auth.api.unlinkAccount({ headers, body: { accountId: github.id } }))
     await db.insertInto('repositories').values({ id: 'repo', ownerId: user.id, sourceKind: 'remote', provider: 'github', remoteRepoId: '99', connectionId: connection.id, bindingState: 'bound', createdAt: now, updatedAt: now }).execute()
@@ -167,7 +184,9 @@ async function sessionTest(options: DatabaseOptions) {
     const response = await gitOAuthCallbackResponse(service, user.id, new Request(config.baseURL + '/api/git-authorization/callback/github?state=' + good + '&code=private-code'), 'github')
     assert.equal(response.headers.get('location'), '/settings?section=git&gitResult=connected')
     assert.equal((await service.connections.get(user.id, connection.id)).authorizationSource, 'independent')
+    await service.ensureLoginConnections(user.id)
     assert.equal(await service.connections.token(user.id, connection.id), 'private-access')
+    assert.equal((await service.connections.get(user.id, connection.id)).authorizationSource, 'independent')
     assert.equal((await auth.api.listUserAccounts({ headers })).length, 2)
     await service.removeLogin(user.id, github.id, headers)
     assert.equal((await auth.api.listUserAccounts({ headers })).length, 1)

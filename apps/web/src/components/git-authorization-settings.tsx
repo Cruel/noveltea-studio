@@ -81,10 +81,11 @@ function RepositoryBinding({ repo, connections, busy, onAction }: { repo: Reposi
 
 export function GitConnectionsView({ view, busy, onAction, onLink }: ViewProps) {
   return <div className="grid gap-4">
-    <Card><CardHeader><CardTitle>Git connections</CardTitle><CardDescription>Repository authorization does not grant Studio sign-in access. Disconnecting retains your Repository bindings and Story history.</CardDescription></CardHeader>
+    <Card><CardHeader><CardTitle>Git connections</CardTitle><CardDescription>Login identities automatically provide Git access. Additional identities can be authorized independently without granting Studio sign-in access. Disconnecting retains Repository bindings and Story history.</CardDescription></CardHeader>
       <CardContent className="grid gap-4">
         {view.connections.map(connection => <div key={connection.id} className="grid gap-2 border-b border-border pb-3">
           <div className="flex flex-wrap items-center gap-2"><Identity provider={connection.provider}>{label(connection)}</Identity>
+            {view.loginMethods.some(method => method.provider === connection.provider && method.providerAccountId === connection.providerAccountId) && <Badge variant="outline">Studio login</Badge>}
             <Badge variant="outline">{connection.authorizationSource === 'login' ? 'Login-backed' : 'Independent'}</Badge>
             <Badge variant={connection.state === 'connected' ? 'secondary' : 'outline'}>{connection.state === 'connected' ? 'Connected' : connection.state === 'reauthorize' ? 'Reauthorization required' : 'Disconnected'}</Badge>
           </div>
@@ -99,10 +100,6 @@ export function GitConnectionsView({ view, busy, onAction, onLink }: ViewProps) 
           </div>
         </div>)}
         {!view.connections.length && <p className="text-sm text-muted-foreground">No Git connections yet.</p>}
-        {view.loginMethods.filter(method => !view.connections.some(c => c.provider === method.provider && c.providerAccountId === method.providerAccountId)).map(method =>
-          <div key={method.id} className="flex flex-wrap items-center gap-2"><Identity provider={method.provider}>Account {method.providerAccountId}</Identity>
-            <Button variant="outline" size="sm" disabled={busy} onClick={() => onAction({ action: 'use-login', accountId: method.id })}>Use login for Git</Button>
-          </div>)}
         <div className="flex flex-wrap gap-2">{view.independentProviders.map(provider => <Button key={provider} variant="outline" disabled={busy}
           onClick={() => onAction({ action: 'authorize', provider })}><GitProviderIcon provider={provider} />Connect {names[provider]} identity</Button>)}</div>
         {!view.independentProviders.length && <p className="text-xs text-muted-foreground">Independent Git authorization is not configured. Ask the operator to enable independent provider clients.</p>}

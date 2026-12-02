@@ -257,9 +257,6 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
   const gitKey = randomBytes(32)
   const loginAccount = await ctx.internalAdapter.createAccount({ userId: user.id, providerId: provider, accountId: 'fixture-' + provider,
     accessToken: await symmetricEncrypt({ key: ctx.secretConfig, data: host.token }) })
-  await db.db.insertInto('gitConnections').values({ id: 'fixture-connection', ownerId: user.id, provider, providerAccountId: 'fixture-' + provider,
-    authorizationSource: 'login', state: 'connected', displayIdentity: null, loginAccountId: loginAccount.id, ciphertext: null, accessExpiresAt: null, refreshExpiresAt: null,
-    refreshLeaseId: null, refreshLeaseExpiresAt: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }).execute()
   const store = new StudioStore(db.shared)
   await store.ensureUser({ id: user.id, name: user.name, email: user.email, role: "author" })
   await store.setSettings(user.id, [{ id: 'fixture', name: 'Fixture', provider: 'test', modelId: 'scripted',
@@ -346,6 +343,16 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     }
     await page.goto(base)
     await page.getByRole('heading', { name: 'Dashboard', exact: true }).waitFor()
+    // No pre-seeded Git connection: first authenticated navigation must make
+    // the existing provider grant usable for the real Add Repository flow.
+    const authorization = await context.request.get(base + '/api/git-authorization')
+    assert.equal(authorization.status(), 200)
+    const { connections } = await authorization.json()
+    assert.equal(connections.length, 1)
+    const loginConnection = connections[0]
+    assert.equal(loginConnection.loginAccountId, loginAccount.id)
+    assert.equal(loginConnection.state, 'connected')
+    assert.equal(loginConnection.authorizationSource, 'login')
     await capture('empty')
     await page.getByRole('button', { name: 'Account', exact: true }).click()
     await page.getByRole('menuitem', { name: 'Settings', exact: true }).waitFor()
@@ -835,10 +842,10 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await page.getByText('Live', { exact: true }).waitFor()
     await page.goto(repositoryURL)
     await page.getByText('Unavailable bound connection', { exact: true }).waitFor({ state: 'attached' })
-    await page.getByLabel('Git identity').selectOption('fixture-connection')
+    await page.getByLabel('Git identity').selectOption(loginConnection.id)
     await page.getByRole('button', { name: 'Rebind', exact: true }).click()
     await page.waitForFunction(() => Array.from(document.querySelectorAll('button')).some(b => b.textContent === 'Refresh metadata' && !b.disabled) && Array.from(document.querySelectorAll('button')).some(b => b.textContent === 'Rebind' && b.disabled))
-    assert.equal((await store.getRepository(user.id, story.repositoryId))?.connectionId, 'fixture-connection')
+    assert.equal((await store.getRepository(user.id, story.repositoryId))?.connectionId, loginConnection.id)
     await page.getByRole('button', { name: 'Delete Repository', exact: true }).click()
     await page.getByRole('alertdialog').getByRole('button', { name: 'Delete Repository' }).click()
     await page.waitForURL(base + '/repos')

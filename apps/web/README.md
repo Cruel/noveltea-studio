@@ -16,7 +16,7 @@ Set `STUDIO_AUTH_MODE=oauth` in the root environment to test multi-user authenti
 - GitHub: `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` from a GitHub App with repository and pull-request permissions, not a classic OAuth App. Register the callback `<origin>/api/auth/callback/github`.
 - GitLab: `GITLAB_CLIENT_ID` and `GITLAB_CLIENT_SECRET` from an OAuth application with `api` and `write_repository` permissions. Register `<origin>/api/auth/callback/gitlab`.
 
-Use Connected Git Accounts to explicitly link the second provider, even when its email differs. OAuth mode disallows host-path repositories and does not use local Pi credentials. Model execution uses the encrypted per-user Pi credential vault. Better Auth's state and rate limits are stored in the shared Kysely database; raw Git provider tokens are not available through browser auth endpoints.
+Each configured GitHub or GitLab login identity automatically becomes a login-backed Git connection on its first authenticated Studio request. Link additional login methods in Settings even when their email differs, or authorize separate Git identities without granting sign-in access. Explicitly disconnected connections remain disconnected; automatic provisioning never replaces an independent grant or changes a Repository binding. OAuth mode disallows host-path repositories and does not use local Pi credentials. Model execution uses the encrypted per-user Pi credential vault. Better Auth's state and rate limits are stored in the shared Kysely database; raw Git provider tokens are not available through browser auth endpoints.
 
 After building, run `pnpm --filter @noveltea/studio test:auth:http` to verify the production authentication boundary without live provider credentials.
 

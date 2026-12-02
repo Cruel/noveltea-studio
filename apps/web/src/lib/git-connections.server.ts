@@ -145,13 +145,15 @@ export class GitConnectionService {
       return view(row)
     })
   }
-  async authorizeLogin(ownerId: string, loginAccountId: string) {
+  async authorizeLogin(ownerId: string, loginAccountId: string, onlyIfMissing = false) {
     return this.db.withWriteTransaction(guards(ownerId), async tx => {
       const account = await tx.selectFrom('accounts').select(['id', 'providerId', 'accountId', 'accessTokenExpiresAt', 'refreshTokenExpiresAt',
         'accessToken', 'refreshToken', 'updatedAt']).where('userId', '=', ownerId).where('id', '=', loginAccountId).executeTakeFirst()
       if (!account || !['github', 'gitlab'].includes(account.providerId)) throw error('Login method not found.', 404)
       const existing = await tx.selectFrom('gitConnections').selectAll().where('ownerId', '=', ownerId)
         .where('provider', '=', account.providerId).where('providerAccountId', '=', account.accountId).executeTakeFirst()
+      // Automatic provisioning must never replace an existing grant or undo a disconnect.
+      if (existing && onlyIfMissing) return view(existing)
       if (existing?.authorizationSource === 'independent') throw error('This identity already has independent Git authorization.')
       if (existing && existing.state !== 'connected' && account.updatedAt <= existing.updatedAt)
         throw error('Renew the login authorization with the provider before using it for Git.')
