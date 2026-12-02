@@ -62,3 +62,12 @@ Per-step alternating cache behavior in `shared`:
 - Fresh `C1` hit **4,736 / 4,906 (96.5%)** on Call 1 (vs 0 / 4,906 in baseline).
 
 Limitations: Single-sample live run; hit rates, provider-side cache misses (such as A2's miss above), and TTFT vary with provider load and model-chosen tool calls and are not guaranteed constants.
+
+## Follow-up: specialized Editorial review
+
+Final review lenses now preload distinct specialist procedures (see
+[Editorial review](editorial-review.md)); they have separate stable primed
+methodology fingerprints and cache keys rather than one shared key across
+the three lenses. Compatible sessions of a given lens can reuse their own
+prefix; warm repair rounds retain the original session and incremental
+diff behavior. The original live experiment above remains historical evidence.

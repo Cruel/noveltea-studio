@@ -11,8 +11,8 @@ import { StoryEngine, createPiRuntimeProvider, runNovelteaNarrative, createLocal
   type PiRuntimeProvider, type TurnEvent, type TurnState, type ReviewFeedback, type QuestionAnswer, type FoundationApprovalPrompt } from "../src/index.js";
 import { aggregateTranscripts, phases, readTranscripts, type ComparableScorecard } from "./benchmark-scorecard.js";
 
-import { createSubmitReviewTool, FINAL_REVIEW_LENSES } from "../src/editorial-review.js";
-import { buildRoleSystemAddendum } from "../src/pi-methodology.js";
+import { createSubmitReviewTool, FINAL_REVIEW_LENSES, REVIEW_PROCEDURES, type ReviewLens } from "../src/editorial-review.js";
+import { buildRoleMethodology } from "../src/pi-methodology.js";
 
 const enabled = process.env.NT_LIVE_TEST === "1";
 const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
@@ -328,14 +328,13 @@ test("phase3 controlled holistic versus three-lens final review", {
   const { repo, storyRoot, baseSha } = await prepareStory(workRoot, config.pin, source);
   const inventory = await resolveInstalledSkills({ skillsDir });
   const skills = [inventory.get("nt-catalog"), inventory.get("nt-narrative-review")];
-  const systemAddendum = await buildRoleSystemAddendum("reviewer", skills);
   const workspace = await createLocalWorkspaceBackend({ storyRoot, installedSkills: inventory, novelteaBinary: binary });
   const model = `${provider}/${config.model}`;
   const prompt = `Review the entire Story independently using nt-narrative-review.
 Turn objective: ${config.objective}
 Authoritative target Git SHA: ${baseSha}.
 Use noveltea_narrative context --kind review for whole-Story context.
-Inspect actual authored prose and trace playable branches. Cite specific record IDs or paths and explain causal defects. Submit exactly one verdict with submit_review. Reserve blockers for defects that must be fixed; put optional improvements in suggestions.`;
+Inspect actual authored prose and evidence required by the assigned procedure. Cite specific record IDs or paths and explain defects. Submit exactly one verdict with submit_review, with structured blockers and empty dispositions for this initial review. Reserve blockers for defects that must be fixed; put optional improvements in suggestions.`;
   const arms = [];
   for (const [name, lenses] of [
     ["holistic", [null]],
@@ -352,12 +351,13 @@ Inspect actual authored prose and trace playable branches. Cite specific record 
       try {
         const usage = await runtime.run({
           ownerId: "review-experiment", threadId: lensName, role: "reviewer",
-          sessionId: id, roleConfig: { model, thinking: config.thinking }, skills, systemAddendum,
+          sessionId: id, roleConfig: { model, thinking: config.thinking }, skills,
+          methodology: await buildRoleMethodology("reviewer", skills, lens ? REVIEW_PROCEDURES[lens[0] as ReviewLens] : undefined),
           extensions: [], remainingBudget: { maxWallTimeMs: 15 * 60_000 },
           signal: AbortSignal.timeout(15 * 60_000),
           tools: [...createPiWorkspaceTools(workspace, { profile: "read-only", gitDiffRange: { baseSha, targetSha: baseSha } }),
-            createSubmitReviewTool(review => reviews.push(review))],
-          prompt: prompt + (lens ? `\nLens: ${lens[1]}.` : "\nCover continuity, branch knowledge, clue/choice/puzzle fairness, voice, pacing and setting together."),
+            createSubmitReviewTool(review => reviews.push(review), { lens: lens ? lens[0] as ReviewLens : undefined, revision: baseSha })],
+          prompt: prompt + (lens ? `\nLens: ${lens[1]}. Use only your preloaded procedure; report significant incidental defects without repeating other lenses.` : "\nCover continuity, branch knowledge, clue/choice/puzzle fairness, voice, pacing and setting together."),
         });
         return { lens: lensName, usage, reviews, passed: reviews.length === 1 && !usage.stoppedForBudget };
       } catch (cause) {

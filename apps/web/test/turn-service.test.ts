@@ -28,6 +28,13 @@ import type { TurnService, ThreadView, ServiceEvent } from '../src/lib/turn-serv
 const record = (type: string, name: string, fields: string, body: string) =>
   `---\nschema: '0.1'\ntype: ${type}\nid: ${type}.${name}\ntitle: ${name}\nstatus: draft\ndecisions: []\n${fields}---\n${body}\n`
 async function tool(request: PiRunRequest, name: string, args: Record<string, unknown> = {}) {
+  if (name === "submit_review" && !("dispositions" in args) && Array.isArray(args.blockers)) {
+    const prior = JSON.parse(request.prompt.match(/Previous unresolved findings \(JSON\): (.*)\n/)?.[1] ?? "[]") as { id: string; summary: string }[];
+    const summaries = args.blockers as string[];
+    args = { ...args, blockers: summaries.filter(summary => !prior.some(f => f.summary === summary)).map(summary => ({
+      summary, paths: ["characters/mara.md"], evidence: summary, resolution: summary,
+    })), dispositions: prior.map(f => ({ id: f.id, status: summaries.includes(f.summary) ? "unresolved" : "resolved", evidence: "Scripted current-revision check" })) };
+  }
   const match = request.tools.find(candidate => candidate.name === name)
   assert.ok(match, 'Expected tool ' + name)
   return match.execute('scripted', args, undefined, undefined, {} as Parameters<typeof match.execute>[4])
@@ -78,6 +85,12 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     await writeFile(join(source, 'creative-direction/harbor.md'), record('creative-direction', 'harbor',
       'premise: A watchkeeper races the tide.\ncentral_conflict: The fleet cannot see the fog bank.\ngenre: Adventure\ntone: Quiet tension\nplayer_experience: Warn the fleet.\nscope: One evening on the quay.\n', 'Mara keeps watch.'))
     for (const name of ACTIVE_NOVELTEA_SKILLS) {
+      if (name === "nt-narrative-review") {
+        await mkdir(join(skillsDir, name, "references"), { recursive: true });
+        for (const procedure of ["continuity.md", "player-experience.md", "narrative-craft.md"]) {
+          await writeFile(join(skillsDir, name, "references", procedure), "# " + procedure + " procedure");
+        }
+      }
       await mkdir(join(skillsDir, name), { recursive: true })
       await writeFile(join(skillsDir, name, 'SKILL.md'), '# ' + name)
     }
@@ -535,6 +548,12 @@ async function hitlFixture(t: import('node:test').TestContext, steps: Step[], ex
   git(source, 'add', '.'); git(source, 'commit', '--allow-empty', '-qm', 'Initial')
   const base = git(source, 'rev-parse', 'HEAD')
   for (const name of ACTIVE_NOVELTEA_SKILLS) {
+    if (name === "nt-narrative-review") {
+      await mkdir(join(skillsDir, name, "references"), { recursive: true });
+      for (const procedure of ["continuity.md", "player-experience.md", "narrative-craft.md"]) {
+        await writeFile(join(skillsDir, name, "references", procedure), "# " + procedure + " procedure");
+      }
+    }
     await mkdir(join(skillsDir, name), { recursive: true })
     await writeFile(join(skillsDir, name, 'SKILL.md'), '# ' + name)
   }

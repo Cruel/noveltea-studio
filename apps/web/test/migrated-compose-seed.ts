@@ -44,6 +44,12 @@ try {
 } finally { await conn.shared.close() }
 const skillsDir = '/tmp/cert-skills', agentDir = '/tmp/cert-pi'
 for (const name of ACTIVE_NOVELTEA_SKILLS) {
+  if (name === "nt-narrative-review") {
+    await mkdir(join(skillsDir, name, "references"), { recursive: true });
+    for (const procedure of ["continuity.md", "player-experience.md", "narrative-craft.md"]) {
+      await writeFile(join(skillsDir, name, "references", procedure), "# " + procedure + " procedure");
+    }
+  }
   await mkdir(join(skillsDir, name), { recursive: true }); await writeFile(join(skillsDir, name, 'SKILL.md'), '# ' + name)
 }
 const model = await localModelFixture(agentDir)

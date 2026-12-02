@@ -45,7 +45,7 @@ type Step = (request: PiRunRequest) => Promise<unknown>
 const dispatch = (objective: string, review = 'trivial', skill = 'nt-narrative-composition'): Step =>
   request => tool(request, 'dispatch_units', { units: [{ objective, skills: [skill], review }] })
 const finish: Step = request => tool(request, 'complete_turn')
-const pass: Step = request => tool(request, 'submit_review', { verdict: 'pass', summary: 'Works', blockers: [], suggestions: [] })
+const pass: Step = request => tool(request, 'submit_review', { verdict: 'pass', summary: 'Works', blockers: [], dispositions: [], suggestions: [] })
 const edit = (path: string, oldText: string, newText: string): Step =>
   request => tool(request, 'edit', { path, oldText, newText })
 async function freePort() {
@@ -1161,7 +1161,7 @@ for (const mobile of [false, true]) {
       const unit = (objective: string, review = 'trivial', skill = 'nt-narrative-composition') => ({ name: 'dispatch_units', args: { units: [{ objective, skills: [skill], review }] } })
       const change = (path: string, oldText: string, newText: string) => ({ name: 'edit', args: { path, oldText, newText } })
       const done = { name: 'complete_turn' }
-      const reviewPass = { name: 'submit_review', args: { verdict: 'pass', summary: 'Works', blockers: [], suggestions: [] } }
+      const reviewPass = { name: 'submit_review', args: { verdict: 'pass', summary: 'Works', blockers: [], dispositions: [], suggestions: [] } }
       async function send(prompt: string) {
         await composer.fill(prompt)
         await page.getByRole('button', { name: 'Send', exact: true }).click()

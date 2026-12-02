@@ -185,12 +185,12 @@ function wrapObservingRuntime(
           toolCounts[tool.name] = (toolCounts[tool.name] ?? 0) + 1;
           const result = await tool.execute(...args);
           if (tool.name === "submit_review" && args[1] && typeof args[1] === "object") {
-            const candidate = args[1] as Partial<ReviewFeedback>;
+            const candidate = args[1] as { verdict?: string; summary?: string; blockers?: { summary: string }[]; dispositions?: { id: string; status: string }[]; suggestions?: string[] };
             if (candidate.verdict === "pass" || candidate.verdict === "revise") {
               reviews.push({
                 verdict: candidate.verdict,
                 summary: String(candidate.summary ?? ""),
-                blockers: Array.isArray(candidate.blockers) ? candidate.blockers.map(String) : [],
+                blockers: [...(candidate.blockers ?? []).map(f => f.summary), ...(candidate.dispositions ?? []).filter(d => d.status === "unresolved").map(d => d.id)],
                 suggestions: Array.isArray(candidate.suggestions) ? candidate.suggestions.map(String) : [],
               });
             }

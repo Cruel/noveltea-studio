@@ -107,7 +107,8 @@ test("createPiRuntimeProvider reuses persisted writer sessions across revision r
             arguments: {
               verdict: "revise",
               summary: "Setting drift: rain contradicts snowbound setting.",
-              blockers: ["Replace rain-slick with snowbound harbor."],
+              blockers: [{ summary: "Replace rain-slick with snowbound harbor.", paths: ["characters/mara.md"], evidence: "rain-slick contradicts setting", resolution: "description says snowbound" }],
+              dispositions: [],
               suggestions: [],
             },
           },
@@ -124,7 +125,7 @@ test("createPiRuntimeProvider reuses persisted writer sessions across revision r
           arguments: {
             verdict: "pass",
             summary: "Setting drift resolved.",
-            blockers: [],
+            blockers: [], dispositions: [{ id: "unit-r1-1", status: "resolved", evidence: "Description now snowbound." }],
             suggestions: [],
           },
         },
@@ -642,6 +643,12 @@ async function createFixture(t: TestContext) {
   );
 
   for (const name of ACTIVE_NOVELTEA_SKILLS) {
+    if (name === "nt-narrative-review") {
+      await mkdir(join(skillsDir, name, "references"), { recursive: true });
+      for (const procedure of ["continuity.md", "player-experience.md", "narrative-craft.md"]) {
+        await writeFile(join(skillsDir, name, "references", procedure), "# " + procedure + " procedure");
+      }
+    }
     await mkdir(join(skillsDir, name, "references"), { recursive: true });
     const disableLine = name === "nt-story-orchestrate" ? "disable-model-invocation: true\n" : "";
     await writeFile(
@@ -820,7 +827,7 @@ test("createPiRuntimeProvider executes a StoryEngine Turn with per-role models, 
             arguments: {
               verdict: "pass",
               summary: "Typo fixed cleanly.",
-              blockers: [],
+              blockers: [], dispositions: [],
               suggestions: [],
             },
           },
@@ -1384,4 +1391,38 @@ test("a recovered warm planner branches from the acknowledged decision, not an u
   assert.equal(fake.calls.length, 3);
   const paths = (await readdir(f.sessionsDir, { recursive: true })).filter(path => path.endsWith(".jsonl"));
   assert.equal(paths.length, 1, "Recovery retains the same SDK transcript");
+});
+
+test("missing warm review transcript restores initial-review tools and prompt instead of the incremental default", async t => {
+  const f = await createFixture(t);
+  const model = makeModel("openai-codex", "gpt-6.2-sol");
+  const seen: string[] = [];
+  const fake = createFakeModelRuntime([model], (_call, i) => i % 2 === 0
+    ? { toolCalls: [{ name: "git_diff", arguments: {} }] }
+    : { text: "Reviewed." });
+  const inventory = await resolveInstalledSkills({ skillsDir: f.skillsDir });
+  const makeTool = (mode: string) => ({
+    name: "git_diff", label: "Git Diff", description: mode,
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+    async execute() { seen.push(mode); return { content: [{ type: "text" as const, text: mode }], details: undefined }; },
+  }) as import("../src/pi-runtime.js").PiRunRequest["tools"][number];
+  const provider = createPiRuntimeProvider({ sessionsDir: f.sessionsDir, modelRuntime: () => fake.runtime });
+  const run = () => provider.run({
+    ownerId: "owner", threadId: "thread", sessionId: "reviewer", role: "reviewer",
+    roleConfig: { model: "openai-codex/gpt-6.2-sol" }, skills: [inventory.get("nt-catalog"), inventory.get("nt-narrative-review")],
+    prompt: "Incremental review marker", fullPromptFallback: "Initial review marker",
+    tools: [makeTool("incremental")], fullPromptFallbackTools: [makeTool("initial")],
+    extensions: [], signal: new AbortController().signal, remainingBudget: {},
+  });
+  await run();
+  await run();
+  for (const path of (await readdir(f.sessionsDir, { recursive: true })).filter(path => path.endsWith(".jsonl"))) {
+    await rm(join(f.sessionsDir, path));
+  }
+  await run();
+  assert.deepEqual(seen, ["initial", "incremental", "initial"]);
+  assert.match(JSON.stringify(fake.calls[0]!.context.messages), /Initial review marker/);
+  assert.match(JSON.stringify(fake.calls[2]!.context.messages), /Incremental review marker/);
+  assert.match(JSON.stringify(fake.calls[4]!.context.messages), /Initial review marker/);
+  assert.doesNotMatch(JSON.stringify(fake.calls[4]!.context.messages), /Incremental review marker/);
 });

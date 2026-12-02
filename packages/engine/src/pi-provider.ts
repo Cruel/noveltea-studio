@@ -428,6 +428,7 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
         sessionManager = undefined;
       }
       const freshSession = !sessionManager;
+      const runTools = freshSession ? request.fullPromptFallbackTools ?? request.tools : request.tools;
       if (!sessionManager) {
         // A logical writer session survives graph checkpoints, but a methodology revision
         // starts a genuinely new SDK session and cache identity.
@@ -481,7 +482,7 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
           credentialScopeTag,
           localSessionId: sessionManager.getSessionId(),
           primedMethodologyFingerprint: methodology.primedFingerprint,
-          fallbackTools: request.tools,
+          fallbackTools: runTools,
         },
         {
           authSource: ambientAuth?.source ?? "ambient",
@@ -539,7 +540,7 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
       let acceptedControl = false;
       const controlNames = new Set(["ask_author", "dispatch_units", "complete_turn", "submit_review"]);
       const mutationNames = new Set(["write", "edit", "move", "delete"]);
-      const customTools = request.tools.map((tool) => {
+      const customTools = runTools.map((tool) => {
         if (!controlNames.has(tool.name)) return tool;
         return {
           ...tool,

@@ -1,3 +1,4 @@
+import { consolidatedRepairFindings } from "./editorial-review.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Command, END, interrupt, type LangGraphRunnableConfig } from "@langchain/langgraph";
@@ -470,7 +471,7 @@ export function createTurnNodes(
     const authorPrompts: QuestionSetPrompt[] = [];
     let completed: boolean;
     try {
-      const blockers = state.reviewerFeedback.flatMap((review) => review.blockers);
+      const blockers = consolidatedRepairFindings(state.reviewerFeedback);
       const repair = blockers.length > 0;
       const skillNames = new Set<NovelTeaSkillName>(["nt-catalog", ...unit.skills]);
       if (repair) skillNames.delete("nt-narrative-review");
@@ -484,7 +485,7 @@ export function createTurnNodes(
       const assignment = repair
         ? `Repair assignment: Resolve these Editorial review blockers in the Story: ${JSON.stringify(blockers)}\n` +
           (unit.reviewOnly ? "" : `Original Work unit deliverable: ${unit.objective}\n`) +
-          "Inspect only the relevant records and dependencies, make the smallest coherent corrections, and preserve unrelated Story content."
+          "Group related findings that share a root cause without dropping any ID or resolution condition. Inspect only relevant records and dependencies, make the smallest coherent corrections, and preserve unrelated Story content. Before finishing, verify every assigned finding against the actual edited files and affected histories; explicitly check all occurrences of contradictory prose and matching state/knowledge effects. Summarize each finding ID and the evidence of its repair or remaining limitation."
         : `Work unit: ${unit.objective}`;
       completed = await runPi(state, context, {
         role: "author", sessionId: writerSessionId,

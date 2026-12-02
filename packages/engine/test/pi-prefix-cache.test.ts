@@ -135,6 +135,12 @@ async function createSkillsFixture(t: TestContext) {
   await mkdir(storyRoot, { recursive: true });
   await mkdir(sessionsDir, { recursive: true });
   for (const name of ACTIVE_NOVELTEA_SKILLS) {
+    if (name === "nt-narrative-review") {
+      await mkdir(join(skillsDir, name, "references"), { recursive: true });
+      for (const procedure of ["continuity.md", "player-experience.md", "narrative-craft.md"]) {
+        await writeFile(join(skillsDir, name, "references", procedure), "# " + procedure + " procedure");
+      }
+    }
     await mkdir(join(skillsDir, name, "references"), { recursive: true });
     await writeFile(
       join(skillsDir, name, "SKILL.md"),
@@ -874,7 +880,7 @@ function codexToolCallSseResponse(name: string, args: Record<string, unknown>, c
   return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 }
 
-test("StoryEngine 3-lens Editorial review over Codex SSE shares one reviewer cache key across all lenses while isolating planner keys", async (t) => {
+test("StoryEngine 3-lens Editorial review over Codex SSE uses separate stable specialist cache keys while isolating planner keys", async (t) => {
   const f = await createSkillsFixture(t);
   await mkdir(join(f.storyRoot, "characters"), { recursive: true });
   await mkdir(join(f.storyRoot, "creative-direction"), { recursive: true });
@@ -933,7 +939,7 @@ test("StoryEngine 3-lens Editorial review over Codex SSE shares one reviewer cac
       reviewerKeys.push(key);
       return codexToolCallSseResponse(
         "submit_review",
-        { verdict: "pass", summary: "Clean review.", blockers: [], suggestions: [] },
+        { verdict: "pass", summary: "Clean review.", blockers: [], dispositions: [], suggestions: [] },
         `rev_${seq}`,
       );
     }
@@ -969,6 +975,26 @@ test("StoryEngine 3-lens Editorial review over Codex SSE shares one reviewer cac
   assert.equal(plannerKeys.length, 2);
   assert.equal(new Set(plannerKeys).size, 1);
   assert.equal(reviewerKeys.length, 3);
-  assert.equal(new Set(reviewerKeys).size, 1, "All three concurrent final-review lenses must share one cache key");
+  assert.equal(new Set(reviewerKeys).size, 3, "Each distinct specialist methodology has its own cache key");
   assert.notEqual(plannerKeys[0], reviewerKeys[0], "Planner and reviewer must use separate cache keys");
+});
+
+test("assigned Editorial procedure is preloaded once and its revision invalidates only the compatible specialist template", async t => {
+  const { skillsDir, inventory } = await createSkillsFixture(t);
+  const skills = [inventory.get("nt-catalog"), inventory.get("nt-narrative-review")];
+  const continuity = await buildRoleMethodology("reviewer", skills, "continuity.md");
+  const craft = await buildRoleMethodology("reviewer", skills, "narrative-craft.md");
+  assert.match(continuity.fullPrompt, /# continuity\.md procedure/);
+  assert.doesNotMatch(continuity.fullPrompt, /# (narrative-craft|player-experience)\.md procedure/);
+  assert.match(craft.fullPrompt, /# narrative-craft\.md procedure/);
+  assert.notEqual(continuity.primedFingerprint, craft.primedFingerprint);
+  assert.equal((await buildRoleMethodology("reviewer", skills, "continuity.md")).fullFingerprint, continuity.fullFingerprint);
+  await writeFile(join(skillsDir, "nt-narrative-review/references/narrative-craft.md"), "# Updated craft");
+  assert.equal((await buildRoleMethodology("reviewer", skills, "continuity.md")).fullFingerprint, continuity.fullFingerprint);
+  assert.notEqual((await buildRoleMethodology("reviewer", skills, "narrative-craft.md")).fullFingerprint, craft.fullFingerprint);
+  const standard = await buildRoleMethodology("reviewer", skills);
+  assert.doesNotMatch(standard.fullPrompt, /Assigned specialist review procedure/);
+  for (const name of ["continuity.md", "narrative-craft.md", "player-experience.md"]) {
+    assert.ok(standard.fullPrompt.includes("skill://nt-narrative-review/references/" + name));
+  }
 });

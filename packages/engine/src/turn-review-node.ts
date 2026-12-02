@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Command, Send, type LangGraphRunnableConfig } from "@langchain/langgraph";
 import { formatAuthorContext } from "./author-prompt.js";
-import { createSubmitReviewTool, FINAL_REVIEW_LENSES, type ReviewFeedback, type ReviewLens } from "./editorial-review.js";
+import { createSubmitReviewTool, FINAL_REVIEW_LENSES, REVIEW_PROCEDURES, previousReviewFindings, activeReviewFindings, consolidatedRepairFindings, type ReviewFeedback, type ReviewLens } from "./editorial-review.js";
 import { readDraftValidation, type ValidationFeedback } from "./draft-validation.js";
 import { buildRoleMethodology } from "./pi-methodology.js";
 import { openThreadWorktree } from "./thread-worktree.js";
@@ -42,7 +42,7 @@ export function createReviewNode({
     const reviews: ReviewFeedback[] = [];
     const key = lens ?? "unit";
     const skills = [inventory.get("nt-catalog"), inventory.get("nt-narrative-review")];
-    const methodology = await buildRoleMethodology("reviewer", skills);
+    const methodology = await buildRoleMethodology("reviewer", skills, lens ? REVIEW_PROCEDURES[lens] : undefined);
     const skillFingerprint = methodology.fullFingerprint;
     const previous = state.reviewerSessionIds?.[key];
     const session: ReviewerSession = previous?.skillFingerprint === skillFingerprint
@@ -57,6 +57,17 @@ export function createReviewNode({
       ? `Previous reviewed SHA: ${previousSha}. Changed Story files (JSON paths): ${JSON.stringify(changedPaths)}. Earlier file snapshots in conversation history may be stale; re-read changed or otherwise affected records at the authoritative revision before relying on them.\n`
       : "";
     const lensLabel = lens ? `Lens: ${FINAL_REVIEW_LENSES[lens]}.\n` : "";
+    const previousFeedback = state.reviewRound > 0 ? state.reviewerFeedback[lens ? finalReviewLenses.indexOf(lens) : 0] : undefined;
+    const findings = previousReviewFindings(previousFeedback, key, previousSha ?? baseSha);
+    const activeFindings = activeReviewFindings(findings);
+    const priorFindingsNotice = `Previous unresolved findings (JSON): ${JSON.stringify(activeFindings)}\n`;
+    const submit = createSubmitReviewTool(review => reviews.push(review), {
+      lens, revision: targetSha, round: state.reviewRound + 1, previous: findings,
+    });
+    const reviewTools = (incrementalBaseSha?: string) => [
+      ...createPiWorkspaceTools(workspace, { profile: "read-only", gitDiffRange: { baseSha, targetSha, incrementalBaseSha } }),
+      submit,
+    ];
     const foundationApproval = state.approvedFoundationDraftSha
       ? (state.approvedFoundationDraftSha === targetSha
         ? "Host-approved Foundation: the author approved this exact staged revision; status: approved is required and supersedes earlier instructions to keep the Foundation proposed. Do not request a downgrade or repeat approval merely because earlier instructions predate acceptance. Inspect for substantive defects normally.\n"
@@ -66,40 +77,35 @@ export function createReviewNode({
     const nativeEvidence = validated?.revision === targetSha
       ? `Host native validation for exact target ${targetSha} (baseline ${validated.baseSha}; arguments ${JSON.stringify(validated.args)}): ${JSON.stringify(validated.report)}. Reuse this evidence; rerun only for additional scope or specific diagnostics. This is not an Editorial verdict.\n`
       : "";
-    const verdictInstruction = nativeEvidence + foundationApproval + "Submit exactly one verdict with submit_review. Reserve blockers for defects that must be fixed before the Work unit is complete. Put optional improvements in suggestions.";
+    const verdictInstruction = nativeEvidence + foundationApproval + priorFindingsNotice + "Submit exactly one verdict with submit_review. Report only new distinct blockers with paths, concrete evidence and resolution conditions. Supply one disposition for every previous unresolved ID; do not repeat it as a new blocker. Verify each against current evidence, record unresolved if still present, and report new regressions separately. Put optional improvements in suggestions.";
     // The first pending plan entry is the active Work unit; the rest are deferred.
     const deferred = state.plan.filter(({ status }) => status === "pending").slice(1)
       .map(({ title, objective }) => ({ title, objective }));
     const fullPrompt = (lens
-        ? `Review the entire Story independently using nt-narrative-review. ${lensLabel}`
+        ? `Review the entire Story independently using nt-narrative-review, restricted to your assigned lens. ${lensLabel}`
         : "Review the staged Work unit independently using nt-narrative-review.\n") +
         `Turn objective: ${state.objective}\n` +
         `Work unit: ${unit.objective}${unit.milestone ? `\nMilestone: ${unit.milestone.id}` : ""}${formatAuthorContext(state.authorResponses)}\n` +
         `Inspect git_diff for ${baseSha}..${targetSha}. Authoritative target Git SHA: ${targetSha}.\n` +
         revisionNotice +
         (lens
-          ? "Use noveltea_narrative context --kind review for whole-Story context.\n"
+          ? "Use noveltea_narrative context --kind review for whole-Story context, then inspect evidence relevant to your lens only. Do not repeat other lenses’ procedures; report significant incidental defects if encountered.\n"
           : `Remaining pending plan obligations (deferred): ${JSON.stringify(deferred)}\n` +
-            "Evaluate the staged diff against this Work unit's deliverable. Inspect affected records and focused context as needed, rather than re-reading the whole Story. " +
+            "Evaluate the staged diff against this Work unit's deliverable. Select only relevant specialist review procedures, or a focused consistency check for a simple change. Inspect affected records and focused context as needed, rather than re-reading the whole Story. " +
             "Do not raise blockers solely because explicitly deferred downstream work is not yet complete.\n") +
         verdictInstruction;
     const prompt = priorSha
       ? lensLabel + `Editorial re-review, round ${state.reviewRound + 1}. Authoritative target Git SHA: ${targetSha}.\n` +
         revisionNotice +
-        `Inspect git_diff with scope: "incremental" for ${priorSha}..${targetSha}, and scope: "full" (default) for ${baseSha}..${targetSha}. Expand inspection across routes or lenses whenever needed; independently verify that blockers are resolved and no regressions were introduced.\n` +
+        `Inspect git_diff (incremental by default) for ${priorSha}..${targetSha}. Reuse your earlier review; request scope: "full" only for a specific evidence gap that requires the original baseline, preferably with a file path. Verify previous findings and affected dependencies; investigate regressions within your scope.\n` +
         formatAuthorContext(state.authorResponses) + "\n" + verdictInstruction
       : fullPrompt;
     const completed = await runPi(state, context, {
       role: "reviewer", sessionId: session.sessionId,
       skills, methodology,
-      tools: [
-        ...createPiWorkspaceTools(workspace, {
-          profile: "read-only", gitDiffRange: { baseSha, targetSha, incrementalBaseSha },
-        }),
-        createSubmitReviewTool((review) => { reviews.push(review); }),
-      ],
+      tools: reviewTools(incrementalBaseSha),
       prompt,
-      ...(priorSha ? { fullPromptFallback: fullPrompt } : {}),
+      ...(priorSha ? { fullPromptFallback: fullPrompt, fullPromptFallbackTools: reviewTools() } : {}),
     }, lens);
     if (!completed) return { session };
     if (reviews.length !== 1) throw new Error("Reviewer must submit exactly one Editorial verdict.");
@@ -114,7 +120,7 @@ export function createReviewNode({
     emit(state, { type: "review_completed", reviewRound: state.reviewRound + 1, feedback: reviewerFeedback });
     const unit = state.activeUnits[0]!;
     const update = { reviewerFeedback, reviewRound: state.reviewRound + 1 };
-    const blockers = reviewerFeedback.flatMap((review) => review.blockers);
+    const blockers = consolidatedRepairFindings(reviewerFeedback).map(f => f.summary);
     if (!blockers.length) return update;
     if (update.reviewRound >= MAX_REVIEW_ROUNDS) {
       // Only the first review-only round can run without a draft. Every

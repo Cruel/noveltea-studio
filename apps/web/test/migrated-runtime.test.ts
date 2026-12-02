@@ -90,6 +90,12 @@ for (const backend of ['sqlite', 'postgres'] as const) test('populated ' + backe
     git(repo, 'worktree', 'add', '-b', branch, worktree)
     git(repo, 'worktree', 'add', '-b', 'studio/' + interruptedKey.threadId, interruptedWorktree)
     for (const name of ACTIVE_NOVELTEA_SKILLS) {
+      if (name === "nt-narrative-review") {
+        await mkdir(join(skillsDir, name, "references"), { recursive: true });
+        for (const procedure of ["continuity.md", "player-experience.md", "narrative-craft.md"]) {
+          await writeFile(join(skillsDir, name, "references", procedure), "# " + procedure + " procedure");
+        }
+      }
       await mkdir(join(skillsDir, name), { recursive: true }); await writeFile(join(skillsDir, name, 'SKILL.md'), '# ' + name)
     }
     const legacy = openSchemaConnection<any>(state.options)

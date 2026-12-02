@@ -674,6 +674,7 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
         ...review,
         blockers: [...review.blockers],
         suggestions: [...review.suggestions],
+        ...(review.findings ? { findings: structuredClone(review.findings) } : {}),
       })),
       reviewLensFeedback: structuredClone(reviewLensFeedback),
       validationFeedback: sourceState.validationFeedback ? structuredClone(sourceState.validationFeedback) : null,

@@ -64,6 +64,12 @@ async function createStoryFixture(t: TestContext) {
     "---\nschema: '0.1'\ntype: creative-direction\nid: creative-direction.harbor\ntitle: harbor\nstatus: draft\ndecisions: []\npremise: A watchkeeper races the tide.\ncentral_conflict: The fleet cannot see the fog bank.\ngenre: Adventure\ntone: Quiet tension\nplayer_experience: Warn the fleet.\nscope: One evening on the quay.\n---\nMara keeps watch until the fleet comes home.\n",
   );
   for (const name of ACTIVE_NOVELTEA_SKILLS) {
+    if (name === "nt-narrative-review") {
+      await mkdir(join(skillsDir, name, "references"), { recursive: true });
+      for (const procedure of ["continuity.md", "player-experience.md", "narrative-craft.md"]) {
+        await writeFile(join(skillsDir, name, "references", procedure), "# " + procedure + " procedure");
+      }
+    }
     await mkdir(join(skillsDir, name), { recursive: true });
     await writeFile(join(skillsDir, name, "SKILL.md"), `# ${name}\n`);
   }
@@ -182,17 +188,17 @@ test("StoryEngine nests LangGraph node spans with Pi agent, LLM, and tool spans 
     {
       expectedExtensions: 1,
       toolName: "submit_review",
-      args: { verdict: "pass", summary: "Lens 1 passed.", blockers: [], suggestions: [] },
+      args: { verdict: "pass", summary: "Lens 1 passed.", blockers: [], dispositions: [], suggestions: [] },
     },
     {
       expectedExtensions: 1,
       toolName: "submit_review",
-      args: { verdict: "pass", summary: "Lens 2 passed.", blockers: [], suggestions: [] },
+      args: { verdict: "pass", summary: "Lens 2 passed.", blockers: [], dispositions: [], suggestions: [] },
     },
     {
       expectedExtensions: 1,
       toolName: "submit_review",
-      args: { verdict: "pass", summary: "Lens 3 passed.", blockers: [], suggestions: [] },
+      args: { verdict: "pass", summary: "Lens 3 passed.", blockers: [], dispositions: [], suggestions: [] },
     },
     {
       expectedExtensions: 1,

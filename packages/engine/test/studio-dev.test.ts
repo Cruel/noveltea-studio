@@ -46,6 +46,12 @@ async function createStudioFixture(t: TestContext) {
     "---\nschema: '0.1'\ntype: creative-direction\nid: creative-direction.harbor\ntitle: harbor\nstatus: approved\ndecisions:\n  - id: signal\n    statement: Mara signals by flag.\n    origin: user\n    authority: user-protected\npremise: A watchkeeper races the tide.\ncentral_conflict: The fleet cannot see the fog bank.\ngenre: Adventure\ntone: Quiet tension\nplayer_experience: Warn the fleet.\nscope: One evening on the quay.\n---\nMara keeps watch until the fleet comes home.\n",
   );
   for (const name of ACTIVE_NOVELTEA_SKILLS) {
+    if (name === "nt-narrative-review") {
+      await mkdir(join(skillsDir, name, "references"), { recursive: true });
+      for (const procedure of ["continuity.md", "player-experience.md", "narrative-craft.md"]) {
+        await writeFile(join(skillsDir, name, "references", procedure), "# " + procedure + " procedure");
+      }
+    }
     await mkdir(join(skillsDir, name), { recursive: true });
     await writeFile(join(skillsDir, name, "SKILL.md"), `# ${name}\n`);
   }
@@ -130,7 +136,7 @@ export default {
         await callTool(request.tools, "submit_review", {
           verdict: "pass",
           summary: "Editorial check passed.",
-          blockers: [],
+          blockers: [], dispositions: [],
           suggestions: [],
         });
         return { tokens: 12, costUsd: 0.001 };

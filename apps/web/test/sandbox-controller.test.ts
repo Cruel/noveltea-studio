@@ -41,6 +41,12 @@ async function fixture(t: TestContext, real: boolean, options?: DatabaseOptions)
   for (const name of ACTIVE_NOVELTEA_SKILLS) {
     await mkdir(join(skills.path, name), { recursive: true })
     await writeFile(join(skills.path, name, 'SKILL.md'), '# ' + name)
+    if (name === 'nt-narrative-review') {
+      await mkdir(join(skills.path, name, 'references'), { recursive: true })
+      for (const procedure of ['continuity.md', 'player-experience.md', 'narrative-craft.md']) {
+        await writeFile(join(skills.path, name, 'references', procedure), '# ' + procedure + ' procedure')
+      }
+    }
   }
   await store.ensureUser({ id: 'owner', name: 'Owner', email: 'owner@example.test', role: 'admin' })
   await store.ensureUser({ id: 'other', name: 'Other', email: 'other@example.test', role: 'author' })
@@ -263,7 +269,7 @@ test('Delegated Foundation approval promotes status to approved through a Docker
         } else if (request.role === 'author') {
           await tool(request, 'write', { path: 'creative-direction/harbor.md', content: draftFoundation })
         } else {
-          await tool(request, 'submit_review', { verdict: 'pass', summary: 'Looks good.', blockers: [], suggestions: [] })
+          await tool(request, 'submit_review', { verdict: 'pass', summary: 'Looks good.', blockers: [], dispositions: [], suggestions: [] })
         }
         return { tokens: 5, costUsd: 0.01 }
       },
@@ -515,7 +521,7 @@ for (const real of [false, true]) {
           assert.match(JSON.stringify(await tool(request, 'read', { path: 'characters/mara.md' })), /harbor/)
           assert.match(JSON.stringify(await tool(request, 'git_diff')), /harbor/)
           await tool(request, 'noveltea_narrative', { subcommand: 'context', args: ['--kind', 'review'] })
-          await tool(request, 'submit_review', { verdict: 'pass', summary: 'Good.', blockers: [], suggestions: [] })
+          await tool(request, 'submit_review', { verdict: 'pass', summary: 'Good.', blockers: [], dispositions: [], suggestions: [] })
         }
         return { tokens: 7, costUsd: 0.01 }
       } },

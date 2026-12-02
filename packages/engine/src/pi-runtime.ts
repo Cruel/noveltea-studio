@@ -48,6 +48,8 @@ export interface PiRunRequest {
   readonly methodology?: RoleMethodologyTemplate;
   /** Full context when a requested warm transcript is missing or invalidated. */
   readonly fullPromptFallback?: string;
+  /** Initial-review tools when the warm transcript cannot be restored. */
+  readonly fullPromptFallbackTools?: readonly ToolDefinition[];
   readonly skills: readonly InstalledSkill[];
   readonly tools: readonly ToolDefinition[];
   readonly extensions: readonly ExtensionFactory[];

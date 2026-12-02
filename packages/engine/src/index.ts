@@ -49,6 +49,7 @@ export {
   type AuthorExchange,
   type ReviewFeedback,
 } from "./story-engine.js";
+export type { ReviewFinding } from "./editorial-review.js";
 export type {
   AuthorQuestion,
   AuthorQuestionOption,

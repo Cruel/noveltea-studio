@@ -23,3 +23,9 @@ Pi agents in NovelTea Studio will never receive a raw `bash` tool; they interact
 - Multi-user Docker Compose sandboxing moved to Milestone 2 (ADR 0007 / ADR 0010).
 - In sandboxed Compose deployments (`NT_REQUIRE_SANDBOX_TOOLS=1`), typed file tools run inside minimal `alpine` rootless Docker containers mounting only a validated non-empty `/story` subdirectory (never `.git`) and read-only `skills`, split by access mode: shared `:ro` container per `(ownerId, threadId)` for concurrent planning and Editorial review lenses, and exclusive `:rw` container per authoring step torn down before `snapshotDraft`.
 - Shell-free `noveltea_narrative` runs in trusted `agent-worker` alongside `git_status`/`git_diff` (reusing `noveltea-narrative.ts`'s host-pinned `<storyRoot>` and blocked-flag guardrails) because the native `noveltea` CLI dynamically links against glibc/`libstdc++` (incompatible with Alpine's musl) and `validate --base` requires `.git` history that sandbox containers must never mount. `attachedSources` mounts remain deferred until `nt-story-import` is implemented (`hasAttachedSources: false`).
+
+- Follow-up: returning Editorial reviewers default to the exact incremental
+  repair diff from their last reviewed SHA; the original baseline remains an
+  explicit scope for necessary broader evidence. Initial or reconstructed
+  review sessions use the original host-pinned baseline. See
+  [Editorial review](../editorial-review.md).

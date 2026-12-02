@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { relative, sep } from "node:path";
+import { REVIEW_PROCEDURES } from "./editorial-review.js";
 import type { PiRole } from "./pi-runtime.js";
 import type { InstalledSkill, NovelTeaSkillName } from "./skills.js";
 
@@ -69,7 +70,7 @@ function baseRoleLines(role: PiRole): string[] {
   return lines;
 }
 
-async function renderSkillBlock(heading: string, skills: readonly InstalledSkill[]): Promise<string[]> {
+async function renderSkillBlock(heading: string, skills: readonly InstalledSkill[], selectedReviewProcedure?: string): Promise<string[]> {
   if (skills.length === 0) return [];
   const lines: string[] = [heading];
   for (const skill of skills) {
@@ -78,7 +79,10 @@ async function renderSkillBlock(heading: string, skills: readonly InstalledSkill
   const refs: string[] = [];
   for (const skill of skills) {
     for (const refPath of [...skill.referenceFiles].sort()) {
-      refs.push(`- skill://${skill.name}/${relative(skill.rootDir, refPath).split(sep).join("/")}`);
+      const path = relative(skill.rootDir, refPath).split(sep).join("/");
+      if (skill.name === "nt-narrative-review" && selectedReviewProcedure &&
+        Object.values(REVIEW_PROCEDURES).some(name => path === `references/${name}`)) continue;
+      refs.push(`- skill://${skill.name}/${path}`);
     }
   }
   if (refs.length > 0) {
@@ -94,6 +98,7 @@ async function renderSkillBlock(heading: string, skills: readonly InstalledSkill
 export async function buildRoleMethodology(
   role: PiRole,
   skills: readonly InstalledSkill[],
+  selectedReviewProcedure?: string,
 ): Promise<RoleMethodologyTemplate> {
   const uniqueByName = new Map(skills.map((skill) => [skill.name, skill]));
   const coreOrder = ROLE_CORE_SKILLS[role];
@@ -111,8 +116,18 @@ export async function buildRoleMethodology(
 
   const coreLines = await renderSkillBlock(
     "Core role methodology (already loaded; do not re-read these primary skill files).",
-    coreSkills,
+    coreSkills, selectedReviewProcedure,
   );
+  if (selectedReviewProcedure) {
+    if (role !== "reviewer" || !Object.values(REVIEW_PROCEDURES).includes(selectedReviewProcedure)) {
+      throw new Error("Invalid assigned review procedure.");
+    }
+    const review = uniqueByName.get("nt-narrative-review");
+    const path = review?.referenceFiles.find(file =>
+      relative(review.rootDir, file).split(sep).join("/") === `references/${selectedReviewProcedure}`);
+    if (!path) throw new Error(`Installed nt-narrative-review is missing references/${selectedReviewProcedure}; update the skills package.`);
+    coreLines.push("", `Assigned specialist review procedure (already loaded; do not re-read): ${selectedReviewProcedure}`, await readFile(path, "utf8"));
+  }
   const primedPrefix = [
     ...baseRoleLines(role),
     ...(coreLines.length > 0 ? ["", ...coreLines] : []),

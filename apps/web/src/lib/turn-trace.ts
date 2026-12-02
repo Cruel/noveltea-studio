@@ -26,6 +26,7 @@ const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)
 // Reserve space for the enclosing summary, including the existing usage and status fields.
 const MAX_BYTES = 15 * 1024
 const label = (value: string) => value.replaceAll('_', ' ')
+const lensLabel = (lens: 'continuity' | 'fairness' | 'voice') => lens === 'fairness' ? 'player experience' : lens === 'voice' ? 'narrative craft' : 'continuity'
 const redactAndTruncateDisplayText = (value: string) => value
   .replace(/(?:[A-Za-z]:[\\/]|(?:^|[\s("'=])\/)[^\s"'<>]+/g, ' [path redacted]')
   .replace(/(["'](?:api[_ -]?key|access[_ -]?token|secret|password|authorization)["']\s*:\s*)(["'])(?:\\.|(?!\2).)*?\2/gi, '$1"[credential redacted]"')
@@ -84,13 +85,13 @@ export function projectTrace(trace: TurnTrace, event: TurnEvent): TurnTrace {
   switch (event.type) {
     case 'turn_started': return trace
     case 'node_started': return append(trace, { kind: 'node', node: event.node + (event.lens ? ':' + event.lens : ''),
-      title: label(event.node) + (event.lens ? ' · ' + event.lens : ''), status: 'running' })
+      title: label(event.node) + (event.lens ? ' · ' + lensLabel(event.lens) : ''), status: 'running' })
     case 'node_completed': {
       const node = event.node + (event.lens ? ':' + event.lens : '')
       const index = trace.steps.map(s => s.node === node && s.status === 'running').lastIndexOf(true)
       const status = event.outcome === 'completed' ? 'completed' : 'error'
       const steps = trace.steps.map((s, i) => i === index ? { ...s, status } as TraceStep : s)
-      return append({ ...trace, steps }, { kind: 'node', node, title: label(event.node) + (event.lens ? ' · ' + event.lens : '') + ' · ' + event.outcome, status })
+      return append({ ...trace, steps }, { kind: 'node', node, title: label(event.node) + (event.lens ? ' · ' + lensLabel(event.lens) : '') + ' · ' + event.outcome, status })
     }
     case 'unit_dispatched': return append(trace, { kind: 'unit', title: 'Work unit: ' + redactAndTruncateDisplayText(event.unit.title ?? event.unit.objective),
       milestoneId: event.unit.milestone?.id })
@@ -102,7 +103,7 @@ export function projectTrace(trace: TurnTrace, event: TurnEvent): TurnTrace {
         ...(event.feedback.protectionUnverified ? ['Protected canon verification incomplete.'] : []),
         ...(event.feedback.milestoneReadiness ? ['Milestone readiness: ' + event.feedback.milestoneReadiness.minimum] : []),
       ] })
-    case 'review_lens_completed': return append(trace, { kind: 'review', title: 'Editorial ' + event.lens + ': ' + (event.feedback.verdict === 'pass' ? 'Pass' : 'Revise'),
+    case 'review_lens_completed': return append(trace, { kind: 'review', title: 'Editorial ' + lensLabel(event.lens) + ': ' + (event.feedback.verdict === 'pass' ? 'Pass' : 'Revise'),
       status: event.feedback.verdict === 'pass' ? 'completed' : 'error', details: reviewDetails(event.feedback), detailCounts: { blockers: event.feedback.blockers.length, suggestions: event.feedback.suggestions.length } })
     case 'review_completed': return append(trace, { kind: 'review', title: 'Editorial review: ' + (event.feedback.some(r => r.verdict === 'revise') ? 'Revise' : 'Pass') + ' · Round ' + event.reviewRound,
       details: event.feedback.slice(0, 3).flatMap(reviewDetails).slice(0, 12),

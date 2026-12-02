@@ -28,6 +28,12 @@ async function createStoryFixture(t: TestContext, files: Record<string, string>,
     await writeFile(fullPath, content);
   }
   for (const name of ACTIVE_NOVELTEA_SKILLS) {
+    if (name === "nt-narrative-review") {
+      await mkdir(join(skillsDir, name, "references"), { recursive: true });
+      for (const procedure of ["continuity.md", "player-experience.md", "narrative-craft.md"]) {
+        await writeFile(join(skillsDir, name, "references", procedure), "# " + procedure + " procedure");
+      }
+    }
     await mkdir(join(skillsDir, name), { recursive: true });
     await writeFile(join(skillsDir, name, "SKILL.md"), `# ${name}\n`);
   }
@@ -64,6 +70,13 @@ function emptyFixture(t: TestContext) {
 }
 
 async function tool(request: PiRunRequest, name: string, args: Record<string, unknown> = {}) {
+  if (name === "submit_review" && !("dispositions" in args) && Array.isArray(args.blockers)) {
+    const prior = JSON.parse(request.prompt.match(/Previous unresolved findings \(JSON\): (.*)\n/)?.[1] ?? "[]") as { id: string; summary: string }[];
+    const summaries = args.blockers as string[];
+    args = { ...args, blockers: summaries.filter(summary => !prior.some(f => f.summary === summary)).map(summary => ({
+      summary, paths: ["characters/mara.md"], evidence: summary, resolution: summary,
+    })), dispositions: prior.map(f => ({ id: f.id, status: summaries.includes(f.summary) ? "unresolved" : "resolved", evidence: "Scripted current-revision check" })) };
+  }
   const match = request.tools.find((candidate) => candidate.name === name);
   assert.ok(match, `Expected tool ${name}`);
   return match.execute("scripted", args, undefined, undefined, {} as Parameters<typeof match.execute>[4]);
@@ -154,7 +167,8 @@ test("Editorial blockers revise the staged draft in the same writer session befo
       assert.notEqual(request.sessionId, writerSessionId);
       const diff = await tool(request, "git_diff");
       assert.match(JSON.stringify(diff.content), /her sister's missing boat/);
-      assert.doesNotMatch(JSON.stringify(diff.content), /the missing fleet/);
+      assert.match(JSON.stringify(diff.content), /-Mara watches for the missing fleet/);
+      assert.doesNotMatch(JSON.stringify((await tool(request, "git_diff", { scope: "full" })).content), /the missing fleet/);
       assert.match(request.prompt, /authoritative/i);
       assert.ok(request.prompt.includes(firstDraft));
       assert.ok(request.prompt.includes(path));
@@ -593,7 +607,8 @@ test("final Story review runs three read-only lenses in parallel and joins their
         const incremental = JSON.stringify((await tool(request, "git_diff", { scope: "incremental" })).content);
         assert.match(incremental, /-Mara sees the fleet/);
         assert.match(incremental, /her sister's boat return/);
-        assert.equal(JSON.stringify((await tool(request, "git_diff", { scope: "full", path })).content), JSON.stringify(diff.content));
+        assert.equal(incremental, JSON.stringify(diff.content));
+        assert.doesNotMatch(JSON.stringify((await tool(request, "git_diff", { scope: "full", path })).content), /-Mara sees the fleet/);
       } else {
         firstTarget = /Authoritative target Git SHA: ([a-f0-9]{40})/.exec(request.prompt)?.[1] ?? "";
         assert.ok(firstTarget);
@@ -703,7 +718,8 @@ test("blockers from a read-only final review trigger a bounded repair and whole-
   const review = (repaired: boolean) => async (request: PiRunRequest) => {
     assert.equal(request.role, "reviewer");
     const diff = JSON.stringify((await tool(request, "git_diff")).content);
-    assert.match(diff, /Mara watches for returning boats/);
+    if (!repaired) assert.match(diff, /Mara watches for returning boats/);
+    else assert.doesNotMatch(diff, /Mara watches for returning boats/);
     assert.equal(f.git("rev-parse", "HEAD"), firstCommit);
     if (repaired) {
       assert.match(diff, /The fog lifts/);
@@ -919,7 +935,7 @@ test("a final review budget pause preserves completed lenses and resumes only th
     assert.equal(request.remainingBudget.maxModelCalls, 1);
     const lens = markLens(request);
     assert.ok(lens);
-    if (lens.startsWith("Voice")) {
+    if (lens.startsWith("Narrative craft")) {
       unfinishedSession = request.sessionId;
       return { tokens: 1, costUsd: 1, stoppedForBudget: "model_calls" } as const;
     }
@@ -941,7 +957,7 @@ test("a final review budget pause preserves completed lenses and resumes only th
   assert.ok(paused.draftSha);
   assert.equal(f.git("rev-parse", "HEAD"), f.base);
   const resumed = new StoryEngine({ ...f, roles, runtime: scripted(async (request) => {
-    assert.match(markLens(request), /^Voice/);
+    assert.match(markLens(request), /^Narrative craft/);
     assert.equal(request.sessionId, unfinishedSession);
     await passReview(request);
   }, complete) });
@@ -972,7 +988,7 @@ test("a final review budget pause preserves completed lenses and resumes only th
   assert.equal(state.commitSha, paused.draftSha);
   assert.equal(state.usage.calls, 7);
   assert.deepEqual(state.reviewerFeedback.map(({ summary }) => summary), [
-    "Continuity and branch-specific knowledge leaks", "Clue, choice, and puzzle fairness", "The draft works.",
+    "Continuity, causality, Character knowledge and branch state", "Player experience, clue and Choice fairness, Puzzle solvability and agency", "The draft works.",
   ]);
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
 });
@@ -982,7 +998,7 @@ test("an unfinished final lens can use the Turn budget left by the other lenses"
   const objective = "Complete and review the Story";
   const verdict = async (request: PiRunRequest) => {
     assert.equal(request.remainingBudget.maxModelCalls, 2);
-    if (request.prompt.includes("Lens: Voice")) {
+    if (request.prompt.includes("Lens: Narrative craft")) {
       return { calls: 2, tokens: 1, costUsd: 1, stoppedForBudget: "model_calls" } as const;
     }
     await passReview(request);
@@ -994,7 +1010,7 @@ test("an unfinished final lens can use the Turn budget left by the other lenses"
     },
     verdict, verdict, verdict,
     async (request) => {
-      assert.match(request.prompt, /Lens: Voice/);
+      assert.match(request.prompt, /Lens: Narrative craft/);
       assert.equal(request.remainingBudget.maxModelCalls, 2);
       assert.equal(f.git("rev-parse", "HEAD"), f.base);
       await passReview(request);

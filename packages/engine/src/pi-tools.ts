@@ -311,7 +311,7 @@ function createGitDiffTool(backend: WorkspaceToolBackend, range?: CreatePiWorksp
     label: "Git Diff",
     description: range
       ? range.incrementalBaseSha
-        ? "Inspect host-pinned Story diffs: full Work unit/Turn diff (default), or incremental repair diff since the previous review."
+        ? "Inspect host-pinned Story diffs: incremental repair diff since the previous review (default), or explicit full Work unit/Turn diff when needed."
         : "Inspect the Story diff between the host-pinned baseline and review target."
       : "Inspect read-only Git diffs scoped to /story against a base commit SHA (or between baseSha and targetSha).",
     parameters: objectSchema({
@@ -320,7 +320,7 @@ function createGitDiffTool(backend: WorkspaceToolBackend, range?: CreatePiWorksp
         targetSha: { type: "string", description: "Optional target commit SHA or HEAD (requires baseSha)." },
       }),
       ...(range?.incrementalBaseSha && {
-        scope: { type: "string", enum: ["full", "incremental"], description: "Full Work unit/Turn diff (default), or incremental repair diff." },
+        scope: { type: "string", enum: ["full", "incremental"], description: "Incremental repair diff (default), or explicit full Work unit/Turn diff." },
       }),
       path: { type: "string", description: "Optional Story-relative path to narrow the diff." },
       statOnly: { type: "boolean", description: "Return diffstat summary only." },
@@ -334,7 +334,7 @@ function createGitDiffTool(backend: WorkspaceToolBackend, range?: CreatePiWorksp
         }).parse(request);
         const res = await backend.gitDiff({
           path: parsed.path, statOnly: parsed.statOnly,
-          baseSha: "scope" in parsed && parsed.scope === "incremental" ? range.incrementalBaseSha! : range.baseSha,
+          baseSha: range.incrementalBaseSha && (!("scope" in parsed) || parsed.scope !== "full") ? range.incrementalBaseSha : range.baseSha,
           targetSha: range.targetSha,
         });
         return textResult(res.diff);

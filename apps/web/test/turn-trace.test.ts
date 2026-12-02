@@ -63,7 +63,7 @@ test('settled Trace persists structured outcomes rather than arbitrary model tex
   assert.doesNotMatch(trace.steps.at(-1)!.details![0]!, /opaque-dummy-value/)
   const settled = settleTrace(trace, { status: 'completed', checkpointId: 'checkpoint', commitSha: 'a'.repeat(40), usage: trace.usage })
   assert.doesNotMatch(JSON.stringify(settled), /opaque-dummy-value/)
-  assert.ok(settled.steps.some(step => step.title === 'Editorial voice: Revise'))
+  assert.ok(settled.steps.some(step => step.title === 'Editorial narrative craft: Revise'))
   assert.match(JSON.stringify(settled), /1 blocker/)
   assert.match(JSON.stringify(settled), /1 suggestion/)
 })
