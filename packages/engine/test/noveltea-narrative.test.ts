@@ -440,6 +440,9 @@ test("installed role prompts, schema, help and compact report hints advertise sc
     for (const role of ["planner", "author", "reviewer"] as const) {
       const methodology = await buildRoleMethodology(role, skills.list());
       assert.match(methodology.fullPrompt, /scoped detail queries/);
+      assert.match(methodology.fullPrompt, /Explicit host execution contract/);
+      assert.match(methodology.fullPrompt, /do not run the portable standalone workflow/);
+      assert.doesNotMatch(methodology.fullPrompt, /## Protected revisions: request, proposal, confirmation/);
       assert.doesNotMatch(methodology.fullPrompt, /--full|--summary/);
       const tools = createPiWorkspaceTools(backend, { profile: role === "author" ? "writer" : "read-only" });
       const narrative = tools.find(t => t.name === "noveltea_narrative")!;
@@ -448,8 +451,10 @@ test("installed role prompts, schema, help and compact report hints advertise sc
     // Skill references explicitly prohibit the old path; negative guidance is
     // intentional, not an advertisement for full reports.
     const authority = await backend.read({ path: "skill://nt-catalog/references/authority-and-validation.md" });
-    assert.match(authority.content, /Never rely on `--full`/);
-    assert.match(authority.content, /--detail route-index/);
+    assert.match(authority.content, /Execution ownership/);
+    const cli = await backend.read({ path: "skill://nt-catalog/references/cli-reference.md" });
+    assert.match(cli.content, /Never rely on `--full`/);
+    assert.match(cli.content, /--detail route-index/);
     for (const subcommand of ["validate", "readiness", "metrics"] as const) {
       const res = await backend.agentNovelteaNarrative({ subcommand });
       assert.equal(res.exitCode, 0, res.output);
