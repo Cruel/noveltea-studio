@@ -122,3 +122,33 @@ targeted reuse of evidence address the observed work pattern. No automatic
 compaction, forced fresh repair sessions, new token caps or changes to the
 three-lens final review have been introduced. Live end-to-end benefit and
 creative quality remain to be measured on the next Story.
+
+### Revision-bound review reuse
+
+A final review runs after authoring unless the planner explicitly dispatches
+`reviewOnly: true` without a Milestone. Review skill selection alone does not
+change execution ownership.
+
+The first final review still runs all three independent lenses. After a repair,
+the host may carry forward a passing verdict for an identical Story tree, or
+carry forward passing fairness and craft verdicts for an isolated additive
+knowledge grant within the continuity review's blocking paths. The latter
+requires unchanged prose, existing Events, unchanged gates and other metadata,
+and no other typed consumer or writer of the affected knowledge pair. Current
+native validation and authorization must pass; reviewer configuration and
+methodology must match. The continuity reviewer must reassess the change.
+Any uncertainty, missing Git evidence, changed prose, or other substantive
+edit falls back to independent review. Trace events distinguish retained passes
+from new model verdicts.
+
+A scoped Composition pass can supply small lens-specific observations with
+fully read Story source paths. The host records their original committed
+revision and provides only receipts whose named source bytes remain unchanged.
+These are leads, not certified semantic facts or substitutes for independent
+whole-Story review. Initial final reviewers start with diff statistics and
+request concrete path-scoped evidence. Ledger observations are not repeated in
+the planner's feedback projection.
+
+Duration estimates remain unverified when Milestone Event allocations overlap.
+The native metrics report identifies overlap and missing estimates without
+inventing exact playable-prose counts or changing completion gates.

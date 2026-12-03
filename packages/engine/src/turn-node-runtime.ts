@@ -75,7 +75,7 @@ async function initialTurnState(input: StartTurnInput, rescueOnReplay = false): 
     ...parsed, storyRoot, ...head, turnBaseSha: head.commitSha,
     draftSha: null, draftRefs: [], storyHasFoundation: false, plan: [], activeUnits: [],
     pendingAuthorPrompt: null, authorResponses: [],
-    ...plannerReset, ...workUnitReset, reviewerFeedback: [], validationFeedback: null,
+    ...plannerReset, ...workUnitReset, reviewerFeedback: [], reviewEvidenceLedger: [], validationFeedback: null,
     usage: emptyUsage,
     cancelled: false, rescueRef,
   };
@@ -254,6 +254,10 @@ export function createTurnRuntime(
     return { workspace, inventory };
   }
 
+  function reviewerRoleConfig(context: NodeContext, lens?: ReviewLens) {
+    return resolveRoleProfile(lens ? `reviewer:${lens}` : "reviewer", context.activity?.roleProfiles ?? options.roleProfiles, options.roles);
+  }
+
   async function runPi(state: TurnState, context: NodeContext,
     request: Omit<PiRunRequest, "ownerId" | "threadId" | "roleConfig" | "roles" | "extensions" | "signal" | "remainingBudget">,
     lens?: ReviewLens) {
@@ -347,5 +351,5 @@ export function createTurnRuntime(
     }
   }
 
-  return { activityFor, atBoundary, cancelAt, narrative, pauseAt, piWorkspace, runPi, emit, emitSnapshot };
+  return { activityFor, atBoundary, cancelAt, narrative, pauseAt, piWorkspace, reviewerRoleConfig, runPi, emit, emitSnapshot };
 }

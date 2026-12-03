@@ -628,6 +628,7 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
         authorResponses: [],
         ...plannerReset, ...workUnitReset,
         reviewerFeedback: [],
+        reviewEvidenceLedger: [],
         validationFeedback: null,
         usage: emptyUsage,
         cancelled: false,

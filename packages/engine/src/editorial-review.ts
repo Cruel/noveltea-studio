@@ -14,12 +14,19 @@ const dispositionSchema = z.strictObject({
   evidence: text.describe("Evidence from the current revision supporting this status."),
   replacementIndex: z.number().int().nonnegative().optional().describe("Zero-based index in blockers; required only when superseded."),
 });
+const observationSchema = z.strictObject({
+  lens: z.enum(["continuity", "fairness", "voice"]),
+  claim: z.string().trim().min(1).max(700).describe("A compact local factual observation, not a verdict or a prediction of whole-Story quality."),
+  paths: z.array(text).min(1).describe("Every Story source on which the observation depends; read each in full in this round."),
+});
 const reviewSchema = z.strictObject({
   verdict: z.enum(["pass", "revise"]),
   summary: text,
   blockers: z.array(blockerSchema).describe("New distinct blocking findings only. Report existing findings in dispositions."),
   dispositions: z.array(dispositionSchema).describe("Exactly one disposition for each previously unresolved finding ID; empty on initial review."),
   suggestions: z.array(text),
+  observations: z.array(observationSchema).max(6).optional().describe("For a scoped playable Milestone pass, optionally retain up to six concrete local source observations for later reviewers. Omit for final review; never certify future dependencies."),
+
 });
 
 export const FINAL_REVIEW_LENSES = {
@@ -49,12 +56,20 @@ export interface ReviewFinding extends Blocker {
 
 /** Strings remain the presentation projection for existing trace/escalation consumers.
  * Only the strict structured reporting contract is exposed to new agents. */
+export type ReviewObservation = z.infer<typeof observationSchema>;
+export interface ReviewEvidenceReceipt extends ReviewObservation {
+  revision: string;
+  milestoneId: string;
+}
 export interface ReviewFeedback {
   verdict: "pass" | "revise";
   summary: string;
   blockers: string[];
   suggestions: string[];
   findings?: ReviewFinding[];
+  observations?: ReviewObservation[];
+  carriedForward?: { fromRevision: string; toRevision: string; reason: "unchanged-tree" | "isolated-knowledge-grant" };
+
 }
 
 export function previousReviewFindings(feedback: ReviewFeedback | undefined, lens: ReviewLens | "unit", revision: string): ReviewFinding[] {
@@ -96,7 +111,7 @@ export function consolidatedRepairFindings(feedback: readonly ReviewFeedback[]) 
 
 export function createSubmitReviewTool(
   onReview: (feedback: ReviewFeedback) => void,
-  options: { lens?: ReviewLens; revision?: string; round?: number; previous?: readonly ReviewFinding[] } = {},
+  options: { lens?: ReviewLens; revision?: string; round?: number; previous?: readonly ReviewFinding[]; acceptObservation?: (observation: ReviewObservation) => boolean } = {},
 ): ToolDefinition {
   const lens = options.lens ?? "unit";
   const revision = options.revision ?? "unspecified";
@@ -134,7 +149,10 @@ export function createSubmitReviewTool(
       if ((blockers.length > 0) !== (parsed.verdict === "revise")) {
         throw new Error("Verdict must be revise exactly when unresolved blockers remain.");
       }
-      onReview({ verdict: parsed.verdict, summary: parsed.summary, blockers, suggestions: parsed.suggestions, findings });
+      const observations = parsed.verdict === "pass" && options.acceptObservation
+        ? (parsed.observations ?? []).filter(options.acceptObservation).map(o => ({ ...o, paths: [...new Set(o.paths)].sort() })) : [];
+      onReview({ verdict: parsed.verdict, summary: parsed.summary, blockers, suggestions: parsed.suggestions, findings,
+        ...(observations.length ? { observations } : {}) });
       return { content: [{ type: "text", text: "Editorial review recorded." }], details: undefined, terminate: true };
     },
   };

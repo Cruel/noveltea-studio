@@ -148,7 +148,7 @@ function leadTools(choose: (decision: LeadDecision) => void, hasDraft: boolean):
       "Give each Work unit a concise title for its Git checkpoint and a detailed objective. " +
       "For a full-Story objective, prefer one cohesive playable Milestone Work unit (interactive progression plus authored player-facing Content, readiness stage: composition; include nt-event-design and nt-narrative-composition). Split only for a concrete dependency, oversized scope, or explicit narrower objective; do not defer all prose until after all interactive work. For a Milestone-scoped Work unit, specify the ID of an actual Milestone record and its native readiness stage. Omit milestone for a Foundation-only Work unit; never invent a synthetic Milestone ID for a phase. Omit milestone for a focused edit that does not aim to complete the entire Milestone. " +
       "Use review: trivial only for mechanical edits such as a minor typo fix. Substantive work defaults to Editorial review. " +
-      "Use review: final for the final holistic Work unit when completing a full Story. Set reviewOnly: true when no edits are needed and no draft is staged; supply skills for any repairs requested by reviewers. " +
+      "Use review: final for the final holistic Work unit when completing a full Story. Set reviewOnly: true explicitly only when no edits are needed and no draft is staged. Omit it for substantive authoring, including a final playable Milestone; supply skills for any repairs requested by reviewers. " +
       "The remaining units can be revised at the next checkpoint.",
       z.object({ units: z.array(unitSchema).min(1) }), ({ units }) => {
         if (units.some((unit) => unit.reviewOnly && unit.review !== "final")) {
@@ -157,12 +157,10 @@ function leadTools(choose: (decision: LeadDecision) => void, hasDraft: boolean):
         if (hasDraft && units[0]?.reviewOnly) {
           throw new Error("A staged draft must be resolved through authoring and validation before read-only final review.");
         }
-        const normalized = units.map((unit, index) =>
-          (!hasDraft || index > 0) && unit.review === "final" && !unit.reviewOnly && unit.skills.includes("nt-narrative-review")
-            ? { ...unit, reviewOnly: true as const }
-            : unit,
-        );
-        return { kind: "dispatch_units", units: normalized };
+        if (units.some(unit => unit.reviewOnly && unit.milestone)) {
+          throw new Error("reviewOnly is for a completed Story, not a Milestone authoring assignment. Omit reviewOnly to author and review the Milestone.");
+        }
+        return { kind: "dispatch_units", units };
       }),
     control("complete_turn", "Finish when the Turn objective is met. For a full-Story objective, first dispatch " +
       "and complete a holistic Work unit with review: final.", z.object({}),
@@ -205,7 +203,7 @@ export function createTurnNodes(
     const plannerSessionId = previous ? state.plannerSessionId! : randomUUID();
     const boundaryId = randomUUID();
     const committed = state.plan.filter(unit => unit.status === "committed");
-    const feedback = { validation: state.validationFeedback ? { ...state.validationFeedback, reviewEvidence: undefined } : null, editorial: state.reviewerFeedback };
+    const feedback = { validation: state.validationFeedback ? { ...state.validationFeedback, reviewEvidence: undefined } : null, editorial: state.reviewerFeedback.map(({ observations: _observations, ...review }) => review) };
     const feedbackFingerprint = createHash("sha256").update(JSON.stringify(feedback)).digest("hex");
     const decisions: LeadDecision[] = [];
     const stagedContext = state.draftSha ? `\nStaged draftSha: ${state.draftSha}` : "";
@@ -224,7 +222,7 @@ export function createTurnNodes(
       ? `\nLast Work unit validation: ${JSON.stringify({ ...state.validationFeedback, reviewEvidence: undefined })}`
       : "";
     const editorial = !acceptedEscalation && state.reviewerFeedback.length
-      ? `\nLast Work unit Editorial review: ${JSON.stringify(state.reviewerFeedback)}` : "";
+      ? `\nLast Work unit Editorial review: ${JSON.stringify(feedback.editorial)}` : "";
     const acceptedNotice = acceptedEscalation
       ? "\nThe author accepted and committed the escalated draft as-is, waiving its remaining escalation blockers/diagnostics." : "";
     const foundationContext = `Story has Foundation: ${storyHasFoundation}\nFoundation approval required: ${!storyHasFoundation && state.requireFoundationApproval}\n`;
@@ -662,6 +660,15 @@ export function createTurnNodes(
       commitSha, draftSha: null, draftRefs: [], storyHasFoundation: draftSha ? true : state.storyHasFoundation,
       ...(rescueRef ? { rescueRef } : {}),
       ...workUnitReset, activeUnits: [],
+      reviewEvidenceLedger: [
+        ...(state.reviewEvidenceLedger ?? []),
+        ...(unit.milestone?.stage === "composition" && unit.review !== "final" &&
+          draftSha === commitSha && state.reviewerFeedback.length === 1 &&
+          state.reviewerFeedback[0]?.verdict === "pass"
+          ? (state.reviewerFeedback[0].observations ?? []).map(observation => ({
+            ...observation, revision: commitSha, milestoneId: unit.milestone!.id,
+          })) : []),
+      ],
       plan: plan.map((unit, index): PlanUnit => index === completed ? { ...unit, status: "committed" } : unit),
     };
   }

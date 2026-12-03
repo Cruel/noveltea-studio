@@ -788,17 +788,52 @@ test("a read-only final review does not promote an unchanged repair draft", asyn
       assert.match(request.prompt, /Verify Mara's motive/);
       // The existing Story already addresses the finding; no edit is needed.
     },
-    passReview, passReview, passReview,
+    passReview,
     complete,
   );
   const engine = new StoryEngine({ ...f, runtime, roles });
   t.after(() => engine.close());
   const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
   assert.equal(state.commitSha, f.base);
+  assert.equal(state.reviewerFeedback.filter(r => r.carriedForward?.reason === "unchanged-tree").length, 2);
+  assert.equal(state.usage.calls, 7);
   assert.equal(state.draftSha, null);
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "0");
   assert.equal(f.git("for-each-ref", "refs/noveltea/drafts"), "");
   assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("an isolated knowledge repair retains only the passing non-continuity lenses", async (t) => {
+  const f = await fixture(t, false, {
+    "facts/warning.md": record("fact", "warning", "initial: true\n", "The harbor has been warned."),
+    "events/bell.md": record("event", "bell",
+      "completeness: complete\nparticipants: [character.mara]\narcs: []\nafter: []\n" +
+      "prerequisites: {any_of: [{completed: [], not_completed: []}]}\n" +
+      "consequences: [Mara hears the warning.]\nsteps: [{id: ring, branches: [{id: succeed, conditions: [], effects: []}]}]\n",
+      "Mara hears the bell."),
+  });
+  const runtime = scripted(async (request) => {
+    await tool(request, "dispatch_units", { units: [{
+      objective: "Review the existing Story", skills: ["nt-narrative-review"], review: "final", reviewOnly: true,
+    }] });
+  }, ...Array.from({ length: 3 }, () => async (request: PiRunRequest) => {
+    if (!request.prompt.includes("Lens: Continuity")) { await passReview(request); return; }
+    await tool(request, "submit_review", {
+      verdict: "revise", summary: "Missing knowledge.",
+      blockers: [{ summary: "Mara should know the warning.", evidence: "Mara hears the bell but receives no knowledge.", resolution: "Add the missing knowledge effect.", paths: ["events/bell.md"] }], dispositions: [],
+      suggestions: [],
+    });
+  }), async (request) => {
+    await tool(request, "edit", { path: "events/bell.md", oldText: "effects: []",
+      newText: "effects: [{kind: knowledge, character: character.mara, fact: fact.warning, value: knows}]" });
+  }, passReview, complete);
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(state.reviewerFeedback.filter(r => r.carriedForward?.reason === "isolated-knowledge-grant").length, 2);
+  assert.equal(state.usage.calls, 7);
+  assert.equal(state.plan[0]?.status, "committed");
+  assert.match(f.git("show", "HEAD:events/bell.md"), /value: knows/);
 });
 
 test("a read-only final review escalates persistent blockers against the latest repair draft", async (t) => {
@@ -851,7 +886,7 @@ test("a read-only final review escalates persistent blockers against the latest 
   assert.equal(f.git("status", "--porcelain"), "");
 });
 
-test("review-intent final dispatches normalize to reviewOnly: true and skip author_unit when no draft is staged", async (t) => {
+test("explicit reviewOnly final dispatches skip author_unit when no draft is staged", async (t) => {
   const f = await fixture(t);
   const rolesSeen: string[] = [];
   const engine = new StoryEngine({ ...f, roles, runtime: scripted(
@@ -861,7 +896,7 @@ test("review-intent final dispatches normalize to reviewOnly: true and skip auth
         title: "Holistic final review",
         objective: "Review the complete Story with no edits planned.",
         skills: ["nt-catalog", "nt-narrative-review", "nt-narrative-composition"],
-        review: "final",
+        review: "final", reviewOnly: true,
       }] });
     },
     async (request) => { rolesSeen.push(request.role); await passReview(request); },
@@ -880,6 +915,28 @@ test("review-intent final dispatches normalize to reviewOnly: true and skip auth
   assert.equal(state.plan[0]?.reviewOnly, true);
   assert.equal(state.commitSha, f.base);
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "0");
+});
+
+test("an authoring final assignment with review skills does not become review-only", async (t) => {
+  const f = await milestoneFixture(t);
+  const milestone = { id: "milestone.opening", stage: "composition" } as const;
+  const runtime = scripted(async (request) => {
+    const assignment = { objective: "Write the final playable Milestone and review the Story",
+      skills: ["nt-event-design", "nt-narrative-composition", "nt-narrative-review"], milestone, review: "final" };
+    await assert.rejects(tool(request, "dispatch_units", { units: [{ ...assignment, reviewOnly: true }] }),
+      /reviewOnly is for a completed Story/);
+    await tool(request, "dispatch_units", { units: [assignment] });
+  }, async (request) => {
+    assert.equal(request.role, "author");
+    await tool(request, "write", { path: "authored-content/bell.md", content: bellProse });
+  }, passReview, passReview, passReview, complete);
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(state.plan[0]?.reviewOnly, undefined);
+  assert.equal(state.plan[0]?.status, "committed");
+  assert.match(f.git("show", "HEAD:authored-content/bell.md"), /clear toll/);
+  assert.equal(state.reviewerFeedback.length, 3);
 });
 
 test("a read-only final review starts from the current Turn baseline and resumes after a budget pause", async (t) => {
@@ -1227,6 +1284,41 @@ test("a complete Milestone Work unit passes its scoped minimum with three later 
   for (const id of ["response", "rescue", "return"]) {
     assert.match(f.git("show", `HEAD:milestones/${id}.md`), /completeness: partial/);
   }
+});
+
+test("final reviewers receive only fully read, unchanged local observations for their lens", async (t) => {
+  const f = await milestoneFixture(t);
+  const claim = "The bell's clear toll is described in the scene.";
+  const runtime = scripted(
+    dispatch("Compose the first Milestone", { id: "milestone.opening", stage: "composition" }),
+    async (request) => { await tool(request, "write", { path: "authored-content/bell.md", content: bellProse }); },
+    async (request) => {
+      await tool(request, "read", { path: "authored-content/bell.md" });
+      await tool(request, "submit_review", {
+        verdict: "pass", summary: "Scene complete.", blockers: [], dispositions: [], suggestions: [],
+        observations: [
+          { lens: "voice", claim, paths: ["authored-content/bell.md"] },
+          { lens: "fairness", claim: "Uninspected assertion.", paths: ["events/bell.md"] },
+        ],
+      });
+    },
+    async (request) => {
+      await tool(request, "dispatch_units", { units: [{
+        objective: "Review the Story", skills: ["nt-narrative-review"], review: "final", reviewOnly: true,
+      }] });
+    },
+    ...Array.from({ length: 3 }, () => async (request: PiRunRequest) => {
+      assert.equal(request.prompt.includes(claim), request.prompt.includes("Lens: Narrative craft"));
+      assert.doesNotMatch(request.prompt, /Uninspected assertion/);
+      await passReview(request);
+    }),
+    complete,
+  );
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
+  assert.equal(state.reviewEvidenceLedger?.length, 1);
+  assert.equal(state.reviewerFeedback.length, 3);
 });
 
 test("a Milestone readiness gap is repaired in the same session while unverified readiness stays visible", async (t) => {

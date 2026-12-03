@@ -242,6 +242,29 @@ export async function openThreadWorktree(storyRoot: string) {
       ], { cwd, env: repositorySubprocessEnv(), maxBuffer: 16 * 1024 * 1024 });
       return stdout.split("\0").filter(Boolean);
     },
+    async readMarkdownSnapshot(revision: string) {
+      if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(revision)) throw new Error("Expected immutable Git revision.");
+      const { stdout } = await exec("git", ["--literal-pathspecs", "ls-tree", "-r", "-l", "-z",
+        revision, "--", storyPath], { cwd, env: repositorySubprocessEnv(), maxBuffer: 16 * 1024 * 1024 });
+      const result = new Map<string, { mode: string; content: string }>();
+      let bytes = 0;
+      for (const line of stdout.split("\0").filter(Boolean)) {
+        const tab = line.indexOf("\t");
+        const [mode, type, oid, size] = line.slice(0, tab).trim().split(/\s+/);
+        const path = line.slice(tab + 1);
+        if (!path.endsWith(".md")) continue;
+        if (tab < 0 || type !== "blob" || !mode || !["100644", "100755"].includes(mode) ||
+          !oid || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(oid) || !size || !/^\d+$/.test(size))
+          throw new Error("Unsupported Markdown tree entry.");
+        bytes += Number(size);
+        if (bytes > 16 * 1024 * 1024) throw new Error("Review impact proof exceeds safe read budget.");
+        const { stdout: content } = await exec("git", ["cat-file", "blob", oid],
+          { cwd, env: repositorySubprocessEnv(), maxBuffer: 16 * 1024 * 1024 });
+        if (Buffer.byteLength(content) !== Number(size)) throw new Error("Non-UTF-8 Markdown source.");
+        result.set(storyRelative ? path.slice(storyPath.length + 1) : path, { mode, content });
+      }
+      return result;
+    },
     async snapshotDraft({ baseSha, ref, threadId, message }: {
       baseSha: string; ref: string; threadId: string; message: string;
     }) {

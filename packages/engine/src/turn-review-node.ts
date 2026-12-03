@@ -1,4 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { currentReviewObservations, isEvidencePath, isolatedKnowledgeGrant } from "./review-invalidation.js";
+import type { InstalledSkillInventory } from "./skills.js";
 import { Command, Send, type LangGraphRunnableConfig } from "@langchain/langgraph";
 import { formatAuthorContext } from "./author-prompt.js";
 import { createSubmitReviewTool, FINAL_REVIEW_LENSES, REVIEW_PROCEDURES, previousReviewFindings, activeReviewFindings, consolidatedRepairFindings, type ReviewFeedback, type ReviewLens } from "./editorial-review.js";
@@ -36,9 +39,73 @@ function reviewTargetSha(state: TurnState): string {
 const finalReviewLenses = Object.keys(FINAL_REVIEW_LENSES) as ReviewLens[];
 
 export function createReviewNode({
-  activityFor, atBoundary, cancelAt, narrative, pauseAt, piWorkspace, runPi, emit,
+  activityFor, atBoundary, cancelAt, narrative, pauseAt, piWorkspace, reviewerRoleConfig, runPi, emit,
 }: ReturnType<typeof createTurnRuntime>) {
   const readingWorktrees = new Map<string, { ready: Promise<{ rescueRef: string | null }>; readers: number }>();
+
+  async function reviewIdentity(state: TurnState, context: NodeContext, inventory: InstalledSkillInventory, lens?: ReviewLens) {
+    const unit = state.activeUnits[0]!;
+    const skills = [inventory.get("nt-catalog"), inventory.get("nt-narrative-review")];
+    const methodology = await buildRoleMethodology("reviewer", skills, lens ? REVIEW_PROCEDURES[lens] : undefined);
+    const role = reviewerRoleConfig(context, lens);
+    // Include on-demand methodology too: the reviewer may have read any of it.
+    const hash = createHash("sha256").update(JSON.stringify([
+      methodology.fullFingerprint, role, state.objective, unit.objective, unit.milestone,
+      unit.review, unit.reviewOnly, unit.skills, state.authorResponses, state.turnBaseSha,
+    ]));
+    for (const path of [...new Set(inventory.list().flatMap(skill => skill.files))].sort()) {
+      hash.update(path).update("\0").update(await readFile(path)).update("\0");
+    }
+    return { skills, methodology, contextFingerprint: role.model ? hash.digest("hex") : undefined };
+  }
+
+  async function retainPassingLenses(state: TurnState, context: NodeContext, validationFeedback: ValidationFeedback) {
+    const retained = { ...(state as typeof GraphState.State).completedLenses };
+    if (!state.reviewRound || state.reviewerFeedback.length !== finalReviewLenses.length) return retained;
+    const target = reviewTargetSha(state);
+    const report = validationFeedback.reviewEvidence;
+    if (report?.revision !== target || report.report.exitCode !== 0 || report.report.diagnostics.length ||
+      report.report.summary.protection.status !== "checked" || report.report.summary.protection.findings.length ||
+      report.report.summary.authorization.status !== "unchanged") return retained;
+    const candidates = finalReviewLenses.filter((lens, index) => !retained[lens] &&
+      state.reviewerFeedback[index]?.verdict === "pass" && !state.reviewerFeedback[index]?.blockers.length &&
+      state.reviewerSessionIds?.[lens]?.lastReviewedSha && state.reviewerSessionIds[lens]?.reviewContextFingerprint);
+    if (!candidates.length) return retained;
+    // Continuity remains responsible for validating a narrow knowledge repair.
+    const continuity = state.reviewerFeedback[finalReviewLenses.indexOf("continuity")];
+    const continuityPaths = new Set(activeReviewFindings(previousReviewFindings(continuity, "continuity", target)).flatMap(f => f.paths));
+    const worktree = await openThreadWorktree(state.storyRoot);
+    const { inventory } = await piWorkspace(state, "validation");
+    const reasons = new Map<string, "unchanged-tree" | "isolated-knowledge-grant" | null>();
+    for (const lens of candidates) {
+      const prior = state.reviewerSessionIds[lens]!;
+      try {
+        const identity = await reviewIdentity(state, context, inventory, lens);
+        if (prior.reviewContextFingerprint !== identity.contextFingerprint) continue;
+        const source = prior.lastReviewedSha!;
+        if (!reasons.has(source)) {
+          const paths = await worktree.changedPaths(source, target);
+          let reason: "unchanged-tree" | "isolated-knowledge-grant" | null = null;
+          if (!paths.length) reason = "unchanged-tree";
+          else if (continuity?.verdict === "revise" && !retained.continuity &&
+            paths.every(path => continuityPaths.has(path)) &&
+            isolatedKnowledgeGrant(await worktree.readMarkdownSnapshot(source), await worktree.readMarkdownSnapshot(target), paths))
+            reason = "isolated-knowledge-grant";
+          reasons.set(source, reason);
+        }
+        const reason = reasons.get(source);
+        if (!reason || (reason === "isolated-knowledge-grant" && lens === "continuity")) continue;
+        const feedback: ReviewFeedback = { ...state.reviewerFeedback[finalReviewLenses.indexOf(lens)]!,
+          carriedForward: { fromRevision: source, toRevision: target, reason } };
+        retained[lens] = feedback;
+        emit(state, { type: "review_lens_completed", lens, feedback });
+      } catch {
+        // An unavailable dependency, missing Git object or changed methodology
+        // means independent review is required, not an implicit pass.
+      }
+    }
+    return retained;
+  }
 
   async function runReviewer(state: TurnState, context: NodeContext, lens?: ReviewLens) {
     const unit = state.activeUnits[0];
@@ -48,8 +115,7 @@ export function createReviewNode({
     const { workspace, inventory } = await piWorkspace(state, "reviewer", lens);
     const reviews: ReviewFeedback[] = [];
     const key = lens ?? "unit";
-    const skills = [inventory.get("nt-catalog"), inventory.get("nt-narrative-review")];
-    const methodology = await buildRoleMethodology("reviewer", skills, lens ? REVIEW_PROCEDURES[lens] : undefined);
+    const { skills, methodology, contextFingerprint } = await reviewIdentity(state, context, inventory, lens);
     const skillFingerprint = methodology.fullFingerprint;
     const previous = state.reviewerSessionIds?.[key];
     const session: ReviewerSession = previous?.skillFingerprint === skillFingerprint
@@ -68,11 +134,24 @@ export function createReviewNode({
     const findings = previousReviewFindings(previousFeedback, key, previousSha ?? baseSha);
     const activeFindings = activeReviewFindings(findings);
     const priorFindingsNotice = `Previous unresolved findings (JSON): ${JSON.stringify(activeFindings)}\n`;
+    const observedPaths = new Set<string>();
+    const canObserve = !lens && unit.milestone?.stage === "composition";
+    const trackedWorkspace = canObserve ? {
+      ...workspace,
+      read: async (params: Parameters<typeof workspace.read>[0]) => {
+        const result = await workspace.read(params);
+        if (params.scope !== "attachedSources" && isEvidencePath(result.path) &&
+          !result.truncated && result.startLine === 1 && result.endLine >= result.totalLines)
+          observedPaths.add(result.path);
+        return result;
+      },
+    } : workspace;
     const submit = createSubmitReviewTool(review => reviews.push(review), {
       lens, revision: targetSha, round: state.reviewRound + 1, previous: findings,
+      ...(canObserve ? { acceptObservation: (observation) => observation.paths.every(path => observedPaths.has(path)) } : {}),
     });
     const reviewTools = (incrementalBaseSha?: string) => [
-      ...createPiWorkspaceTools(workspace, { profile: "read-only", gitDiffRange: { baseSha, targetSha, incrementalBaseSha } }),
+      ...createPiWorkspaceTools(trackedWorkspace, { profile: "read-only", gitDiffRange: { baseSha, targetSha, incrementalBaseSha } }),
       submit,
     ];
     const foundationApproval = !state.storyHasFoundation && !state.approvedFoundationDraftSha
@@ -89,7 +168,21 @@ export function createReviewNode({
     const compositionScope = unit.milestone?.stage === "composition"
       ? "This Work unit completes a playable Milestone, including its interactive progression and actual authored Content. Apply relevant continuity, player experience and narrative craft procedures together. Reconcile actual selected-route content and concrete interactions against that Milestone's duration and payoff; a structurally green readiness report or declared minutes is not evidence of sufficient narrative scope. Do not defer a material in-scope shortfall to final review.\n"
       : "";
-    const verdictInstruction = nativeEvidence + foundationApproval + compositionScope + priorFindingsNotice + "Submit exactly one verdict with submit_review. Report only new distinct blockers with paths, concrete evidence and resolution conditions. Supply one disposition for every previous unresolved ID; do not repeat it as a new blocker. Verify each against current evidence, record unresolved if still present, and report new regressions separately. Put optional improvements in suggestions.";
+    const receiptNotice = canObserve
+      ? "On a pass, optionally submit compact observations for later independent reviews: specific local facts grouped by lens, with all supporting Story paths read completely in this round. No verdicts, unverified duration guarantees, or certification of future dependencies.\n"
+      : "";
+    const observations = lens && !priorSha
+      ? (await currentReviewObservations(state.reviewEvidenceLedger ?? [], targetSha,
+        (from, to) => openThreadWorktree(state.storyRoot).then(worktree => worktree.changedPaths(from, to)))).filter(receipt => receipt.lens === lens)
+      : [];
+    const priorObservationNotice = observations.length
+      ? `Prior scoped-review observations (JSON; source bytes unchanged, not independent proof or a pass for this lens): ${JSON.stringify(observations)}. Use these as leads and avoid re-deriving routine local facts unless consequential or uncertain. Check cross-Milestone dependencies, changed or new evidence, and the complete Story independently; verify claims necessary for your verdict against actual sources.\n`
+      : "";
+    const retainedNotice = lens === "continuity" && Object.values((state as typeof GraphState.State).completedLenses ?? {}).some(
+      feedback => feedback?.carriedForward?.reason === "isolated-knowledge-grant")
+      ? "The host retained unrelated passing lenses only after proving an isolated additive knowledge change. Verify this repair against actual evidence, including its player-visible meaning and any cross-lens regressions; report material incidental defects.\n"
+      : "";
+    const verdictInstruction = retainedNotice + receiptNotice + nativeEvidence + foundationApproval + compositionScope + priorFindingsNotice + "Submit exactly one verdict with submit_review. Report only new distinct blockers with paths, concrete evidence and resolution conditions. Supply one disposition for every previous unresolved ID; do not repeat it as a new blocker. Verify each against current evidence, record unresolved if still present, and report new regressions separately. Put optional improvements in suggestions.";
     // The first pending plan entry is the active Work unit; the rest are deferred.
     const deferred = state.plan.filter(({ status }) => status === "pending").slice(1)
       .map(({ title, objective }) => ({ title, objective }));
@@ -98,8 +191,8 @@ export function createReviewNode({
         : "Review the staged Work unit independently using nt-narrative-review.\n") +
         `Turn objective: ${state.objective}\n` +
         `Work unit: ${unit.objective}${unit.milestone ? `\nMilestone: ${unit.milestone.id}` : ""}${formatAuthorContext(state.authorResponses)}\n` +
-        `Inspect git_diff for ${baseSha}..${targetSha}. Authoritative target Git SHA: ${targetSha}.\n` +
-        revisionNotice +
+        `Inspect git_diff for ${baseSha}..${targetSha}${lens ? " (start with statOnly: true; use path-scoped diffs for concrete gaps)" : ""}. Authoritative target Git SHA: ${targetSha}.\n` +
+        revisionNotice + priorObservationNotice +
         (lens
           ? "Use noveltea_narrative context --kind review for whole-Story context, then inspect evidence relevant to your lens only. Do not repeat other lenses’ procedures; report significant incidental defects if encountered.\n"
           : `Remaining pending plan obligations (deferred): ${JSON.stringify(deferred)}\n` +
@@ -125,7 +218,7 @@ export function createReviewNode({
       if (context.activity) context.activity.liveReviewLenses[lens] = reviews[0]!;
       emit(state, { type: "review_lens_completed", lens, feedback: reviews[0]! });
     }
-    return { feedback: reviews[0]!, session: { ...session, lastReviewedSha: targetSha } };
+    return { feedback: reviews[0]!, session: { ...session, lastReviewedSha: targetSha, reviewContextFingerprint: contextFingerprint } };
   }
 
   function finishReview(state: TurnState, reviewerFeedback: ReviewFeedback[]): Partial<TurnState> {
@@ -193,16 +286,19 @@ export function createReviewNode({
   const beginReview = atBoundary("independent_review", async (state, context) => {
     const targetSha = reviewTargetSha(state);
     if (state.activeUnits[0]?.review === "final") {
-      if (context.activity) context.activity.liveReviewLenses = { ...state.completedLenses };
-      const count = unfinishedLenses(state).length;
+      const validationFeedback = await reviewValidation(state, context);
+      const completedLenses = await retainPassingLenses(state, context, validationFeedback);
+      if (context.activity) context.activity.liveReviewLenses = { ...completedLenses };
+      const count = unfinishedLenses({ ...state, completedLenses }).length;
       const { maxModelCalls, maxTokens } = remainingBudget(state.budget, usageAtBoundary(context));
       if (maxModelCalls !== undefined && maxModelCalls < count) context.stoppedForBudget = "model_calls";
       else if (maxTokens !== undefined && maxTokens < count) context.stoppedForBudget = "tokens";
       if (context.stoppedForBudget) {
-        await openReconciledWorktree(state, targetSha, context);
-        return;
+        return { validationFeedback, completedLenses };
       }
-      return { validationFeedback: await reviewValidation(state, context) };
+      // At least one unresolved lens is always evaluated during a repair round.
+      if (count === 0) throw new Error("No remaining Editorial lens to review.");
+      return { validationFeedback, completedLenses };
     }
     await openReconciledWorktree(state, targetSha, context);
     const validationFeedback = await reviewValidation(state, context);

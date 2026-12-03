@@ -2,7 +2,7 @@ import { Annotation } from "@langchain/langgraph";
 import { z } from "zod";
 import type { AuthorExchange, AuthorPrompt } from "./author-prompt.js";
 import type { ValidationFeedback } from "./draft-validation.js";
-import type { ReviewFeedback, ReviewLens } from "./editorial-review.js";
+import type { ReviewEvidenceReceipt, ReviewFeedback, ReviewLens } from "./editorial-review.js";
 import { ACTIVE_NOVELTEA_SKILLS } from "./skills.js";
 import { turnBudgetSchema, type BudgetLimit, type TurnBudget, type TurnUsage } from "./turn-budget.js";
 import type { TurnPausePrompt } from "./turn-controls.js";
@@ -72,6 +72,7 @@ export interface ReviewerSession {
   sessionId: string;
   lastReviewedSha: string | null;
   skillFingerprint: string;
+  reviewContextFingerprint?: string;
 }
 export type ReviewerSessions = Partial<Record<"unit" | ReviewLens, ReviewerSession>>;
 
@@ -102,6 +103,7 @@ export const Turn = Annotation.Root({
   pendingAuthorPrompt: Annotation<AuthorPrompt | TurnPausePrompt | null>(),
   authorResponses: Annotation<AuthorExchange[]>(),
   reviewerFeedback: Annotation<ReviewFeedback[]>(),
+  reviewEvidenceLedger: Annotation<ReviewEvidenceReceipt[]>(),
   plannerSessionId: Annotation<string | null>(),
   plannerContext: Annotation<PlannerContext | null>(),
   writerSessionId: Annotation<string | null>(),

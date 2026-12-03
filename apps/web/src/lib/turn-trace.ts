@@ -103,7 +103,7 @@ export function projectTrace(trace: TurnTrace, event: TurnEvent): TurnTrace {
         ...(event.feedback.protectionUnverified ? ['Protected canon verification incomplete.'] : []),
         ...(event.feedback.milestoneReadiness ? ['Milestone readiness: ' + event.feedback.milestoneReadiness.minimum] : []),
       ] })
-    case 'review_lens_completed': return append(trace, { kind: 'review', title: 'Editorial ' + lensLabel(event.lens) + ': ' + (event.feedback.verdict === 'pass' ? 'Pass' : 'Revise'),
+    case 'review_lens_completed': return append(trace, { kind: 'review', title: 'Editorial ' + lensLabel(event.lens) + ': ' + (event.feedback.carriedForward ? 'Pass retained' : event.feedback.verdict === 'pass' ? 'Pass' : 'Revise'),
       status: event.feedback.verdict === 'pass' ? 'completed' : 'error', details: reviewDetails(event.feedback), detailCounts: { blockers: event.feedback.blockers.length, suggestions: event.feedback.suggestions.length } })
     case 'review_completed': return append(trace, { kind: 'review', title: 'Editorial review: ' + (event.feedback.some(r => r.verdict === 'revise') ? 'Revise' : 'Pass') + ' · Round ' + event.reviewRound,
       details: event.feedback.slice(0, 3).flatMap(reviewDetails).slice(0, 12),

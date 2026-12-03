@@ -103,6 +103,8 @@ export function retainedHistory(catalog: CatalogPlan, data: string) {
           return transcriptsAt(directory).some(entries => entries.some(e => e.type === 'custom' && e.customType === 'noveltea-planner-boundary' && e.data === anchor))
         })
         if (!found) fail('missing retained planner boundary')
+      } else if (channel === 'reviewEvidenceLedger' && Array.isArray(value)) {
+        for (const receipt of value) commit(root.threadId, object(receipt).revision)
       } else if (channel === 'reviewerSessionIds' && value != null) {
         for (const r of Object.values(object(value))) if (r != null) reviewer(root, r)
       } else if (channel === 'lensResults' && Array.isArray(value)) {
