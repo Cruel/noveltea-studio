@@ -61,6 +61,8 @@ test("createPiRuntimeProvider reuses persisted writer sessions across revision r
             },
           ],
           inputTokens: 100,
+          cacheReadTokens: 200,
+          cacheWriteTokens: 50,
           outputTokens: 25,
           costUsd: 0.003,
         };
@@ -165,7 +167,7 @@ test("createPiRuntimeProvider reuses persisted writer sessions across revision r
   // Exact delta accounting: must NOT double-count round 1 writer tokens/cost when session is reopened.
   const expectedTokens =
     (50 + 20) +
-    (100 + 25) + (60 + 15) +
+    (100 + 25 + 200 + 50) + (60 + 15) +
     (80 + 20) +
     (120 + 30) + (70 + 10) +
     (80 + 20) +
@@ -173,6 +175,8 @@ test("createPiRuntimeProvider reuses persisted writer sessions across revision r
   const expectedCost = 0.002 + 0.003 + 0.001 + 0.002 + 0.004 + 0.001 + 0.002 + 0.001;
   assert.equal(state.usage.calls, 8);
   assert.equal(state.usage.tokens, expectedTokens);
+  assert.deepEqual(state.usage.tokenBreakdown, { input: 600, cacheRead: 200, cacheWrite: 50, output: 150 });
+  assert.deepEqual((await engine.inspectThread({ ownerId: "owner-reuse", threadId: "thread-reuse" }))?.usage.tokenBreakdown, state.usage.tokenBreakdown);
   assert.ok(Math.abs(state.usage.costUsd - expectedCost) < 1e-9, `Expected ${expectedCost}, got ${state.usage.costUsd}`);
 });
 
@@ -413,6 +417,8 @@ interface ScriptedTurn {
   readonly stopReason?: "stop" | "length" | "toolUse" | "error" | "aborted";
   readonly errorMessage?: string;
   readonly inputTokens?: number;
+  readonly cacheReadTokens?: number;
+  readonly cacheWriteTokens?: number;
   readonly outputTokens?: number;
   readonly costUsd?: number;
   readonly delayMs?: number;
@@ -550,6 +556,8 @@ function createFakeModelRuntime(
 
           const input = scripted.inputTokens ?? 100;
           const output = scripted.outputTokens ?? 25;
+          const cacheRead = scripted.cacheReadTokens ?? 0;
+          const cacheWrite = scripted.cacheWriteTokens ?? 0;
           const cost = scripted.costUsd ?? 0.002;
           const content: AssistantMessage["content"] = [];
           if (scripted.text) {
@@ -576,9 +584,9 @@ function createFakeModelRuntime(
             usage: {
               input,
               output,
-              cacheRead: 0,
-              cacheWrite: 0,
-              totalTokens: input + output,
+              cacheRead,
+              cacheWrite,
+              totalTokens: input + output + cacheRead + cacheWrite,
               cost: { input: cost / 2, output: cost / 2, cacheRead: 0, cacheWrite: 0, total: cost },
             },
             stopReason,

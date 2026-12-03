@@ -641,7 +641,11 @@ test("final Story review runs three read-only lenses in parallel and joins their
     ...round(true),
     complete,
   );
-  const engine = new StoryEngine({ ...f, runtime, roles });
+  const events: import("../src/index.js").TurnEvent[] = [];
+  const engine = new StoryEngine({ ...f, runtime: { async run(request) {
+    const result = await runtime.run(request);
+    return { ...result, tokenBreakdown: { input: 2, cacheRead: 3, cacheWrite: 1, output: 1 } };
+  } }, roles, onEvent: event => { events.push(event); } });
   t.after(() => engine.close());
   const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective, mode: "autonomous" });
   assert.equal(sessionIds.size, 3);
@@ -651,6 +655,9 @@ test("final Story review runs three read-only lenses in parallel and joins their
   ]);
   assert.equal(state.usage.calls, 10);
   assert.equal(state.usage.tokens, 70);
+  assert.deepEqual(state.usage.tokenBreakdown, { input: 20, cacheRead: 30, cacheWrite: 10, output: 10 });
+  const lastUsage = events.filter(event => event.type === "usage_updated").at(-1);
+  assert.deepEqual(lastUsage?.total.tokenBreakdown, state.usage.tokenBreakdown);
   assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
   assert.equal(f.git("for-each-ref", "refs/noveltea/drafts", "refs/noveltea/rescue"), "");
   assert.equal(f.git("status", "--porcelain"), "");

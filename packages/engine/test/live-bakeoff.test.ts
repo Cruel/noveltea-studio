@@ -869,7 +869,7 @@ export default {
     let details: Record<string, unknown> = {};
     const hitlUsage = { calls: 0, tokens: 0, costUsd: 0, elapsedMs: 0 };
     function countUsage(usage: TurnUsage, baseline?: TurnUsage) {
-      for (const metric of Object.keys(hitlUsage) as Array<keyof TurnUsage>) {
+      for (const metric of Object.keys(hitlUsage) as Array<keyof typeof hitlUsage>) {
         hitlUsage[metric] += usage[metric] - (baseline?.[metric] ?? 0);
       }
     }

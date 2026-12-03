@@ -334,9 +334,12 @@ test('composer submits both modes and reconnect replaces, rather than appends, t
     await screen.findByText('Turn running')
     assert.equal(screen.getAllByText('Autonomous work').length, 1)
     const beforeProgress = gets
-    const cumulative = { calls: 5, tokens: 42, costUsd: 0.05, elapsedMs: 50 }
+    const cumulative = { calls: 5, tokens: 42, costUsd: 0.05, elapsedMs: 50, tokenBreakdown: { input: 8, cacheRead: 25, cacheWrite: 2, output: 7 } }
     await act(async () => { const frame = progress({ ...key, type: 'usage_updated', total: cumulative, delta: usage }); emit('progress', frame) })
     await screen.findByText(/42 tokens/)
+    await screen.findByText(/10 uncached input/)
+    await screen.findByText(/25 cached input \(71.4% hit\)/)
+    await screen.findByText(/7 output/)
     assert.equal(gets, beforeProgress)
     const validation = { diagnostics: [{ code: 'missing-field', message: 'Motivation is missing', path: 'characters/mara.md' }], protectionUnverified: false, milestoneReadiness: null }
     const review = { verdict: 'revise', summary: 'Clarify motivation', blockers: ['Explain the stakes'], suggestions: ['Tighten prose'] } as const
@@ -447,4 +450,17 @@ test('versioned shared streams retain progress for late subscribers and reject s
     assert.deepEqual(received?.activeTrace, third)
     assert.deepEqual(received?.messages, messages)
   } finally { late?.(); unsubscribe(); globalThis.fetch = originalFetch }
+})
+
+test('usage summary displays cached and uncached tokens separately without guessing legacy totals', async () => {
+  const { UsageSummary } = await import('../src/components/usage-summary')
+  const usage = { calls: 10, tokens: 1000000, costUsd: 0.05,
+    tokenBreakdown: { input: 50000, cacheRead: 900000, cacheWrite: 20000, output: 30000 } }
+  const markup = renderToStaticMarkup(<UsageSummary usage={usage} />)
+  assert.match(markup, /70,000 uncached input/)
+  assert.match(markup, /900,000 cached input/)
+  assert.match(markup, /30,000 output/)
+  assert.match(markup, /20,000 cache writes/)
+  assert.match(renderToStaticMarkup(<UsageSummary usage={{ ...usage, tokenBreakdown: undefined }} />), /Cache breakdown unavailable/)
+  assert.match(renderToStaticMarkup(<UsageSummary usage={{ ...usage, tokens: 10 }} />), /Cache breakdown unavailable/)
 })

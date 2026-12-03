@@ -1,3 +1,4 @@
+import { UsageSummary } from './usage-summary'
 import { Check, CheckCircle2, ChevronRight, Circle, LoaderCircle, TriangleAlert } from 'lucide-react'
 import type { InspectorSelection, TraceHighlight } from '../lib/story-inspector'
 import type { StagedDiff } from './author-prompt-card'
@@ -55,10 +56,10 @@ export function ThreadTrace({ trace, active = false, children, threadId, onHighl
             </TraceLine>
           })}
         </Trace>
-        <p className="mt-2 text-xs text-muted-foreground">{trace.usage.calls} calls · {trace.usage.tokens} tokens · ${trace.usage.costUsd.toFixed(4)}</p>
         {trace.commitSha && <p className="break-all text-xs text-muted-foreground">Checkpoint: {trace.commitSha}</p>}
       </TraceCollapsibleContent>
     </TraceCollapsible>
+    <p className="mt-2 text-xs text-muted-foreground"><UsageSummary usage={trace.usage} /></p>
     {children}
   </section>
 }

@@ -10,7 +10,7 @@ import type { WorkspaceBackendContext, WorkspaceToolBackend } from "./workspace-
 import { resolveInstalledSkills } from "./skills.js";
 import type { StudioGraphOptions } from "./story-engine.js";
 import { openThreadWorktree } from "./thread-worktree.js";
-import { exhaustedLimit, remainingBudget, type BudgetLimit, type TurnUsage } from "./turn-budget.js";
+import { addTokenBreakdowns, exhaustedLimit, remainingBudget, validTokenBreakdown, type BudgetLimit, type TurnUsage } from "./turn-budget.js";
 import type { TurnActivity, TurnPausePrompt } from "./turn-controls.js";
 import {
   emptyUsage, startTurnSchema, plannerReset, workUnitReset, type GraphState, type StartTurnInput, type TurnState, type WorkNode,
@@ -314,12 +314,14 @@ export function createTurnRuntime(
     }
     const delta = {
       calls: result?.calls ?? 1, tokens: result?.tokens ?? 0, costUsd: result?.costUsd ?? 0,
+      tokenBreakdown: validTokenBreakdown(result?.tokens ?? 0, result?.tokenBreakdown),
       elapsedMs: performance.now() - piStarted,
     };
     context.usage = {
       ...context.usage,
       calls: context.usage.calls + delta.calls,
       tokens: context.usage.tokens + delta.tokens,
+      tokenBreakdown: addTokenBreakdowns(context.usage, delta),
       costUsd: context.usage.costUsd + delta.costUsd,
     };
     // Parallel review lenses have independent budget contexts. Aggregate their
@@ -329,7 +331,7 @@ export function createTurnRuntime(
       const previous = activity.liveUsage ?? (() => state.usage);
       const base = previous();
       const total = { ...base, calls: base.calls + delta.calls,
-        tokens: base.tokens + delta.tokens, costUsd: base.costUsd + delta.costUsd };
+        tokens: base.tokens + delta.tokens, tokenBreakdown: addTokenBreakdowns(base, delta), costUsd: base.costUsd + delta.costUsd };
       activity.liveUsage = () => total;
     }
     emit(state, { type: "usage_updated", delta, total: activity?.liveUsage?.() ?? usageAtBoundary(context) });

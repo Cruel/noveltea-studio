@@ -23,7 +23,7 @@ import {
 import { applyCodexSharedCachePolicy, type CodexCacheIdentityContext } from "./pi-codex-cache.js";
 import type { PiRunRequest, PiRunResult, PiRuntimeProvider } from "./pi-runtime.js";
 import { buildRoleMethodology, methodologyFromOverride, VIRTUAL_STORY_CWD } from "./pi-methodology.js";
-import { exhaustedLimit, remainingBudget, type BudgetLimit, type TurnUsage } from "./turn-budget.js";
+import { addTokenBreakdowns, emptyTokenBreakdown, exhaustedLimit, remainingBudget, validTokenBreakdown, type BudgetLimit, type TokenBreakdown, type TurnUsage } from "./turn-budget.js";
 
 export type PiThinkingLevel = ThinkingLevel | "off";
 
@@ -132,33 +132,41 @@ function usageCost(usage: AssistantMessage["usage"] | undefined): number {
 
 function sumNewSessionEntries(entries: ReturnType<SessionManager["getEntries"]>): {
   readonly tokens: number;
+  readonly tokenBreakdown?: TokenBreakdown;
   readonly costUsd: number;
   readonly assistantMessages: AssistantMessage[];
 } {
   let tokens = 0;
+  let tokenBreakdown: TokenBreakdown | undefined = emptyTokenBreakdown;
   let costUsd = 0;
   const assistantMessages: AssistantMessage[] = [];
 
+  function add(usage: AssistantMessage["usage"] | undefined) {
+    const count = usageTokens(usage);
+    tokenBreakdown = addTokenBreakdowns({ tokens, tokenBreakdown }, {
+      tokens: count,
+      tokenBreakdown: validTokenBreakdown(count, usage),
+    });
+    tokens += count;
+    costUsd += usageCost(usage);
+  }
+
   for (const entry of entries) {
     if (entry.type === "usage") {
-      tokens += usageTokens(entry.usage);
-      costUsd += usageCost(entry.usage);
+      add(entry.usage);
     } else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-      tokens += usageTokens(entry.usage);
-      costUsd += usageCost(entry.usage);
+      add(entry.usage);
     } else if (entry.type === "message") {
       if (entry.message.role === "assistant") {
         assistantMessages.push(entry.message);
-        tokens += usageTokens(entry.message.usage);
-        costUsd += usageCost(entry.message.usage);
+        add(entry.message.usage);
       } else if (entry.message.role === "toolResult" && entry.message.usage) {
-        tokens += usageTokens(entry.message.usage);
-        costUsd += usageCost(entry.message.usage);
+        add(entry.message.usage);
       }
     }
   }
 
-  return { tokens, costUsd, assistantMessages };
+  return { tokens, tokenBreakdown, costUsd, assistantMessages };
 }
 
 async function resolveUsableModel(
@@ -363,12 +371,12 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
   return {
     async run(request: PiRunRequest): Promise<PiRunResult> {
       if (request.signal.aborted) {
-        return { calls: 0, tokens: 0, costUsd: 0 };
+        return { calls: 0, tokens: 0, tokenBreakdown: emptyTokenBreakdown, costUsd: 0 };
       }
 
       const initialLimit = exhaustedLimit(request.remainingBudget);
       if (initialLimit) {
-        return { calls: 0, tokens: 0, costUsd: 0, stoppedForBudget: initialLimit };
+        return { calls: 0, tokens: 0, tokenBreakdown: emptyTokenBreakdown, costUsd: 0, stoppedForBudget: initialLimit };
       }
 
       const baseRuntime = await getModelRuntime(request.ownerId);
@@ -446,6 +454,7 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
         return {
           calls: callsStarted,
           tokens: delta.tokens,
+          tokenBreakdown: delta.tokenBreakdown,
           costUsd: delta.costUsd,
           elapsedMs: performance.now() - runStarted,
         };
@@ -621,6 +630,7 @@ export function createPiRuntimeProvider(options: PiRuntimeProviderOptions = {}):
       const resultUsage = {
         calls: callsStarted,
         tokens: delta.tokens,
+        tokenBreakdown: delta.tokenBreakdown,
         costUsd: delta.costUsd,
       };
 

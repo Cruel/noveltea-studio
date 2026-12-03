@@ -2,7 +2,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionFactory, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { RoleMethodologyTemplate } from "./pi-methodology.js";
 import type { InstalledSkill } from "./skills.js";
-import type { BudgetLimit, TurnBudget } from "./turn-budget.js";
+import type { BudgetLimit, TokenBreakdown, TurnBudget } from "./turn-budget.js";
 
 export type PiRole = "planner" | "author" | "reviewer";
 
@@ -61,6 +61,7 @@ export interface PiRunRequest {
 
 export interface PiRunResult {
   readonly tokens: number;
+  readonly tokenBreakdown?: TokenBreakdown;
   /** The number of model calls started. Defaults to one. */
   readonly calls?: number;
   /** Measured cost in USD. Required when a cost ceiling is configured. */

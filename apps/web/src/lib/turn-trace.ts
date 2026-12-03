@@ -1,8 +1,12 @@
 import type { TurnEvent, ThreadInspection } from '@noveltea/engine'
 import { z } from 'zod'
 
+const tokenBreakdownSchema = z.object({
+  input: z.number().int().nonnegative(), cacheRead: z.number().int().nonnegative(),
+  cacheWrite: z.number().int().nonnegative(), output: z.number().int().nonnegative(),
+})
 const usageSchema = z.object({ calls: z.number().nonnegative(), tokens: z.number().nonnegative(),
-  costUsd: z.number().nonnegative(), elapsedMs: z.number().nonnegative() })
+  costUsd: z.number().nonnegative(), elapsedMs: z.number().nonnegative(), tokenBreakdown: tokenBreakdownSchema.optional() })
 const sha = z.string().regex(/^[a-f0-9]{40,64}$/)
 const stepSchema = z.object({
   seq: z.number().int().positive(),
@@ -37,7 +41,11 @@ const paths = (values: readonly string[]) => [...new Set(values.filter(path =>
   path.length <= 256 && /^[\w.][\w. /-]*$/.test(path) && !path.split('/').some(part => part === '..' || part === '.')
   && !path.split('/').some(part => part.startsWith('.') || /^(?:credentials?|secrets?|auth|tokens?)(?:\.|$)/i.test(part))))].slice(0, 32)
 const validSha = (value: string) => sha.safeParse(value).success ? value : undefined
-const maxUsage = (old: TurnTrace['usage'], next: TurnTrace['usage']) => ({
+const maxUsage = (old: TurnTrace['usage'], next: TurnTrace['usage']): TurnTrace['usage'] => ({
+  // Choose an entire partition for the greatest cumulative token count.
+  // Taking individual maxima could mix different snapshots and double-count.
+  ...((next.tokens >= old.tokens && next.tokenBreakdown) ? { tokenBreakdown: next.tokenBreakdown }
+    : (old.tokens >= next.tokens && old.tokenBreakdown) ? { tokenBreakdown: old.tokenBreakdown } : {}),
   calls: Math.max(old.calls, next.calls), tokens: Math.max(old.tokens, next.tokens),
   costUsd: Math.max(old.costUsd, next.costUsd), elapsedMs: Math.max(old.elapsedMs, next.elapsedMs),
 })

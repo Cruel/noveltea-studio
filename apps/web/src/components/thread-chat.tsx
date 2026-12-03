@@ -1,3 +1,4 @@
+import { UsageSummary } from './usage-summary'
 import { PanelSkeleton } from './ui/panel-skeleton'
 import { useEffect, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -68,7 +69,7 @@ function MessageSummary({ message }: { message: ThreadView['messages'][number] }
     if (message.kind === 'steering') return <small className="muted" role="status">{status === 'delivered' ? (awaitingSettlement ? 'Delivered · awaiting checkpoint settlement' : 'Delivered') : 'Pending'}</small>
     if (message.kind !== 'turn_summary') return null
     return <>
-      {usage && typeof usage.calls === 'number' && typeof usage.tokens === 'number' && typeof usage.costUsd === 'number' && !readTrace(message.payloadJson) && <small className="muted">{usage.calls} calls · {usage.tokens} tokens · ${usage.costUsd.toFixed(4)}</small>}
+      {usage && typeof usage.calls === 'number' && typeof usage.tokens === 'number' && typeof usage.costUsd === 'number' && !readTrace(message.payloadJson) && <small className="muted"><UsageSummary usage={usage} /></small>}
       {status === 'cancelled' && <div className="muted">Thread retained at <code>{message.commitSha}</code>
         {typeof rescueRef === 'string' && <p>Rescue ref: <code>{rescueRef}</code></p>}</div>}
     </>

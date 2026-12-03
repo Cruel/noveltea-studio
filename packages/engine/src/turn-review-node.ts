@@ -9,7 +9,7 @@ import { readDraftValidation, type ValidationFeedback } from "./draft-validation
 import { buildRoleMethodology } from "./pi-methodology.js";
 import { openThreadWorktree } from "./thread-worktree.js";
 import { createPiWorkspaceTools } from "./pi-tools.js";
-import { exhaustedLimit, remainingBudget, type BudgetLimit, type TurnBudget } from "./turn-budget.js";
+import { addTokenBreakdowns, exhaustedLimit, remainingBudget, type BudgetLimit, type TurnBudget } from "./turn-budget.js";
 import type { TurnActivity } from "./turn-controls.js";
 import {
   createNodeContext, openReconciledWorktree, startWallTimer, usageAtBoundary,
@@ -368,6 +368,7 @@ export function createReviewNode({
       if (result.feedback) completedLenses[result.lens] = result.feedback;
       if (result.reviewerSession) reviewerSessionIds[result.lens] = result.reviewerSession;
       usage.calls += result.usage.calls;
+      usage.tokenBreakdown = addTokenBreakdowns(usage, result.usage);
       usage.tokens += result.usage.tokens;
       usage.costUsd += result.usage.costUsd;
       batchElapsed = Math.max(batchElapsed, result.usage.elapsedMs);

@@ -271,6 +271,7 @@ export async function tracePiRun<
   TResult extends {
     calls?: number;
     tokens: number;
+    tokenBreakdown?: import("./turn-budget.js").TokenBreakdown;
     costUsd?: number;
     stoppedForBudget?: string;
   },
@@ -329,6 +330,7 @@ export async function tracePiRun<
       processOutputs: (output) => ({
         calls: output.calls ?? 1,
         tokens: output.tokens,
+        ...(output.tokenBreakdown ? { tokenBreakdown: output.tokenBreakdown } : {}),
         ...(output.costUsd !== undefined ? { costUsd: output.costUsd } : {}),
         ...(output.stoppedForBudget ? { stoppedForBudget: output.stoppedForBudget } : {}),
       }),

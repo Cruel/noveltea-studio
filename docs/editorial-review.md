@@ -152,3 +152,19 @@ the planner's feedback projection.
 Duration estimates remain unverified when Milestone Event allocations overlap.
 The native metrics report identifies overlap and missing estimates without
 inventing exact playable-prose counts or changing completion gates.
+
+### Turn token accounting
+
+The cumulative Turn usage includes an optional provider-reported token
+partition (uncached input, cache reads, cache writes, and output). Studio's
+usage display includes cache writes in uncached input and calculates the
+cache hit percentage over input tokens only. Output is reported separately.
+The total-token budget and API-equivalent cost calculation are unchanged.
+The partition is accumulated over the same session-entry deltas as the
+total and across parallel review lenses, persisted in checkpoints and
+settled Traces, and shown on active and collapsed settled Traces.
+
+Legacy usage or incomplete provider partitions remain unknown rather than
+being reconstructed from the total or silently treated as zero. The
+historical Pi logs can be audited independently; this change does not
+rewrite past Turn summaries or checkpoints.

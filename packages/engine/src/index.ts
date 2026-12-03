@@ -84,7 +84,7 @@ export {
   type PiRuntimeProviderOptions,
   type PiThinkingLevel,
 } from "./pi-provider.js";
-export type { BudgetLimit, TurnBudget, TurnUsage } from "./turn-budget.js";
+export type { BudgetLimit, TokenBreakdown, TurnBudget, TurnUsage } from "./turn-budget.js";
 export { resolveRoleProfile } from "./role-profiles.js";
 export type { SteeringStore, Steering, SteeringInput, ThreadKey, TurnPausePrompt } from "./turn-controls.js";
 export {

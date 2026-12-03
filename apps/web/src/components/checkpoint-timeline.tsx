@@ -1,3 +1,4 @@
+import { UsageSummary } from './usage-summary'
 import { useState } from 'react'
 import type { ThreadCheckpointSummary } from '@noveltea/engine'
 import type { ThreadView } from '../lib/turn-service'
@@ -54,7 +55,7 @@ export function CheckpointTimeline({ view, openDiff, fork, rewind, readOnly = fa
         {checkpoint.commitSha && <div>Commit <code title={checkpoint.commitSha}>{checkpoint.commitSha.slice(0, 12)}</code></div>}
         {checkpoint.draftSha && <div>Draft <code title={checkpoint.draftSha}>{checkpoint.draftSha.slice(0, 12)}</code></div>}
         {checkpoint.plan.map((unit, i) => <div className="muted" key={i}>{unit.title ?? unit.objective} · {unit.status}</div>)}
-        <div className="muted">{checkpoint.usage.calls} calls · {checkpoint.usage.tokens} tokens · ${checkpoint.usage.costUsd.toFixed(4)} · {checkpoint.usage.elapsedMs} ms</div>
+        <div className="muted"><UsageSummary usage={checkpoint.usage} elapsed /></div>
         <div className="actions flex-wrap">
           {verified && <Button size="sm" variant="ghost" onClick={() => openDiff(verified.commitSha)}>Inspect commit diff</Button>}
           {checkpoint.draftSha && <Button size="sm" variant="ghost" onClick={() => openDiff(checkpoint.draftSha!)}>Inspect draft diff</Button>}

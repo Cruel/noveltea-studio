@@ -14,7 +14,7 @@ import type { PiRoleConfigs, PiRuntimeProvider, RoleProfiles } from "./pi-runtim
 import type { WorkspaceBackendFactory } from "./workspace-backend.js";
 import { copyForkCheckpoint } from "./fork-checkpoint.js";
 import { openThreadWorktree } from "./thread-worktree.js";
-import type { TurnBudget, TurnUsage } from "./turn-budget.js";
+import { validTokenBreakdown, type TurnBudget, type TurnUsage } from "./turn-budget.js";
 import {
   SteeringAccess, InMemorySteeringStore, TurnActivity, type SteeringStore, type Steering, type SteeringInput, type ThreadKey, type TurnPausePrompt,
 } from "./turn-controls.js";
@@ -149,6 +149,7 @@ function cloneUsage(usage?: Partial<TurnUsage>): TurnUsage {
   return {
     calls: usage?.calls ?? 0,
     tokens: usage?.tokens ?? 0,
+    ...(usage?.tokenBreakdown ? { tokenBreakdown: validTokenBreakdown(usage.tokens ?? 0, usage.tokenBreakdown) } : {}),
     costUsd: usage?.costUsd ?? 0,
     elapsedMs: usage?.elapsedMs ?? 0,
   };

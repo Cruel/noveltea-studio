@@ -4,7 +4,7 @@ import type { AuthorExchange, AuthorPrompt } from "./author-prompt.js";
 import type { ValidationFeedback } from "./draft-validation.js";
 import type { ReviewEvidenceReceipt, ReviewFeedback, ReviewLens } from "./editorial-review.js";
 import { ACTIVE_NOVELTEA_SKILLS } from "./skills.js";
-import { turnBudgetSchema, type BudgetLimit, type TurnBudget, type TurnUsage } from "./turn-budget.js";
+import { emptyTokenBreakdown, turnBudgetSchema, type BudgetLimit, type TurnBudget, type TurnUsage } from "./turn-budget.js";
 import type { TurnPausePrompt } from "./turn-controls.js";
 
 export const threadIdSchema = z.string().regex(/^[a-zA-Z0-9_-]+$/);
@@ -66,7 +66,7 @@ export const continueTurnSchema = z.strictObject({ kind: z.literal("continue"), 
 
 export type WorkNode = "intake_and_plan" | "author_unit" | "merge_and_validate" | "independent_review" | "commit_checkpoint";
 
-export const emptyUsage: TurnUsage = { calls: 0, tokens: 0, costUsd: 0, elapsedMs: 0 };
+export const emptyUsage: TurnUsage = { calls: 0, tokens: 0, tokenBreakdown: emptyTokenBreakdown, costUsd: 0, elapsedMs: 0 };
 
 export interface ReviewerSession {
   sessionId: string;

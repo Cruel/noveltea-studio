@@ -1,3 +1,4 @@
+import { UsageSummary } from './usage-summary'
 import { useId, useState } from 'react'
 import { Star } from 'lucide-react'
 import type { AuthorPrompt, QuestionSetPrompt, QuestionAnswer, ResumeTurnInput, ThreadInspection, TurnBudget } from '@noveltea/engine'
@@ -167,7 +168,7 @@ function PauseCard({ inspection, submit, disabled }: { inspection: PromptInspect
     {!limit && <p>Paused at a safe boundary</p>}
     <p>Committed progress: <code>{inspection.commitSha}</code></p>
     {inspection.draftSha && <p>Staged draft preserved: <code>{inspection.draftSha}</code></p>}
-    <p>Usage: {inspection.usage.calls} calls · {inspection.usage.tokens} tokens · ${inspection.usage.costUsd.toFixed(4)} · {inspection.usage.elapsedMs} ms</p>
+    <p>Usage: <UsageSummary usage={inspection.usage} elapsed /></p>
     {limit && <Alert>Reached limit: {limits[limit][1]}. Enter a higher total limit to continue.</Alert>}
     {limit && Object.values(limits).map(([key, label, usageKey]) => <label className="grid gap-1" key={key}>{label}
       <small className="muted">Spent {inspection.usage[usageKey]} · Limit {inspection.budget[key] ?? 'Unlimited'}</small>

@@ -294,8 +294,11 @@ test("every agent detail selector preserves native evidence in local and sandbox
       const readiness = JSON.parse((await local.novelteaNarrative({ subcommand: "readiness", args: ["--full", "--milestone", "milestone.note-decided"] })).stdout);
       const catalog = validate.catalog, coverage = catalog.coverage;
       const route = metrics.metrics.routes[0];
-      const routeIndex = metrics.metrics.routes.map(({ id, status, wordCount, narrativeMinutes, explorationMinutes, totalMinutes }: Record<string, unknown>) =>
-        ({ id, status, wordCount, narrativeMinutes, explorationMinutes, totalMinutes }));
+      const routeIndex = metrics.metrics.routes.map(({ id, status, wordCount, narrativeMinutes, explorationMinutes, totalMinutes, durationIssues }: Record<string, unknown>) =>
+        ({ id, status, wordCount, narrativeMinutes, explorationMinutes, totalMinutes,
+          ...(Array.isArray(durationIssues) ? {
+            durationIssueCodes: [...new Set(durationIssues.map(issue => issue.code))].sort(),
+          } : {}) }));
       const requests: Array<{ request: NovelteaNarrativeRequest; rows: unknown[] }> = [
         { request: { subcommand: "metrics", args: ["--detail", "route-index"] }, rows: routeIndex },
         { request: { subcommand: "metrics", args: ["--detail", "route-index", "--id", "event.find-note"] }, rows: routeIndex.filter((_: unknown, i: number) => metrics.metrics.routes[i].completedEvents.includes("event.find-note")) },

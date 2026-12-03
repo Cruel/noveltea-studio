@@ -67,3 +67,21 @@ test('settled Trace persists structured outcomes rather than arbitrary model tex
   assert.match(JSON.stringify(settled), /1 blocker/)
   assert.match(JSON.stringify(settled), /1 suggestion/)
 })
+
+test('Trace keeps an exact cumulative token partition across progress, stale frames and settlement', () => {
+  const first = { calls: 1, tokens: 100, costUsd: 0.01, elapsedMs: 5,
+    tokenBreakdown: { input: 10, cacheRead: 80, cacheWrite: 5, output: 5 } }
+  const next = { calls: 2, tokens: 220, costUsd: 0.02, elapsedMs: 10,
+    tokenBreakdown: { input: 30, cacheRead: 170, cacheWrite: 5, output: 15 } }
+  let trace = newTrace('partition', 'start')
+  for (const total of [first, next, first]) {
+    trace = projectTrace(trace, { ...key, type: 'usage_updated', total, delta: first })
+  }
+  assert.deepEqual(trace.usage, next)
+  trace = settleTrace(trace, { status: 'completed', checkpointId: 'checkpoint', commitSha: 'a'.repeat(40), usage: next })
+  assert.deepEqual(readTrace(JSON.stringify({ trace }))?.usage, next)
+  const legacy = { calls: 3, tokens: 300, costUsd: 0.03, elapsedMs: 15 }
+  trace = projectTrace(trace, { ...key, type: 'usage_updated', total: legacy, delta: legacy })
+  assert.equal(trace.usage.tokens, 300)
+  assert.equal(trace.usage.tokenBreakdown, undefined)
+})
