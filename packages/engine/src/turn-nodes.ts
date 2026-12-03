@@ -17,7 +17,7 @@ import type { StudioGraphOptions } from "./story-engine.js";
 import { openThreadWorktree } from "./thread-worktree.js";
 import { InMemorySteeringStore, SteeringAccess, type TurnActivity } from "./turn-controls.js";
 import { createTurnRuntime, openReconciledWorktree, type NodeContext } from "./turn-node-runtime.js";
-import { createReviewNode, needsEditorialReview } from "./turn-review-node.js";
+import { createReviewNode, needsDraftEditorialReview } from "./turn-review-node.js";
 import {
   continueTurnSchema, MAX_UNIT_TITLE_LENGTH, unitSchema, workUnitReset,
   type GraphState, type PlanUnit, type TurnState, type UnitDispatch,
@@ -146,7 +146,7 @@ function leadTools(choose: (decision: LeadDecision) => void, hasDraft: boolean):
     createAskAuthorTool((prompt) => { choose({ kind: "ask_author", prompt }); }),
     control("dispatch_units", "Propose an ordered plan and dispatch its first Work unit. " +
       "Give each Work unit a concise title for its Git checkpoint and a detailed objective. " +
-      "For a Milestone-scoped Work unit, specify the ID of an actual Milestone record and its native readiness stage. Omit milestone for a Foundation-only Work unit; never invent a synthetic Milestone ID for a phase. Omit milestone for a focused edit that does not aim to complete the entire Milestone. " +
+      "For a full-Story objective, prefer one cohesive playable Milestone Work unit (interactive progression plus authored player-facing Content, readiness stage: composition; include nt-event-design and nt-narrative-composition). Split only for a concrete dependency, oversized scope, or explicit narrower objective; do not defer all prose until after all interactive work. For a Milestone-scoped Work unit, specify the ID of an actual Milestone record and its native readiness stage. Omit milestone for a Foundation-only Work unit; never invent a synthetic Milestone ID for a phase. Omit milestone for a focused edit that does not aim to complete the entire Milestone. " +
       "Use review: trivial only for mechanical edits such as a minor typo fix. Substantive work defaults to Editorial review. " +
       "Use review: final for the final holistic Work unit when completing a full Story. Set reviewOnly: true when no edits are needed and no draft is staged; supply skills for any repairs requested by reviewers. " +
       "The remaining units can be revised at the next checkpoint.",
@@ -353,6 +353,12 @@ export function createTurnNodes(
       }
       const update = { pendingAuthorPrompt: null, authorResponses };
       if (response.decision === "accept") {
+        if (prompt.kind === "editorial_escalation" && !state.storyHasFoundation) {
+          // Waiving an Editorial blocker is not Foundation approval.
+          return new Command({ goto: "merge_and_validate", update: {
+            ...update, foundationEditorialClearedSha: prompt.draftSha,
+          } });
+        }
         return new Command({ goto: "commit_checkpoint", update });
       }
       if (response.decision === "steer") {
@@ -366,7 +372,7 @@ export function createTurnNodes(
       if (response.decision === "approve" && prompt.kind === "protected_canon_approval") {
         return new Command({
           goto: prompt.requiresValidation ? "merge_and_validate"
-            : needsEditorialReview(state.activeUnits[0]) ? "independent_review" : "commit_checkpoint",
+            : needsDraftEditorialReview(state) ? "independent_review" : "commit_checkpoint",
           update: { ...update, approvedProtectedDraftSha: prompt.draftSha },
         });
       }
@@ -399,8 +405,8 @@ export function createTurnNodes(
       }
       if (response.decision === "approve") {
         const unit = state.activeUnits[0];
-        if (!state.draftSha || !unit) {
-          throw new Error("No staged Foundation draft to approve.");
+        if (!state.draftSha || state.draftSha !== prompt.draftSha || !unit) {
+          throw new Error("No matching staged Foundation draft to approve.");
         }
         const { worktree, rescueRef } = await openReconciledWorktree(state, state.draftSha);
         const approvedStep = `${unit.draftStep}-approved`;
@@ -428,6 +434,7 @@ export function createTurnNodes(
           update: {
             draftSha: approvedDraftSha,
             approvedFoundationDraftSha: approvedDraftSha,
+            foundationEditorialClearedSha: state.foundationEditorialClearedSha === state.draftSha ? approvedDraftSha : null,
             ...(rescueRef ? { rescueRef } : {}),
             draftRefs: [...new Set([...state.draftRefs, approvedRef])],
             activeUnits: [{ ...unit, draftStep: approvedStep }],
@@ -474,7 +481,10 @@ export function createTurnNodes(
       const blockers = consolidatedRepairFindings(state.reviewerFeedback);
       const repair = blockers.length > 0;
       const skillNames = new Set<NovelTeaSkillName>(["nt-catalog", ...unit.skills]);
-      if (repair) skillNames.delete("nt-narrative-review");
+      if (repair) {
+        skillNames.delete("nt-narrative-review");
+        if (unit.review === "final" && blockers.some(f => f.lenses.includes("voice"))) skillNames.add("nt-narrative-composition");
+      }
       const milestoneContext = unit.milestone
         ? `\nMilestone: ${unit.milestone.id} (readiness stage: ${unit.milestone.stage})`
         : "";
@@ -485,7 +495,7 @@ export function createTurnNodes(
       const assignment = repair
         ? `Repair assignment: Resolve these Editorial review blockers in the Story: ${JSON.stringify(blockers)}\n` +
           (unit.reviewOnly ? "" : `Original Work unit deliverable: ${unit.objective}\n`) +
-          "Group related findings that share a root cause without dropping any ID or resolution condition. Inspect only relevant records and dependencies, make the smallest coherent corrections, and preserve unrelated Story content. Before finishing, verify every assigned finding against the actual edited files and affected histories; explicitly check all occurrences of contradictory prose and matching state/knowledge effects. Summarize each finding ID and the evidence of its repair or remaining limitation."
+          "Group related findings that share a root cause without dropping any ID or resolution condition. Inspect only relevant records and dependencies, make the smallest coherent corrections, and preserve unrelated Story content. For scope or duration repairs, use nt-narrative-composition and the catalog planning reference, including their complete-scene repair procedure. Reuse still-valid earlier evidence, retain a compact record of changed route assumptions, and query only affected evidence after edits. Reopen each complete affected scene, not just the changed snippet. Before finishing, verify every assigned finding against the actual edited files and affected histories; explicitly check all occurrences of contradictory prose and matching state/knowledge effects. Summarize each finding ID and the evidence of its repair or remaining limitation."
         : `Work unit: ${unit.objective}`;
       completed = await runPi(state, context, {
         role: "author", sessionId: writerSessionId,
@@ -563,7 +573,7 @@ export function createTurnNodes(
         summary: "Approve the changes to Protected canon in this staged draft.",
         draftSha: state.draftSha,
         findings: protectedFindings,
-        requiresValidation: needsRepair || needsFoundation,
+        requiresValidation: needsRepair || !state.storyHasFoundation,
       });
     }
     if (needsRepair) {
@@ -579,9 +589,12 @@ export function createTurnNodes(
         kind: "validation_escalation",
         summary: "Native validation still reports issues after three repair attempts.",
         draftSha: state.draftSha,
-        canAccept: !feedback.protectionUnverified && !needsFoundation,
+        canAccept: !feedback.protectionUnverified && state.storyHasFoundation,
       });
     }
+    // Initial Foundation approval is downstream of Editorial clearance. On a
+    // repair, the SHA changes and the previous clearance no longer applies.
+    if (!state.storyHasFoundation && needsDraftEditorialReview(state)) return { validationFeedback };
     if (needsFoundation) {
       const foundation = await inspectFoundationRecord(workspace);
       return pause({
@@ -598,28 +611,27 @@ export function createTurnNodes(
     if (!state.storyHasFoundation && !state.requireFoundationApproval &&
       state.approvedFoundationDraftSha !== state.draftSha) {
       const foundation = await inspectFoundationRecord(workspace);
-      if (foundation.status !== "approved") {
-        const approvedStep = `${unit.draftStep}-approved`;
-        const approvedRef = draftRef(state, approvedStep);
-        const approvedDraftSha = await stageApprovedFoundation({
-          worktree,
-          workspace: (await piWorkspace(state, "author")).workspace,
-          commitSha: state.commitSha,
-          threadId: state.threadId,
-          prompt: { foundationPath: foundation.path, decisions: [...foundation.decisions] },
-          acceptedDecisionIds: [],
-          approvedRef,
-          commitMessage: unitCommitMessage(unit),
-        });
-        await emitSnapshot(state, worktree, "draft_snapshotted", approvedDraftSha);
-        return {
-          validationFeedback,
-          draftSha: approvedDraftSha,
-          approvedFoundationDraftSha: approvedDraftSha,
-          draftRefs: [...new Set([...state.draftRefs, approvedRef])],
-          activeUnits: [{ ...unit, draftStep: approvedStep }],
-        };
-      }
+      const approvedStep = `${unit.draftStep}-approved`;
+      const approvedRef = draftRef(state, approvedStep);
+      const approvedDraftSha = await stageApprovedFoundation({
+        worktree,
+        workspace: (await piWorkspace(state, "author")).workspace,
+        commitSha: state.commitSha,
+        threadId: state.threadId,
+        prompt: { foundationPath: foundation.path, decisions: [...foundation.decisions] },
+        acceptedDecisionIds: [],
+        approvedRef,
+        commitMessage: unitCommitMessage(unit),
+      });
+      await emitSnapshot(state, worktree, "draft_snapshotted", approvedDraftSha);
+      return {
+        validationFeedback,
+        draftSha: approvedDraftSha,
+        approvedFoundationDraftSha: approvedDraftSha,
+        foundationEditorialClearedSha: approvedDraftSha,
+        draftRefs: [...new Set([...state.draftRefs, approvedRef])],
+        activeUnits: [{ ...unit, draftStep: approvedStep }],
+      };
     }
     return { validationFeedback };
   }
@@ -627,6 +639,9 @@ export function createTurnNodes(
   async function commitCheckpoint(state: TurnState, context: NodeContext) {
     const { draftSha, plan, activeUnits: [unit] } = state;
     if (!unit || (!draftSha && !unit.reviewOnly)) throw new Error("No verified Work unit to commit.");
+    if (!state.storyHasFoundation && (state.approvedFoundationDraftSha !== draftSha || state.foundationEditorialClearedSha !== draftSha)) {
+      throw new Error("Initial Foundation requires exact-revision Editorial clearance and approval before committing.");
+    }
     const completed = plan.findIndex((unit) => unit.status === "pending");
     if (completed < 0) throw new Error("The verified Work unit is missing from the Turn plan.");
     let commitSha = state.commitSha;

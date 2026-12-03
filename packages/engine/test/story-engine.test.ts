@@ -837,7 +837,7 @@ test("a read-only final review escalates persistent blockers against the latest 
   const resumed = new StoryEngine({ ...f, roles, runtime: scripted(async (request) => {
     assert.equal(request.role, "planner");
     assert.match(request.prompt, /waiving its remaining escalation blockers\/diagnostics/i);
-    assert.match(request.prompt, /decision: "accept".*waiving/i);
+    assert.match(request.prompt, /decision: "accept".*waives/i);
     assert.doesNotMatch(request.prompt, /Last Work unit Editorial review:/);
     await complete(request);
   }) });
@@ -1193,9 +1193,23 @@ function milestoneFixture(t: TestContext) {
 test("a complete Milestone Work unit passes its scoped minimum with three later Milestones still partial", async (t) => {
   const f = await milestoneFixture(t);
   const milestone = { id: "milestone.opening", stage: "composition" } as const;
-  const runtime = scripted(dispatch("Finish the first Milestone", milestone, "trivial"), async (request) => {
+  const runtime = scripted(async (request) => {
+    const dispatch = request.tools.find(candidate => candidate.name === "dispatch_units")!;
+    assert.match(dispatch.description, /prefer one cohesive playable Milestone/);
+    await tool(request, "dispatch_units", { units: [{
+      objective: "Finish the first playable Milestone", skills: ["nt-event-design", "nt-narrative-composition"], milestone, review: "standard",
+    }] });
+  }, async (request) => {
+    assert.ok(request.skills.some(skill => skill.name === "nt-event-design"));
+    assert.ok(request.skills.some(skill => skill.name === "nt-narrative-composition"));
+    await tool(request, "edit", { path: "events/bell.md", oldText: "Mara rings the bell.", newText: "Mara strikes the bell." });
     await tool(request, "write", { path: "authored-content/bell.md", content: bellProse });
-  }, passReview, complete);
+  }, async (request) => {
+    assert.match(request.prompt, /completes a playable Milestone/);
+    assert.match(request.prompt, /actual selected-route content/);
+    assert.match(request.prompt, /Do not defer a material in-scope shortfall/);
+    await passReview(request);
+  }, complete);
   const engine = new StoryEngine({ ...f, runtime, roles });
   t.after(() => engine.close());
   const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot });
@@ -1737,6 +1751,12 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
   }, async (request) => {
     assert.equal(request.role, "author");
     await tool(request, "write", { path: "creative-direction/lighthouse.md", content: foundationMd });
+  }, async (request) => {
+    assert.equal(request.role, "reviewer");
+    assert.match(request.prompt, /Foundation pre-approval review/);
+    assert.match(await readFile(join(f.storyRoot, "creative-direction/lighthouse.md"), "utf8"), /^status: proposed$/m);
+    assert.equal(f.git("rev-parse", "HEAD"), f.base);
+    await passReview(request);
   });
 
   let stagedDraftSha = "";
@@ -1770,7 +1790,8 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
     assert.equal(awaitingApproval.pendingAuthorPrompt.foundationPath, "creative-direction/lighthouse.md");
     assert.equal(awaitingApproval.pendingAuthorPrompt.foundationId, "creative-direction.lighthouse");
     assert.equal(awaitingApproval.pendingAuthorPrompt.decisions.length, 4);
-    assert.equal(awaitingApproval.usage.calls, 3);
+    assert.equal(awaitingApproval.usage.calls, 4);
+    assert.equal(awaitingApproval.reviewerFeedback[0]?.verdict, "pass");
     assert.equal(f.git("rev-parse", "HEAD"), f.base);
     assert.equal(f.git("log", "-1", "--format=%B", awaitingApproval.draftSha),
       "Establish lighthouse Foundation\n\nDraft the Creative Direction");
@@ -1781,11 +1802,7 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
   }
 
   const reopenedRuntime = scripted(async (request) => {
-    assert.match(request.prompt, /Host-approved Foundation/);
-    assert.match(request.prompt, /supersedes earlier instructions to keep .*proposed/);
     assert.match(await readFile(join(f.storyRoot, "creative-direction/lighthouse.md"), "utf8"), /^status: approved$/m);
-    await passReview(request);
-  }, async (request) => {
     assert.equal(request.role, "planner");
     assert.equal(f.git("rev-list", "--count", `${f.base}..HEAD`), "1");
     await complete(request);
@@ -1872,6 +1889,85 @@ test("new-Story Baseline discovery stages Foundation across restart and approves
   assert.equal(summary.summary.readiness.wholeStoryMinima.approved.foundation, "passed");
 });
 
+test("Foundation Editorial repairs precede the single exact author approval, even with a trivial dispatch", async t => {
+  const f = await emptyFixture(t);
+  const foundation = record("creative-direction", "station",
+    "premise: An archivist discovers conflicting logs.\ncentral_conflict: The crew conceals an incident.\ngenre: Thriller\ntone: Unsettling\nplayer_experience: Discover the truth.\nscope: A small central cast.\n",
+    "The archivist doubts her memory.").replace("status: draft", "status: proposed");
+  const events: { type: string }[] = [];
+  let firstReviewSha = "";
+  const runtime = scripted(async request => {
+    await tool(request, "dispatch_units", { units: [{
+      objective: "Establish the proposed Foundation", skills: ["nt-story-discovery"], review: "trivial",
+    }] });
+  }, async request => {
+    await tool(request, "write", { path: "creative-direction/station.md", content: foundation });
+  }, async request => {
+    assert.match(request.prompt, /Foundation pre-approval review/);
+    firstReviewSha = request.prompt.match(/Authoritative target Git SHA: ([a-f0-9]+)/)![1]!;
+    assert.equal(f.git("rev-parse", "HEAD"), f.base);
+    assert.equal(events.filter(e => e.type === "author_prompt_ready").length, 0);
+    await tool(request, "submit_review", { verdict: "revise", summary: "Cast incomplete", blockers: ["Establish the crew's distinct relationships."], suggestions: [] });
+  }, async request => {
+    assert.match(request.prompt, /Establish the crew's distinct relationships/);
+    assert.equal(events.filter(e => e.type === "author_prompt_ready").length, 0);
+    await tool(request, "edit", { path: "creative-direction/station.md", oldText: "The archivist doubts her memory.",
+      newText: "The archivist doubts her memory. Her mentor protects the study; her closest friend fears for the crew." });
+  }, async request => {
+    assert.match(request.prompt, /Editorial re-review, round 2/);
+    assert.match(request.prompt, /Previous reviewed SHA: /);
+    assert.match(request.prompt, new RegExp(firstReviewSha));
+    await passReview(request);
+  }, complete);
+  const engine = new StoryEngine({ ...f, runtime, roles, onEvent: event => { events.push(event); } });
+  t.after(() => engine.close());
+  const paused = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective: "Create the station thriller Foundation" });
+  assert.equal(paused.pendingAuthorPrompt?.kind, "foundation_approval");
+  assert.equal(paused.pendingAuthorPrompt.draftSha, paused.draftSha);
+  assert.notEqual(paused.draftSha, firstReviewSha);
+  assert.equal(paused.foundationEditorialClearedSha, paused.draftSha);
+  assert.equal(paused.reviewerFeedback[0]?.verdict, "pass");
+  assert.equal(events.filter(e => e.type === "author_prompt_ready").length, 1);
+  assert.match(f.git("show", paused.draftSha + ":creative-direction/station.md"), /mentor protects the study/);
+  const done = await engine.resumeTurn({ ...turn, response: { kind: "foundation_approval", decision: "approve" } });
+  assert.equal(done.pendingAuthorPrompt, null);
+  assert.equal(done.usage.calls, 6, "approval must not call another reviewer");
+  assert.equal(f.git("rev-list", "--count", f.base + "..HEAD"), "1");
+  assert.match(f.git("show", "HEAD:creative-direction/station.md"), /^status: approved$/m);
+  assert.equal(events.filter(e => e.type === "author_prompt_ready").length, 1);
+});
+
+test("accepting a Foundation Editorial escalation still requires explicit Foundation approval", async t => {
+  const f = await emptyFixture(t);
+  const foundation = record("creative-direction", "station",
+    "premise: An archivist discovers conflicting logs.\ncentral_conflict: The crew conceals an incident.\ngenre: Thriller\ntone: Unsettling\nplayer_experience: Discover the truth.\nscope: A small central cast.\n",
+    "The archivist doubts her memory.").replace("status: draft", "status: proposed");
+  const revise = async (request: PiRunRequest) => {
+    await tool(request, "submit_review", { verdict: "revise", summary: "Cast incomplete", blockers: ["Establish distinct crew relationships."], suggestions: [] });
+  };
+  const repair = async (request: PiRunRequest) => {
+    assert.match(request.prompt, /Establish distinct crew relationships/);
+  };
+  const runtime = scripted(async request => {
+    await tool(request, "dispatch_units", { units: [{ objective: "Draft Foundation", skills: ["nt-story-discovery"] }] });
+  }, async request => {
+    await tool(request, "write", { path: "creative-direction/station.md", content: foundation });
+  }, revise, repair, revise, repair, revise, complete);
+  const engine = new StoryEngine({ ...f, runtime, roles });
+  t.after(() => engine.close());
+  const escalated = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective: "Draft the station Foundation" });
+  assert.equal(escalated.pendingAuthorPrompt?.kind, "editorial_escalation");
+  const paused = await engine.resumeTurn({ ...turn, response: {
+    kind: "editorial_escalation", draftSha: escalated.draftSha!, decision: "accept",
+  } });
+  assert.equal(paused.pendingAuthorPrompt?.kind, "foundation_approval");
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+  const done = await engine.resumeTurn({ ...turn, response: { kind: "foundation_approval", decision: "approve" } });
+  assert.equal(done.pendingAuthorPrompt, null);
+  assert.equal(f.git("rev-list", "--count", f.base + "..HEAD"), "1");
+  assert.match(f.git("show", "HEAD:creative-direction/station.md"), /^status: approved$/m);
+});
+
 test("rejecting or giving feedback on Foundation approval revises draftSha and commits once when approved", async (t) => {
   const f = await emptyFixture(t);
   const draftV1 = [
@@ -1912,6 +2008,7 @@ test("rejecting or giving feedback on Foundation approval revises draftSha and c
       assert.equal(request.role, "author");
       await tool(request, "write", { path: "creative-direction/outpost.md", content: draftV1 });
     },
+    passReview,
     async (request) => {
       assert.equal(request.role, "planner");
       assert.match(request.prompt, /mountain weather station/);
@@ -1937,6 +2034,7 @@ test("rejecting or giving feedback on Foundation approval revises draftSha and c
         newText: "A lone weather station clings to the snowy ridge.",
       });
     },
+    passReview,
     async (request) => {
       assert.equal(request.role, "planner");
       assert.match(request.prompt, /solar-powered/);
@@ -2131,7 +2229,8 @@ test("delegating Foundation approval via a Question set response skips the subse
       await tool(request, "write", { path: "creative-direction/delegated.md", content: draftFoundation });
     },
     async (request) => {
-      assert.match(request.prompt, /Host-approved Foundation/);
+      assert.match(request.prompt, /Foundation pre-approval review/);
+      assert.match(await readFile(join(f.storyRoot, "creative-direction/delegated.md"), "utf8"), /^status: draft$/m);
       await passReview(request);
     },
     complete,

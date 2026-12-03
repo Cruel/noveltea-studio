@@ -20,6 +20,13 @@ export function needsEditorialReview(unit: UnitDispatch | undefined) {
   return !!unit && (unit.review !== "trivial" || !!unit.milestone || unit.skills.includes("nt-story-architecture"));
 }
 
+export function needsDraftEditorialReview(state: TurnState): boolean {
+  // A new Foundation is substantive even if a planner mislabels it trivial.
+  // The only exception is the exact draft already cleared before approval.
+  if (!state.storyHasFoundation) return state.foundationEditorialClearedSha !== state.draftSha;
+  return needsEditorialReview(state.activeUnits[0]);
+}
+
 function reviewTargetSha(state: TurnState): string {
   if (state.draftSha) return state.draftSha;
   if (state.activeUnits[0]?.reviewOnly) return state.commitSha;
@@ -68,7 +75,9 @@ export function createReviewNode({
       ...createPiWorkspaceTools(workspace, { profile: "read-only", gitDiffRange: { baseSha, targetSha, incrementalBaseSha } }),
       submit,
     ];
-    const foundationApproval = state.approvedFoundationDraftSha
+    const foundationApproval = !state.storyHasFoundation && !state.approvedFoundationDraftSha
+      ? "Foundation pre-approval review: assess whether this proposed Creative Direction is coherent and ready for author acceptance. Proposed/draft status is correct before approval. Resolve the requested Foundation scope and delegated decisions, but do not require downstream Character, Arc, Event or Content records. The host owns the subsequent approval gate.\n"
+      : state.approvedFoundationDraftSha
       ? (state.approvedFoundationDraftSha === targetSha
         ? "Host-approved Foundation: the author approved this exact staged revision; status: approved is required and supersedes earlier instructions to keep the Foundation proposed. Do not request a downgrade or repeat approval merely because earlier instructions predate acceptance. Inspect for substantive defects normally.\n"
         : "The author approved an earlier Foundation revision. The host will require approval of any changed Foundation draft before commit; do not treat an earlier proposed-status instruction as overriding a subsequent approval.\n")
@@ -77,7 +86,10 @@ export function createReviewNode({
     const nativeEvidence = validated?.revision === targetSha
       ? `Host native validation for exact target ${targetSha} (baseline ${validated.baseSha}; arguments ${JSON.stringify(validated.args)}): ${JSON.stringify(validated.report)}. Reuse this evidence; rerun only for additional scope or specific diagnostics. This is not an Editorial verdict.\n`
       : "";
-    const verdictInstruction = nativeEvidence + foundationApproval + priorFindingsNotice + "Submit exactly one verdict with submit_review. Report only new distinct blockers with paths, concrete evidence and resolution conditions. Supply one disposition for every previous unresolved ID; do not repeat it as a new blocker. Verify each against current evidence, record unresolved if still present, and report new regressions separately. Put optional improvements in suggestions.";
+    const compositionScope = unit.milestone?.stage === "composition"
+      ? "This Work unit completes a playable Milestone, including its interactive progression and actual authored Content. Apply relevant continuity, player experience and narrative craft procedures together. Reconcile actual selected-route content and concrete interactions against that Milestone's duration and payoff; a structurally green readiness report or declared minutes is not evidence of sufficient narrative scope. Do not defer a material in-scope shortfall to final review.\n"
+      : "";
+    const verdictInstruction = nativeEvidence + foundationApproval + compositionScope + priorFindingsNotice + "Submit exactly one verdict with submit_review. Report only new distinct blockers with paths, concrete evidence and resolution conditions. Supply one disposition for every previous unresolved ID; do not repeat it as a new blocker. Verify each against current evidence, record unresolved if still present, and report new regressions separately. Put optional improvements in suggestions.";
     // The first pending plan entry is the active Work unit; the rest are deferred.
     const deferred = state.plan.filter(({ status }) => status === "pending").slice(1)
       .map(({ title, objective }) => ({ title, objective }));
@@ -121,7 +133,10 @@ export function createReviewNode({
     const unit = state.activeUnits[0]!;
     const update = { reviewerFeedback, reviewRound: state.reviewRound + 1 };
     const blockers = consolidatedRepairFindings(reviewerFeedback).map(f => f.summary);
-    if (!blockers.length) return update;
+    if (!blockers.length) return {
+      ...update,
+      ...(!state.storyHasFoundation && state.draftSha ? { foundationEditorialClearedSha: state.draftSha } : {}),
+    };
     if (update.reviewRound >= MAX_REVIEW_ROUNDS) {
       // Only the first review-only round can run without a draft. Every
       // intervening repair snapshots its result, even if its tree is unchanged.
@@ -130,7 +145,9 @@ export function createReviewNode({
         ...update,
         pendingAuthorPrompt: {
           kind: "editorial_escalation",
-          summary: "Editorial review still reports blockers after three rounds.",
+          summary: !state.storyHasFoundation && state.requireFoundationApproval
+            ? "Editorial review still reports blockers after three rounds. Accepting these findings as-is waives the remaining Editorial blockers; Foundation approval is still required."
+            : "Editorial review still reports blockers after three rounds.",
           draftSha: state.draftSha,
           blockers,
         },
@@ -141,7 +158,11 @@ export function createReviewNode({
 
   function reviewDestination(state: TurnState): Destination {
     if (state.pendingAuthorPrompt) return "await_author";
-    return state.reviewerFeedback.some(({ blockers }) => blockers.length) ? "author_unit" : "commit_checkpoint";
+    if (state.reviewerFeedback.some(({ blockers }) => blockers.length)) return "author_unit";
+    // Review the proposed Foundation first; only then show the approval card
+    // or apply the explicitly delegated approval.
+    if (!state.storyHasFoundation && state.approvedFoundationDraftSha !== state.draftSha) return "merge_and_validate";
+    return "commit_checkpoint";
   }
 
   function unfinishedLenses(state: typeof GraphState.State) {
@@ -291,7 +312,7 @@ export function createReviewNode({
       activity.liveState = { ...state, ...finished };
     }
     const next = reviewDestination({ ...state, ...finished });
-    if (activity?.pauseRequested && (next === "author_unit" || next === "commit_checkpoint")) {
+    if (activity?.pauseRequested && (next === "author_unit" || next === "commit_checkpoint" || next === "merge_and_validate")) {
       return pauseAt(next, finished);
     }
     return new Command({ goto: next, update: finished });

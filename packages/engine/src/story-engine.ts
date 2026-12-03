@@ -24,7 +24,7 @@ import {
 import { emitTurnEvent, type TurnEventListener, type TurnNode } from "./turn-events.js";
 import { createTurnNodes } from "./turn-nodes.js";
 import type { Destination, LensJob } from "./turn-node-runtime.js";
-import { needsEditorialReview } from "./turn-review-node.js";
+import { needsDraftEditorialReview } from "./turn-review-node.js";
 import {
   continueTurnSchema, emptyUsage, GraphState, startTurnSchema, threadIdSchema, threadKeySchema, Turn, TurnInput,
   plannerReset, workUnitReset, type LensResult, type StartTurnInput, type PlanUnit, type TurnState, type UnitDispatch,
@@ -271,10 +271,12 @@ function compileTurnGraph(options: StudioGraphOptions, checkpointer: BaseCheckpo
       (state, _activity, previous) => {
         if (state.pendingAuthorPrompt) return "await_author";
         if (state.validationRetryCount > previous.validationRetryCount) return "author_unit";
-        return needsEditorialReview(state.activeUnits[0]) ? "independent_review" : "commit_checkpoint";
-      })), { ends: ["await_author", "author_unit", "independent_review", "commit_checkpoint", END] })
+        // Delegated approval creates a new host-authored metadata revision.
+        if (!state.storyHasFoundation && state.draftSha !== previous.draftSha) return "merge_and_validate";
+        return needsDraftEditorialReview(state) ? "independent_review" : "commit_checkpoint";
+      })), { ends: ["await_author", "author_unit", "merge_and_validate", "independent_review", "commit_checkpoint", END] })
     .addNode("independent_review", observeNode("independent_review", independentReview),
-      { ends: ["independent_review", "await_author", "author_unit", "commit_checkpoint", END] })
+      { ends: ["independent_review", "await_author", "author_unit", "merge_and_validate", "commit_checkpoint", END] })
     .addNode("commit_checkpoint", observeNode("commit_checkpoint", atBoundary("commit_checkpoint", commitCheckpoint, () => "intake_and_plan")),
       { ends: ["await_author", "intake_and_plan", END] })
     .addEdge(START, "intake_and_plan")

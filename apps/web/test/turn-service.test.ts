@@ -924,7 +924,7 @@ async function checkpointWorkflow(t: import('node:test').TestContext, database?:
   assert.equal((await f.request('POST', { objective: 'Develop the island', mode: 'collaborative' }, '', committed.key)).status, 202)
   assert.equal((await f.settle(committed.key)).inspection?.status, 'completed')
   assert.match(f.gitAt(committed.row.worktreePath, 'show', 'HEAD:characters/mara.md'), /island/)
-  f.steps.push(pass, finish)
+  f.steps.push(finish)
   const approval = { kind: 'foundation_approval', decision: 'approve', acceptedDecisionIds: ['tone'] }
   const resumed = await f.request('PATCH', { checkpointId: draft.snapshot.inspection!.checkpointId, response: approval }, '', draft.key)
   assert.equal(resumed.status, 202, await resumed.text())
@@ -941,7 +941,7 @@ async function checkpointWorkflow(t: import('node:test').TestContext, database?:
   // The ordinary stale-response path must not silently perform a rewind.
   const rewind = { checkpointId: staged.inspection!.checkpointId, response: approval }
   assert.equal((await f.request('PATCH', rewind)).status, 409)
-  f.steps.push(pass, finish)
+  f.steps.push(finish)
   const rewound = await f.request('PATCH', { ...rewind, rewind: true })
   assert.equal(rewound.status, 202, await rewound.text())
   const alternate = await f.settle()

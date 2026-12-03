@@ -1091,7 +1091,7 @@ test("mixed role preset assigns Sol to planning and Editorial review and Luna hi
   assert.equal(fake.calls[0]!.model.id, "gpt-6.2-sol");
   assert.equal(fake.calls[0]!.options?.reasoning, "medium");
   assert.match(fake.calls[0]!.systemPrompt, /one cohesive Work unit/i);
-  assert.match(fake.calls[0]!.systemPrompt, /dispatch a Foundation Work unit.*Foundation approval gate/i);
+  assert.match(fake.calls[0]!.systemPrompt, /dispatch a Foundation Work unit.*independently reviews the proposed Foundation before requesting author approval/i);
 
   // Pure Sol configuration receives the same guidance.
   const solOnlyFixture = await createFixture(t);

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { isMap, isSeq, parseDocument } from "yaml";
 import type { CreativeDecisionSummary, FoundationApprovalPrompt } from "./author-prompt.js";
 import type { openThreadWorktree } from "./thread-worktree.js";
@@ -138,6 +139,8 @@ export function applyFoundationApprovalFrontmatter(
   if (!doc.has("status")) {
     throw new Error("Creative Direction frontmatter is missing a top-level status field.");
   }
+  const expected = structuredClone(doc.toJS());
+  expected.status = "approved";
   doc.set("status", "approved");
 
   const acceptedSet = new Set(acceptedDecisionIds);
@@ -155,7 +158,16 @@ export function applyFoundationApprovalFrontmatter(
     }
   }
 
+  if (Array.isArray(expected.decisions)) {
+    for (const item of expected.decisions) {
+      if (item && acceptedSet.has(item.id) && item.authority === "delegated") item.authority = "user-protected";
+    }
+  }
   const serialized = doc.toString({ lineWidth: 0 }).replace(/\r?\n$/, "");
+  const reparsed = parseDocument(serialized, { version: "1.2" });
+  if (reparsed.errors.length || !isDeepStrictEqual(reparsed.toJS(), expected)) {
+    throw new Error("Foundation approval must change only status and explicitly accepted decision authority.");
+  }
   const normalized = lineEnding === "\r\n" ? serialized.replace(/\r?\n/g, "\r\n") : serialized;
   return `${open}${normalized}${rest}`;
 }
@@ -191,6 +203,10 @@ export async function approveFoundationRecord({
     throw new Error("Approved Foundation did not reach approved readiness in native validation.");
   }
 
+  const saved = await workspace.read({ path: foundationPath });
+  if (saved.truncated || saved.content !== updated) {
+    throw new Error("Foundation approval bytes changed during metadata verification.");
+  }
   const verified = await inspectFoundationRecord(workspace);
   if (verified.status !== "approved") {
     throw new Error(`Expected approved Creative Direction status, found "${verified.status}".`);
@@ -205,7 +221,7 @@ export async function approveFoundationRecord({
       prior.authority === "user-protected" || acceptedSet.has(prior.id)
         ? "user-protected"
         : "delegated";
-    if (!next || next.origin !== prior.origin || next.authority !== expectedAuthority) {
+    if (!next || next.statement !== prior.statement || next.origin !== prior.origin || next.authority !== expectedAuthority) {
       throw new Error(
         `Foundation approval authority mismatch for decision "${prior.id}": expected (${prior.origin}, ${expectedAuthority}).`,
       );

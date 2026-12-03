@@ -32,7 +32,7 @@ export const unitSchema = z.object({
   reviewOnly: z.literal(true).optional(),
   milestone: z.object({
     id: z.string().trim().regex(/^milestone\.[a-z0-9-]+$/),
-    stage: z.enum(["foundation", "architecture", "interactive", "composition", "review"]),
+    stage: z.enum(["foundation", "architecture", "interactive", "composition", "review"]).describe("Requested readiness depth for this actual Milestone. For a complete playable Milestone use composition (including interactive dependencies); interactive alone is appropriate for explicitly narrower work or concrete dependencies."),
   }).optional(),
 });
 /** Cursor of the last planner decision acknowledged by LangGraph. */
@@ -58,6 +58,7 @@ export const workUnitReset = {
   reviewRound: 0,
   approvedProtectedDraftSha: null,
   approvedFoundationDraftSha: null,
+  foundationEditorialClearedSha: null,
 };
 export type UnitDispatch = z.infer<typeof unitSchema>;
 export type PlanUnit = UnitDispatch & { status: "pending" | "committed" };
@@ -109,6 +110,8 @@ export const Turn = Annotation.Root({
   validationFeedback: Annotation<ValidationFeedback | null>(),
   approvedProtectedDraftSha: Annotation<string | null>(),
   approvedFoundationDraftSha: Annotation<string | null>(),
+  // Exact reviewed (or explicitly waived) draft, carried only by host approval metadata changes.
+  foundationEditorialClearedSha: Annotation<string | null>(),
   reviewRound: Annotation<number>(),
   budget: Annotation<TurnBudget>(),
   usage: Annotation<TurnUsage>(),

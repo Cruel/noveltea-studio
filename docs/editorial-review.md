@@ -86,3 +86,39 @@ effects. The continuity procedure was tightened to require checking modeled
 initial knowledge and acquisition effects independently of prose visibility.
 The live smoke test did not reach the repair round and is not a successful
 quality comparison; the revised procedure still needs live validation.
+
+## Foundation and playable Milestone checkpoints
+
+Story6 exposed a workflow issue: a validated Foundation was presented to the
+author before its Editorial assessment; the subsequent repair required another
+approval. New Foundations now receive independent Editorial assessment and
+repair before the exact proposed draft is offered for approval, even if a
+planner marks the assignment trivial. Explicit delegation skips the human
+approval interaction, not Editorial assessment. A Foundation Editorial
+escalation waiver clears only the listed Editorial blockers on that revision;
+it does not authorize the Foundation or Protected canon.
+
+The host persists `foundationEditorialClearedSha` with the draft checkpoint.
+The approval transformation changes only status and explicitly accepted
+Creative Decision authority, verifies unchanged semantic fields and saved
+bytes, and carries clearance to the resulting exact draft. Native admission
+is checked again after approval; no second model review is needed for that
+metadata-only transition. A changed author draft must receive its own review.
+Native validation escalation cannot waive initial Foundation validity.
+
+For full narrative development the planner prefers cohesive playable
+Milestone Work units: Event design and linked player-facing Composition,
+using native Composition readiness for the real Milestone. This is adaptive
+guidance, not a mandatory stage sequence or forced unit count. Reviewers
+must apply route-duration and dramatic-payoff checks when the unit delivers
+playable Content. The portable skills own the craft procedures; Studio does
+not implement word-count gates. Focused edits and explicitly narrower
+interactive work retain their existing scope.
+
+Story6's second final repair used 33 model calls, roughly 120 KB of native
+evidence and 73 KB of reads, retaining the first repair's history and reaching
+124K input tokens. Earlier scope reconciliation, complete-scene repair and
+targeted reuse of evidence address the observed work pattern. No automatic
+compaction, forced fresh repair sessions, new token caps or changes to the
+three-lens final review have been introduced. Live end-to-end benefit and
+creative quality remain to be measured on the next Story.

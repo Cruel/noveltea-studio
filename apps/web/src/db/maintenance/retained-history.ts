@@ -85,7 +85,7 @@ export function retainedHistory(catalog: CatalogPlan, data: string) {
         }
         return
       }
-      if (['commitSha','turnBaseSha','draftSha','approvedProtectedDraftSha','approvedFoundationDraftSha'].includes(channel)) commit(root.threadId, value)
+      if (['commitSha','turnBaseSha','draftSha','approvedProtectedDraftSha','approvedFoundationDraftSha','foundationEditorialClearedSha'].includes(channel)) commit(root.threadId, value)
       else if (['branchRef','rescueRef'].includes(channel)) ref(root.threadId, value)
       else if (channel === 'draftRefs') {
         if (!Array.isArray(value)) fail('malformed draft refs')
