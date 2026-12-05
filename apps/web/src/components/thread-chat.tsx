@@ -73,11 +73,11 @@ function MessageSummary({ message }: { message: ThreadView['messages'][number] }
   if (!message.payloadJson) return null
   try {
     const { usage, status, rescueRef, awaitingSettlement } = JSON.parse(message.payloadJson)
-    if (message.kind === 'steering') return <small className="muted" role="status">{status === 'delivered' ? (awaitingSettlement ? 'Delivered · awaiting checkpoint settlement' : 'Delivered') : 'Pending'}</small>
+    if (message.kind === 'steering') return <small className="text-muted-foreground text-[12px]" role="status">{status === 'delivered' ? (awaitingSettlement ? 'Delivered · awaiting checkpoint settlement' : 'Delivered') : 'Pending'}</small>
     if (message.kind !== 'turn_summary') return null
     return <>
-      {usage && typeof usage.calls === 'number' && typeof usage.tokens === 'number' && typeof usage.costUsd === 'number' && !readTrace(message.payloadJson) && <small className="muted"><UsageSummary usage={usage} /></small>}
-      {status === 'cancelled' && <div className="muted">Thread retained at <code>{message.commitSha}</code>
+      {usage && typeof usage.calls === 'number' && typeof usage.tokens === 'number' && typeof usage.costUsd === 'number' && !readTrace(message.payloadJson) && <small className="text-muted-foreground text-[12px]"><UsageSummary usage={usage} /></small>}
+      {status === 'cancelled' && <div className="text-muted-foreground text-[12px]">Thread retained at <code>{message.commitSha}</code>
         {typeof rescueRef === 'string' && <p>Rescue ref: <code>{rescueRef}</code></p>}</div>}
     </>
   } catch { return null }
@@ -132,7 +132,7 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
     </AlertDialog>
   </div>
   return <>
-    <div className="transcript" aria-live="polite">
+    <div className="transcript flex-1 min-h-0 flex flex-col gap-3.5 p-4 overflow-auto text-[14px] leading-[1.65] [&>*]:shrink-0 [&_article]:wrap-anywhere" aria-live="polite">
       <div className="mx-auto flex w-full max-w-3xl min-w-0 grow flex-col gap-3">
         {view?.messages.map(message => {
           const historical = historicalTraces.get(message.id)
@@ -161,7 +161,7 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
             {actions}
           </article>
         })}
-        {view && !view.messages.length && !trace && <div className="empty"><MessageSquare size={26} /><strong>Your conversation starts here</strong>
+        {view && !view.messages.length && !trace && <div className="grid justify-items-center content-center gap-2 m-auto text-center text-muted-foreground p-5 [&_strong]:text-foreground"><MessageSquare size={26} /><strong>Your conversation starts here</strong>
           <p>Describe the Story you want to develop or a change to make.</p></div>}
         {trace && <ThreadTrace key={trace.id} trace={trace} active approval={approval} pin={pin} onPinChange={setPin} {...navigation} />}
         {!trace && active && <div className="rounded-lg bg-muted/40 p-3"><strong>Turn running</strong></div>}
@@ -172,7 +172,7 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
       </div>
     </div>
     {error && <div className="mx-auto w-full max-w-3xl shrink-0 px-4"><TurnNotice body={error} payloadJson='{"severity":"error"}' /></div>}
-    {!readOnly && <form className="composer" aria-label="Thread composer" onSubmit={onSubmit}>
+    {!readOnly && <form className="composer shrink-0 px-4 pt-2 pb-3" aria-label="Thread composer" onSubmit={onSubmit}>
       <div className="composer-surface mx-auto grid w-full max-w-3xl min-w-0 gap-1 rounded-2xl border border-input bg-card p-2 focus-within:border-ring">
         <Textarea aria-label={active ? 'Steering' : 'Author prompt'} value={prompt} onChange={e => setPrompt(e.target.value)}
           onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) { e.preventDefault(); send() } }}

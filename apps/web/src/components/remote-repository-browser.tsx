@@ -56,7 +56,7 @@ export function NewStoryForm({ repositories, onCreate, onCancel, busy, initialRe
           <span>Abandon a previous uncertain attempt only if the remote is still empty. A new confirmation will be required.</span></label>
       </>}
     </div>}
-    <div className="actions"><Button type="submit" disabled={busy || !ready}>{busy ? 'Saving…' : importLocal ? 'Import' : 'Create'}</Button>
+    <div className="flex items-center gap-1 flex-wrap"><Button type="submit" disabled={busy || !ready}>{busy ? 'Saving…' : importLocal ? 'Import' : 'Create'}</Button>
       <Button type="button" variant="ghost" disabled={busy} onClick={onCancel}>Cancel</Button></div>
   </form></CardContent></Card>
 }

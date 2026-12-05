@@ -78,7 +78,7 @@ function QuestionSet({ prompt, submit, disabled }: { prompt: QuestionSetPrompt; 
     }), delegateRemaining: remaining && canDelegate, delegateFoundationApproval: foundation })
   }}>
     <h3 className="font-semibold">Question set</h3>{prompt.summary && <SafeMarkdown>{prompt.summary}</SafeMarkdown>}
-    <p className="muted">Answer any questions, leave others skipped, or explicitly delegate where permitted. Recommendations are suggestions.</p>
+    <p className="text-muted-foreground text-[12px]">Answer any questions, leave others skipped, or explicitly delegate where permitted. Recommendations are suggestions.</p>
     {prompt.questions.map((q, index) => {
       const answer = Object.hasOwn(answers, q.id) ? answers[q.id] : undefined
       const questionLabel = promptId + "-question-" + index
@@ -117,11 +117,11 @@ function QuestionSet({ prompt, submit, disabled }: { prompt: QuestionSetPrompt; 
     {prompt.allowDelegateRemaining && <label className="flex items-center gap-2"><Checkbox aria-label="Delegate remaining questions" checked={remaining && canDelegate}
       disabled={disabled || !canDelegate} onCheckedChange={setRemaining} />Delegate remaining questions</label>}
     {prompt.allowDelegateRemaining && unanswered.some(q => q.allowDelegation) && !canDelegate &&
-      <p className="muted">Some unanswered questions do not allow delegation. Answer them first to delegate all remaining questions.</p>}
-    {unanswered.length > 0 && <p className="muted" role="status">{unanswered.length} unanswered {unanswered.length === 1 ? 'question' : 'questions'} will be {remaining && canDelegate ? 'delegated to Studio' : 'skipped'}.</p>}
+      <p className="text-muted-foreground text-[12px]">Some unanswered questions do not allow delegation. Answer them first to delegate all remaining questions.</p>}
+    {unanswered.length > 0 && <p className="text-muted-foreground text-[12px]" role="status">{unanswered.length} unanswered {unanswered.length === 1 ? 'question' : 'questions'} will be {remaining && canDelegate ? 'delegated to Studio' : 'skipped'}.</p>}
     <label className="flex items-center gap-2"><Checkbox aria-label="Delegate Foundation approval" checked={foundation} disabled={disabled}
       onCheckedChange={setFoundation} />Delegate Foundation approval</label>
-    <p className="muted">Foundation approval delegation does not authorize changes to Protected canon.</p>
+    <p className="text-muted-foreground text-[12px]">Foundation approval delegation does not authorize changes to Protected canon.</p>
     <Button type="submit" disabled={disabled}>Submit answers</Button>
   </form>
 }
@@ -137,13 +137,13 @@ function DraftDecision({ prompt, submit, disabled }: { prompt: Exclude<AuthorPro
   return <div className="grid min-w-0 gap-3">
     <h3 className="font-semibold">{titles[prompt.kind]}</h3><SafeMarkdown>{prompt.summary}</SafeMarkdown>
     {prompt.kind === 'foundation_approval' && <>
-      <strong>{prompt.foundationTitle}</strong><p className="muted">{prompt.foundationPath}</p>
+      <strong>{prompt.foundationTitle}</strong><p className="text-muted-foreground text-[12px]">{prompt.foundationPath}</p>
       {prompt.direction?.map(field => <div key={field.label}><strong>{field.label}:</strong><SafeMarkdown>{field.value}</SafeMarkdown></div>)}
       <p>Approve as-is, or select agent proposals to protect as canon.</p>
       {prompt.decisions.map((decision, index) => {
         const statementId = decisionId + "-statement-" + index
         const content = <div className="min-w-0 flex-1"><div id={statementId}><SafeMarkdown>{decision.statement}</SafeMarkdown></div>
-          <small id={statementId + "-authority"} className="muted block">Origin: {decision.origin} · Authority: {decision.authority}</small></div>
+          <small id={statementId + "-authority"} className="text-muted-foreground text-[12px] block">Origin: {decision.origin} · Authority: {decision.authority}</small></div>
         return decision.origin === 'agent' && decision.authority === 'delegated'
           ? <CheckboxPrimitive.Root render={<div />} className={choiceClass} key={decision.id} aria-labelledby={statementId} aria-describedby={statementId + "-authority"}
               disabled={disabled} checked={accepted.includes(decision.id)}
@@ -171,7 +171,7 @@ function DraftDecision({ prompt, submit, disabled }: { prompt: Exclude<AuthorPro
     {prompt.kind === 'editorial_escalation' && prompt.blockers.map((blocker, i) => <SafeMarkdown key={i}>{blocker}</SafeMarkdown>)}
     <label className="grid gap-1">Feedback<Textarea value={feedback} onChange={e => setFeedback(e.target.value)} disabled={disabled}
       placeholder="Explain revisions or rejection…" /></label>
-    <div className="actions">
+    <div className="flex items-center gap-1 flex-wrap">
       {prompt.kind === 'foundation_approval' && <>
         <Button disabled={disabled} onClick={() => submit({ kind: prompt.kind, decision: 'approve', acceptedDecisionIds: accepted, ...(text ? { note: text } : {}) })}>{accepted.length ? 'Approve selected decisions' : 'Approve as-is'}</Button>
         <Button variant="secondary" disabled={disabled || !text} onClick={() => submit({ kind: prompt.kind, decision: 'revise', feedback: text })}>Request revisions</Button>
@@ -215,7 +215,7 @@ function PauseCard({ inspection, submit, disabled }: { inspection: PromptInspect
     <p>Usage: <UsageSummary usage={inspection.usage} elapsed /></p>
     {limit && <Alert>Reached limit: {limits[limit][1]}. Enter a higher total limit to continue.</Alert>}
     {limit && Object.values(limits).map(([key, label, usageKey]) => <label className="grid gap-1" key={key}>{label}
-      <small className="muted">Spent {inspection.usage[usageKey]} · Limit {inspection.budget[key] ?? 'Unlimited'}</small>
+      <small className="text-muted-foreground text-[12px]">Spent {inspection.usage[usageKey]} · Limit {inspection.budget[key] ?? 'Unlimited'}</small>
       <Input type="number" step={key === 'maxCostUsd' ? 'any' : '1'} disabled={disabled} value={values[key] ?? ''}
         onChange={e => setValues(prev => ({ ...prev, [key]: e.target.value }))} placeholder="New total limit" /></label>)}
     <Button type="submit" disabled={disabled || !valid}>Resume Turn</Button>

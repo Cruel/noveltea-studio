@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { spawn, execFileSync } from 'node:child_process'
 import { createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile, symlink } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile, symlink } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createServer } from 'node:net'
@@ -27,6 +27,7 @@ import { workerFixture } from './worker-fixture'
 import { gitHostFixture } from './git-host-fixture'
 import { localModelFixture } from './local-model-fixture'
 
+import { makePrerequisitesOnly, addUnboundMilestone } from './chronology-fixture'
 import { openGeneralSettings, openWorkspaceNavigation, openArchivedRail, railAction } from './shell-fixture'
 
 const artifacts = resolve('../../.local/ui-qa')
@@ -57,15 +58,15 @@ async function freePort() {
   await new Promise<void>(resolve => server.close(() => resolve()))
   return address.port
 }
-async function catalogEndpoint() {
+async function rpcEndpoint(name: string) {
   // The build assigns a content-derived ID; resolve it from the production RPC registration.
   const dir = '.output/server/_ssr'
   for (const file of await readdir(dir)) {
-    if (!file.startsWith('studio.functions-') || !file.endsWith('.mjs')) continue
-    const match = /id: "([^"]+)",\s*name: "getStoryCatalog"/.exec(await readFile(join(dir, file), 'utf8'))
+    if (!file.includes('.functions-') || !file.endsWith('.mjs')) continue
+    const match = new RegExp('id: "([^"]+)",\\s*name: "' + name + '"').exec(await readFile(join(dir, file), 'utf8'))
     if (match) return '/_serverFn/' + match[1]
   }
-  throw new Error('Compiled getStoryCatalog RPC not found; build Studio first')
+  throw new Error('Compiled ' + name + ' RPC not found; build Studio first')
 }
 async function overflow(page: Page) {
   const offenders = await page.locator('html, .chat, .transcript, .inspector, .story-inspector-body, .sidebar, [role="dialog"], [role="alertdialog"]').evaluateAll(elements =>
@@ -320,6 +321,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     const errors: string[] = []
     const outside: string[] = []
     const requests: string[] = []
+    const rpcRequests: string[] = []
     page.on('console', message => { if (message.type() === 'error') errors.push(message.text()) })
     page.on('pageerror', error => errors.push(error.message))
     const failures: string[] = []
@@ -328,6 +330,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
       const url = new URL(request.url())
       if (url.origin !== base && ['http:', 'https:'].includes(url.protocol)) outside.push(url.origin)
       if (request.method() === 'GET') requests.push(url.pathname)
+      rpcRequests.push(url.pathname)
     })
     await page.addInitScript(() => localStorage.setItem('studio.appearance', 'system'))
     async function capture(state: string) {
@@ -400,7 +403,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     assert.ok(thread)
     const canonical = base + '/stories/' + story.id + '/' + thread.id
     await page.waitForURL(canonical)
-    const catalog = await catalogEndpoint()
+    const catalog = await rpcEndpoint('getStoryCatalog')
     await page.getByLabel('Author prompt').fill('Fix the harbor typo')
     await page.getByRole('button', { name: 'Send', exact: true }).click()
     await page.getByText('Work unit: Fix typo', { exact: true }).waitFor()
@@ -408,7 +411,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     if (!mobile) {
       const sidebar = page.getByRole('complementary', { name: 'Stories and Threads' })
       await sidebar.getByRole('link', { name: story.title, exact: true }).locator('[data-activity-status="active"]').waitFor()
-      await sidebar.locator('a[href=' + JSON.stringify(new URL(canonical).pathname) + ']').locator('[data-activity-status="active"]').waitFor()
+      await sidebar.locator('a[href^=' + JSON.stringify(new URL(canonical).pathname) + ']').locator('[data-activity-status="active"]').waitFor()
     }
     await page.reload()
     await page.locator('.composer:not(:has([role="status"]))').waitFor()
@@ -435,7 +438,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     const committedSha = execFileSync('git', ['-C', thread.worktreePath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
     await page.getByRole('region', { name: 'Active Trace' }).getByRole('button', { name: 'Checkpoint committed', exact: true }).click()
     if (mobile) await page.getByRole('tab', { name: 'Inspector', exact: true }).click()
-    await page.getByText('Committed revision · ' + committedSha.slice(0, 8), { exact: true }).waitFor()
+    await page.getByLabel('Committed revision · ' + committedSha.slice(0, 8), { exact: true }).waitFor()
     await page.getByText('Pinned trace', { exact: true }).waitFor()
     assert.ok(requests.slice(beforeRevision).includes(catalog), 'Revision change must refresh the catalog')
     await delay(700)
@@ -472,7 +475,21 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     // Verify native Outline, Explorer and Graph using the actual repository.
     await inspectorTab('Outline')
     await page.getByText('Native validation passed', { exact: true }).waitFor()
+    const navigationRpcs = await Promise.all(['resolveWorkspace', 'enterThread'].map(rpcEndpoint))
+    const accessedBefore = (await store.getThread(user.id, thread.id)).lastAccessedAt
+    const navigationStart = rpcRequests.length
     await graphWorkflow(page, capture, 'Mara watches the harbor.')
+    const fileUrl = page.url()
+    assert.equal(new URL(fileUrl).searchParams.get('tab'), 'files')
+    assert.equal(new URL(fileUrl).searchParams.get('record'), 'character.mara')
+    await page.goBack()
+    await page.waitForURL(url => url.searchParams.get('tab') === 'graph')
+    await page.locator('.react-flow__node[data-id="character.mara"]').waitFor()
+    await page.goForward()
+    await page.waitForURL(fileUrl)
+    await page.getByText('Mara watches the harbor.', { exact: true }).waitFor()
+    assert.deepEqual(rpcRequests.slice(navigationStart).filter(path => navigationRpcs.includes(path)), [], 'Search history must not run the Thread loader or enterThread')
+    assert.equal((await store.getThread(user.id, thread.id)).lastAccessedAt, accessedBefore)
     await capture('explorer')
     // Remote acquisition is shallow (#54). Only retained revisions can be
     // inspected without fetching unavailable upstream history.
@@ -680,11 +697,11 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
         await page.locator('.chat-header').getByText(story.title, { exact: true }).waitFor()
         // The active Story must remain visible from another Story's workspace.
         await runningStory.locator('[data-activity-status="active"]').waitFor()
-        await sidebar.locator('a[href=' + JSON.stringify('/stories/' + managed.id + '/' + main!.id) + ']').locator('[data-activity-status="active"]').waitFor()
-        assert.equal(await sidebar.locator('a[href=' + JSON.stringify(new URL(canonical).pathname) + ']').locator('[data-activity-status]').count(), 0)
+        await sidebar.locator('a[href^=' + JSON.stringify('/stories/' + managed.id + '/' + main!.id) + ']').locator('[data-activity-status="active"]').waitFor()
+        assert.equal(await sidebar.locator('a[href^=' + JSON.stringify(new URL(canonical).pathname) + ']').locator('[data-activity-status]').count(), 0)
         await navigation(managed.title)
         await page.locator('.chat-header').getByText(managed.title, { exact: true }).waitFor()
-        await sidebar.locator('a[href=' + JSON.stringify('/stories/' + managed.id + '/' + main!.id) + ']').locator('[data-activity-status="active"]').waitFor()
+        await sidebar.locator('a[href^=' + JSON.stringify('/stories/' + managed.id + '/' + main!.id) + ']').locator('[data-activity-status="active"]').waitFor()
         assert.equal(requests.filter(path => path === '/api/dashboard/stream').length, streamCount, 'Story navigation must reuse the owner stream')
       }
     } finally { releaseDiscovery() }
@@ -692,7 +709,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     if (!mobile) {
       const sidebar = page.getByRole('complementary', { name: 'Stories and Threads' })
       await sidebar.getByRole('link', { name: managed.title, exact: true }).locator('[data-activity-status="paused"]').waitFor()
-      await sidebar.locator('a[href=' + JSON.stringify('/stories/' + managed.id + '/' + main!.id) + ']').locator('[data-activity-status="paused"]').waitFor()
+      await sidebar.locator('a[href^=' + JSON.stringify('/stories/' + managed.id + '/' + main!.id) + ']').locator('[data-activity-status="paused"]').waitFor()
     }
     const dashboard = await page.context().newPage()
     try {
@@ -761,14 +778,24 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await page.getByRole('button', { name: 'Create', exact: true }).click()
     await page.locator('.chat-header').getByText('Scratch', { exact: true }).waitFor()
     await openWorkspaceNavigation(page)
-    await page.locator('a[href=' + JSON.stringify(new URL(canonical).pathname) + ']').click()
+    await page.locator('a[href^=' + JSON.stringify(new URL(canonical).pathname) + ']').click()
     await page.locator('.chat-header').getByText('Main', { exact: true }).waitFor()
+    await inspectorTab('Outline')
+    await inspectorTab('Graph')
+    await page.getByRole('tab', { name: 'Files', exact: true }).click()
+    await page.getByRole('button', { name: 'mara.md', exact: false }).click()
+    const mainFileUrl = page.url()
     await navigation('Scratch')
+    await chatTab()
+    await page.locator('.chat-header').getByText('Scratch', { exact: true }).waitFor()
+    assert.equal(new URL(page.url()).searchParams.get('tab'), 'files')
+    assert.equal(new URL(page.url()).searchParams.get('file'), null)
+    assert.equal(new URL(page.url()).searchParams.get('record'), null)
     await page.locator('.chat-header').getByText('Scratch', { exact: true }).waitFor()
     const scratchURL = page.url()
     assert.notEqual(scratchURL, canonical)
     await page.goBack()
-    await page.waitForURL(canonical)
+    await page.waitForURL(mainFileUrl)
     await page.locator('.chat-header').getByText('Main', { exact: true }).waitFor()
     await page.goForward()
     await page.waitForURL(scratchURL)
@@ -785,9 +812,9 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
       const secondCookie = encodeURIComponent(secondSession.token + '.' + createHmac('sha256', config.secret).update(secondSession.token).digest('base64'))
       await secondDevice.addCookies([{ name: ctx.authCookies.sessionToken.name, value: secondCookie, url: base }])
       await other.reload()
-      await other.waitForURL(scratchURL)
+      await other.waitForURL(url => url.pathname === new URL(scratchURL).pathname)
       await other.goto(base + '/stories/' + story.id)
-      await other.waitForURL(scratchURL)
+      await other.waitForURL(url => url.pathname === new URL(scratchURL).pathname)
       await other.locator('.chat-header').getByText('Scratch', { exact: true }).waitFor()
       await other.goto(base + '/stories/' + story.id + '/' + randomUUID())
       await other.getByText('Thread not found or inaccessible in this Story.', { exact: false }).waitFor()
@@ -1097,6 +1124,39 @@ for (const mobile of [false, true]) {
       await header.getByText('Connected Story', { exact: true }).waitFor()
       await composer.fill('Unsent local draft')
       await capture('active')
+      assert.equal(await page.locator('.studio-header').count(), 0)
+      assert.equal(await page.getByText('Live', { exact: true }).count(), 0)
+      if (!mobile) {
+        const heads = await page.locator('.sidebar-header, .chat-header, .inspector-header').evaluateAll(elements => elements.map(el => ({ top: el.getBoundingClientRect().top, height: el.getBoundingClientRect().height })))
+        assert.equal(heads.length, 3)
+        assert.ok(heads.every(rect => rect.top === heads[0]!.top && rect.height === heads[0]!.height))
+        const left = page.getByRole('separator', { name: 'Resize sidebar' })
+        const original = await left.getAttribute('aria-valuenow')
+        await left.press('ArrowRight')
+        assert.notEqual(await left.getAttribute('aria-valuenow'), original)
+        await left.press('ArrowLeft')
+        await page.getByRole('button', { name: 'Collapse sidebar' }).focus()
+        await page.keyboard.press('Control+b')
+        await page.getByRole('button', { name: 'Expand sidebar' }).waitFor()
+        await page.getByRole('navigation', { name: 'Studio navigation' }).getByRole('link', { name: 'Dashboard' }).waitFor()
+        await capture('collapsed-sidebar')
+        await page.keyboard.press('Control+b')
+        await page.getByRole('button', { name: 'Collapse sidebar' }).waitFor()
+        await page.keyboard.press('Control+Alt+b')
+        await page.getByRole('button', { name: 'Expand Inspector' }).waitFor()
+        await page.keyboard.press('Control+Alt+b')
+        await page.getByRole('button', { name: 'Maximize Inspector' }).click()
+        await page.locator('#workspace-chat').waitFor({ state: 'hidden' })
+        await capture('maximized-inspector')
+        await page.getByRole('button', { name: 'Restore Inspector' }).click()
+        await composer.waitFor()
+      } else {
+        await openWorkspaceNavigation(page)
+        await capture('drawer')
+        await page.keyboard.press('Escape')
+        await page.getByRole('dialog', { name: 'Stories and Threads' }).waitFor({ state: 'hidden' })
+      }
+      assert.equal(await composer.inputValue(), 'Unsent local draft')
       if (mobile) await page.getByRole('tab', { name: 'Inspector', exact: true }).click()
       const inspector = page.locator('#workspace-inspector')
       await inspector.getByRole('tab', { name: 'Outline' }).click()
@@ -1107,6 +1167,11 @@ for (const mobile of [false, true]) {
       assert.equal(await inspector.locator('img, script').count(), 0)
       await inspector.getByText('YAML frontmatter', { exact: true }).waitFor()
       await capture('explorer')
+      assert.match(await inspector.getByRole('navigation', { name: 'File breadcrumb' }).innerText(), /characters \/ mara.md/)
+      await inspector.getByRole('button', { name: 'Hide file tree' }).click()
+      await inspector.getByRole('complementary', { name: 'Story file tree' }).waitFor({ state: 'hidden' })
+      await inspector.getByRole('button', { name: 'Show file tree' }).click()
+      await inspector.getByRole('complementary', { name: 'Story file tree' }).waitFor()
       await inspector.getByRole('tab', { name: 'Outline' }).click()
       await graphWorkflow(page, capture, 'Mara watches the harbor.')
       await historyWorkflow(page, initial, capture)
@@ -1202,7 +1267,7 @@ for (const mobile of [false, true]) {
       await page.locator('.composer:not(:has([role="status"]))').waitFor()
       await page.getByText('Work unit: Local edit', { exact: true }).waitFor()
       await capture('active-trace')
-      const catalog = await catalogEndpoint()
+      const catalog = await rpcEndpoint('getStoryCatalog')
       const turn = requests.slice().reverse().find(path => /^\/api\/threads\/[^/]+\/turn$/.test(path))
       assert.ok(turn)
       async function assertQuiet() {
@@ -1359,6 +1424,140 @@ for (const mobile of [false, true]) {
       for (const release of releases) release()
       await browser?.close()
       if (server.exitCode === null && server.signalCode === null) { const exited = once(server, 'exit'); server.kill(); await exited }
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+}
+
+// Separate native fixtures keep chronology certification independent of the
+// lifecycle/worker fixture and its scripted authoring operations.
+for (const mobile of [false, true]) {
+  test('offline native chronology and Story Reader (' + (mobile ? 'mobile' : 'desktop') + ')', { timeout: 90_000 }, async t => {
+    assertOffline()
+    const root = await mkdtemp(join(tmpdir(), 'studio-ui-reader-'))
+    const data = join(root, 'data'), workspace = join(root, 'git')
+    const db = await openCurrentDeployment(data, workspace)
+    const store = new StudioStore(db.shared)
+    const owner = await store.ensureUser({ id: 'local-admin', email: 'admin@local.invalid', name: 'Local admin', role: 'admin' })
+    const repos = new StoryRepoManager(store, data, 'local', undefined, { workspaceDir: workspace })
+    let server: ReturnType<typeof spawn> | undefined
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
+    try {
+      async function seed(partial: boolean) {
+        const repo = join(root, partial ? 'planned' : 'branching')
+        const storyDir = join(repo, 'story')
+        await mkdir(repo)
+        await cp(join(process.env.NOVELTEA_SKILLS_DIR ?? join(homedir(), 'dev/noveltea-skills/skills'), 'nt-catalog/examples/harbor-note'), storyDir, { recursive: true })
+        await makePrerequisitesOnly(storyDir)
+        const first = join(storyDir, 'authored-content/z-note-text.md')
+        const second = join(storyDir, 'authored-content/a-end.md')
+        // Both scenes link to the branching Event, leaving the opening Event unwritten.
+        await writeFile(first, (await readFile(first, 'utf8')).replace('events: [event.z-find-note, event.a-share-note]', 'events: [event.a-share-note]').replace('title: The Harbor Note', 'title: First Scene'))
+        await writeFile(second, (await readFile(second, 'utf8')).replace('title: The Harbor Note', 'title: Second Scene').replace('Ada discovers the note:', 'Neri studies the note:'))
+        const milestone = join(storyDir, 'milestones/z-found.md')
+        await writeFile(milestone, (await readFile(milestone, 'utf8')).replace('title: Decide What to Do With the Note', 'title: Find the Note'))
+        if (partial) {
+          await addUnboundMilestone(storyDir)
+          const path = join(storyDir, 'milestones/aa-planned.md')
+          await writeFile(path, (await readFile(path, 'utf8')).replace('title: Decide What to Do With the Note', 'title: Planned Milestone'))
+        }
+        const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim()
+        git('init', '-qb', 'main')
+        git('add', '.')
+        git('-c', 'user.name=UI Test', '-c', 'user.email=ui@example.test', 'commit', '-qm', 'Native branching fixture')
+        const story = await repos.createStory(owner.id, { title: partial ? 'Planned Story' : 'Branching Story', sourceKind: 'local', repoPath: repo, storySubdir: 'story' })
+        const [thread] = await store.listThreads(owner.id, story.id)
+        assert.ok(thread)
+        return '/stories/' + story.id + '/' + thread.id
+      }
+      const branching = await seed(false), planned = await seed(true)
+      const base = 'http://127.0.0.1:' + await freePort()
+      server = spawn(process.execPath, ['.output/server/index.mjs'], { env: {
+        PATH: process.env.PATH, HOME: root, PI_OFFLINE: '1', LANGSMITH_TRACING: 'false',
+        NOVELTEA_SKILLS_DIR: process.env.NOVELTEA_SKILLS_DIR ?? join(homedir(), 'dev/noveltea-skills/skills'),
+        STUDIO_AUTH_MODE: 'local', STUDIO_DATA_DIR: data, STUDIO_GIT_CACHE_DIR: workspace, HOST: '127.0.0.1', PORT: new URL(base).port,
+      }, stdio: 'ignore' })
+      for (let i = 0; i < 100; i++) {
+        try { if ((await fetch(base)).ok) break } catch {}
+        if (i === 99) throw new Error('Reader fixture Studio did not start')
+        await delay(100)
+      }
+      browser = await chromium.launch({ headless: true })
+      const page = await browser.newPage({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 }, colorScheme: 'dark' })
+      page.setDefaultTimeout(10000)
+      const errors: string[] = [], batchRequests: string[] = [], fileRequests: string[] = []
+      const [batchRpc, fileRpc] = await Promise.all(['getStoryScenes', 'getStoryFile'].map(rpcEndpoint))
+      page.on('console', message => { if (message.type() === 'error') errors.push(message.text()) })
+      page.on('pageerror', error => errors.push(error.message))
+      page.on('request', request => {
+        const pathname = new URL(request.url()).pathname
+        if (pathname === batchRpc) batchRequests.push(request.postData() ?? '')
+        if (pathname === fileRpc) fileRequests.push(request.url())
+      })
+      await page.addInitScript(() => localStorage.setItem('studio.appearance', 'system'))
+      await mkdir(artifacts, { recursive: true })
+      async function capture(state: string) {
+        for (const theme of ['dark', 'light'] as const) {
+          await page.emulateMedia({ colorScheme: theme })
+          await page.locator(theme === 'dark' ? 'html.dark' : 'html:not(.dark)').waitFor()
+          await overflow(page)
+          await page.screenshot({ animations: 'disabled', path: join(artifacts, 'reader-' + (mobile ? 'mobile' : 'desktop') + '-' + theme + '-' + state + '.png') })
+        }
+        await page.emulateMedia({ colorScheme: 'dark' })
+      }
+      await page.goto(base + branching)
+      if (mobile) await page.getByRole('tab', { name: 'Inspector', exact: true }).click()
+      const inspector = page.locator('#workspace-inspector')
+      await inspector.getByText('Native validation passed', { exact: true }).waitFor()
+      const progression = inspector.getByRole('region', { name: 'Chronological Progression' })
+      const progressionText = await progression.innerText()
+      assert.ok(progressionText.indexOf('Find the Note') < progressionText.indexOf('Decide What to Do With the Note'))
+      const cast = inspector.getByRole('button', { name: 'Cast & World' })
+      await cast.click()
+      assert.equal(await cast.getAttribute('aria-expanded'), 'false')
+      await capture('outline')
+      await inspector.getByRole('tab', { name: 'Read', exact: true }).click()
+      await inspector.getByText(/Ada discovers the note:/).waitFor()
+      await inspector.getByText(/Neri studies the note:/).waitFor()
+      assert.equal(batchRequests.length, 1)
+      assert.ok(batchRequests[0]?.includes('authored-content/z-note-text.md') && batchRequests[0]?.includes('authored-content/a-end.md'))
+      assert.deepEqual(fileRequests, [], 'Reader must use batch scene request, not per-file RPCs')
+      await inspector.getByText('Unwritten Event', { exact: true }).waitFor()
+      const branch = inspector.locator('[aria-label="Active branches"]').first()
+      const before = await branch.innerText()
+      assert.match(before, /decide\/(share|hide)/)
+      await capture('read')
+      await inspector.getByLabel('Reading route').click()
+      await page.getByRole('option', { name: new RegExp(before.includes('decide/share') ? 'Show the Note\\?: hide' : 'Show the Note\\?: share') }).click()
+      const routeUrl = page.url()
+      assert.ok(new URL(routeUrl).searchParams.get('route'))
+      await branch.getByText(before.includes('decide/share') ? 'decide/hide' : 'decide/share', { exact: true }).waitFor()
+      assert.equal(batchRequests.length, 1, 'Identical scene batches should be reused across routes')
+      await page.goBack()
+      await branch.getByText(before.includes('decide/share') ? 'decide/share' : 'decide/hide', { exact: true }).waitFor()
+      await page.goForward()
+      await page.waitForURL(routeUrl)
+      await inspector.getByRole('button', { name: 'Open in Files: First Scene' }).click()
+      await inspector.getByRole('navigation', { name: 'File breadcrumb' }).getByText('authored-content / z-note-text.md').waitFor()
+      await page.goBack()
+      await page.waitForURL(routeUrl)
+      await inspector.getByRole('button', { name: 'Focus in Graph: Choose Whether to Share' }).first().click()
+      await inspector.locator('.react-flow__node[data-id="event.a-share-note"]').waitFor()
+      await page.goto(base + branching + '?tab=read&route=xxh3-128:' + '0'.repeat(32))
+      if (mobile) await page.getByRole('tab', { name: 'Inspector', exact: true }).click()
+      await inspector.getByText(/This reading route is no longer available/).waitFor()
+      await page.goto(base + branching + '?tab=read&route=invalid')
+      if (mobile) await page.getByRole('tab', { name: 'Inspector', exact: true }).click()
+      await inspector.getByText(/Invalid Inspector parameters: route/).waitFor()
+      await page.goto(base + planned)
+      if (mobile) await page.getByRole('tab', { name: 'Inspector', exact: true }).click()
+      await inspector.getByRole('region', { name: 'Unbound / Planned' }).getByRole('button', { name: /^Planned Milestone/ }).waitFor()
+      await capture('planned')
+      assert.deepEqual(errors, [])
+    } finally {
+      await browser?.close()
+      if (server && server.exitCode === null && server.signalCode === null) { const exited = once(server, 'exit'); server.kill(); await exited }
+      await db.shared.close()
       await rm(root, { recursive: true, force: true })
     }
   })

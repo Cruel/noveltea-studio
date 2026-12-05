@@ -31,7 +31,7 @@ function SplitHandle({ label, controls, value, bounds, setValue, pointerValue }:
 }) {
   const { min, max, step } = bounds
   return <div role="separator" aria-label={label} aria-orientation="vertical" aria-valuemin={min} aria-valuemax={max}
-    aria-valuenow={value} aria-controls={controls} tabIndex={0} className="split-handle"
+    aria-valuenow={value} aria-controls={controls} tabIndex={0} className="split-handle flex-[0_0_4px] cursor-col-resize touch-none bg-transparent border-l border-border hover:bg-ring focus-visible:bg-ring focus-visible:outline-none max-[900px]:hidden"
     onKeyDown={event => {
       const next = event.key === 'ArrowLeft' ? value - step : event.key === 'ArrowRight' ? value + step : event.key === 'Home' ? min : event.key === 'End' ? max : undefined
       if (next !== undefined) { event.preventDefault(); setValue(clamp(next, min, max)) }
@@ -93,46 +93,46 @@ export function WorkspaceLayout({ sidebar, navigation, chatHeader, chat, inspect
   const inspectorHidden = narrow ? tab !== 'inspector' : false
   const inspectorBodyHidden = !narrow && inspectorCollapsed
 
-  return <Sheet open={narrow && drawer} onOpenChange={setDrawer}><div className="workspace-body">
-    {narrow && <div className="workspace-navigation pane-header">
+  return <Sheet open={narrow && drawer} onOpenChange={setDrawer}><div className="flex flex-1 flex-col min-h-0 min-w-0">
+    {narrow && <div className="px-2 pane-header flex flex-none items-center gap-1.5 min-w-0 h-[var(--pane-header-height)] border-b border-border text-[length:var(--chrome-size)]">
       <SheetTrigger render={<IconButton label="Open Stories and Threads"><PanelLeft /></IconButton>} />
       <Tabs value={tab} onValueChange={value => { if (value === 'chat' || value === 'inspector') setTab(value) }}>
         <TabsList><TabsTrigger value="chat" id="workspace-chat-tab" aria-controls="workspace-chat">Chat</TabsTrigger><TabsTrigger value="inspector" id="workspace-inspector-tab" aria-controls="workspace-inspector">Inspector</TabsTrigger></TabsList>
       </Tabs>
     </div>}
-    <div ref={panes} className="workspace-panes">
+    <div ref={panes} className="flex flex-1 min-h-0 min-w-0">
       {!narrow && <>
-        <div className="sidebar workspace-sidebar" data-collapsed={collapsed} style={{ width: collapsed ? 40 : width }}>
-          <div className="pane-header sidebar-header">
+        <div className="sidebar workspace-sidebar flex flex-none flex-col min-h-0 min-w-0 overflow-hidden max-[900px]:hidden bg-[var(--sidebar-surface)]" data-collapsed={collapsed} style={{ width: collapsed ? 40 : width }}>
+          <div className="pane-header flex flex-none items-center gap-1.5 min-w-0 h-[var(--pane-header-height)] border-b border-border text-[length:var(--chrome-size)] sidebar-header px-1.5 overflow-hidden [&_strong]:truncate">
             <IconButton label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} aria-expanded={!collapsed} aria-controls="workspace-sidebar"
               aria-keyshortcuts="Control+B Meta+B" onClick={toggleSidebar}>{collapsed ? <PanelLeft /> : <PanelLeftClose />}</IconButton>
             {!collapsed && <strong>NovelTea Studio</strong>}
           </div>
-          <aside id="workspace-sidebar" className="sidebar-content" aria-label="Stories and Threads" hidden={collapsed}>{!collapsed && sidebar(() => {})}</aside>
+          <aside id="workspace-sidebar" className="sidebar-content flex-1 min-h-0 min-w-0 overflow-auto px-1.5 py-2 [&[hidden]]:hidden!" aria-label="Stories and Threads" hidden={collapsed}>{!collapsed && sidebar(() => {})}</aside>
           {navigation?.(collapsed)}
         </div>
         {!collapsed && <SplitHandle label="Resize sidebar" controls="workspace-sidebar" value={width} bounds={sidebarBounds} setValue={setWidth}
           pointerValue={x => panes.current ? x - panes.current.getBoundingClientRect().left - 2 : undefined} />}
       </>}
-      <SheetContent className="workspace-drawer"><SheetTitle>Stories and Threads</SheetTitle><div className="sidebar-content pt-3">{sidebar(() => setDrawer(false))}</div>{navigation?.(false)}</SheetContent>
-      <div ref={split} className="workspace-split" style={{ gridTemplateColumns: narrow || inspectorMaximized ? 'minmax(0, 1fr)' :
+      <SheetContent className="workspace-drawer bg-[var(--sidebar-surface)]!"><SheetTitle>Stories and Threads</SheetTitle><div className="sidebar-content flex-1 min-h-0 min-w-0 overflow-auto px-1.5 py-2 [&[hidden]]:hidden! pt-3">{sidebar(() => setDrawer(false))}</div>{navigation?.(false)}</SheetContent>
+      <div ref={split} className="workspace-split grid flex-1 min-h-0 min-w-0 grid-rows-[minmax(0,1fr)] max-[900px]:grid-cols-1! [&>[hidden]]:hidden!" style={{ gridTemplateColumns: narrow || inspectorMaximized ? 'minmax(0, 1fr)' :
         inspectorCollapsed ? 'minmax(0, 1fr) 40px' : `minmax(0, ${ratio}fr) 4px minmax(0, ${100 - ratio}fr)` }}>
-        <section id="workspace-chat" className="chat" role={narrow ? 'tabpanel' : undefined} aria-labelledby={narrow ? 'workspace-chat-tab' : undefined}
+        <section id="workspace-chat" className="chat @container flex flex-col min-w-0 min-h-0 overflow-auto bg-background" role={narrow ? 'tabpanel' : undefined} aria-labelledby={narrow ? 'workspace-chat-tab' : undefined}
           aria-label={narrow ? undefined : 'Chat'} hidden={chatHidden}>
-          {chatHeader && <div className="pane-header chat-header">{chatHeader}</div>}{chat}
+          {chatHeader && <div className="pane-header flex flex-none items-center gap-1.5 min-w-0 h-[var(--pane-header-height)] border-b border-border text-[length:var(--chrome-size)] chat-header justify-between px-2">{chatHeader}</div>}{chat}
         </section>
         {!narrow && mode === 'split' && <SplitHandle label="Resize Chat and Inspector" controls="workspace-chat workspace-inspector"
           value={ratio} bounds={ratioBounds} setValue={setRatio} pointerValue={x => {
             const bounds = split.current?.getBoundingClientRect()
             return bounds && bounds.width > 4 ? 100 * (x - bounds.left - 2) / (bounds.width - 4) : undefined
           }} />}
-        <section id="workspace-inspector" className="inspector" role={narrow ? 'tabpanel' : undefined} aria-labelledby={narrow ? 'workspace-inspector-tab' : undefined}
+        <section id="workspace-inspector" className="inspector @container flex flex-col min-w-0 min-h-0 overflow-hidden bg-[var(--inspector-surface)] data-[collapsed=true]:border-l data-[collapsed=true]:border-border max-[900px]:border-l-0" role={narrow ? 'tabpanel' : undefined} aria-labelledby={narrow ? 'workspace-inspector-tab' : undefined}
           aria-label={narrow ? undefined : 'Story inspector'} hidden={inspectorHidden} data-collapsed={inspectorBodyHidden}>
-          {inspectorBodyHidden && <div className="pane-header inspector-header">
+          {inspectorBodyHidden && <div className="pane-header flex flex-none items-center gap-1.5 min-w-0 h-[var(--pane-header-height)] border-b border-border text-[length:var(--chrome-size)] inspector-header px-1 justify-end gap-1!">
             <IconButton label="Expand Inspector" aria-expanded={false} aria-controls="workspace-inspector-content"
               aria-keyshortcuts="Control+Alt+B Meta+Alt+B" onClick={() => setMode('split')}><PanelRight /></IconButton>
           </div>}
-          <div id="workspace-inspector-content" className="inspector-pane-content" hidden={inspectorBodyHidden}>{inspector(!narrow && !inspectorBodyHidden ? <div className="inspector-pane-controls">
+          <div id="workspace-inspector-content" className="inspector-pane-content min-w-0 min-h-0 flex flex-1 flex-col [&[hidden]]:hidden!" hidden={inspectorBodyHidden}>{inspector(!narrow && !inspectorBodyHidden ? <div className="flex flex-none items-center gap-px">
             <IconButton label={inspectorMaximized ? 'Restore Inspector' : 'Maximize Inspector'} aria-pressed={inspectorMaximized}
               onClick={() => setMode(current => current === 'maximized' ? 'split' : 'maximized')}>{inspectorMaximized ? <Minimize2 /> : <Maximize2 />}</IconButton>
             <IconButton label="Collapse Inspector" aria-expanded={true} aria-controls="workspace-inspector-content"

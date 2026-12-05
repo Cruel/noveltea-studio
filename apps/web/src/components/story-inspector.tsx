@@ -69,17 +69,17 @@ export function Outline({ catalog, highlights, open, traceHighlight, onFocusGrap
     const highlight = highlights[r.id]
     const traced = traceHighlight && (traceHighlight.paths.includes(r.path) || traceHighlight.milestoneId === r.id)
     return <li key={r.id}>
-      <div className="outline-record">
+      <div className="flex items-center min-w-0 gap-[3px] [&_[data-slot=badge]]:max-w-full [&_[data-slot=badge]]:text-ellipsis [&>button:first-child]:min-h-[26px] [&>button:first-child]:wrap-anywhere [&>button:first-child]:px-[5px] [&>button:first-child]:py-[3px] [&>button:first-child]:text-[13px]">
         <Button variant="ghost" className="h-auto min-w-0 flex-1 flex-wrap justify-start whitespace-normal text-left" onClick={() => open(r.path)}>
           <span className="min-w-0 flex-1 wrap-anywhere">{r.title}</span>
           <Badge variant="outline">{r.status}{r.wordCount === undefined ? '' : ' · ' + r.wordCount + ' words'}</Badge>
           {highlight && <Badge className={highlightClasses[highlight]}>{highlight}</Badge>}
           {traced && <Badge variant={traceHighlight.pinned ? 'default' : 'secondary'}>{traceHighlight.pinned ? 'Pinned trace' : 'Trace'}</Badge>}
         </Button>
-        {typeof r.chronologyLayer === 'number' && <span className="muted shrink-0" title={'Chronology layer ' + r.chronologyLayer}>L{r.chronologyLayer}</span>}
+        {typeof r.chronologyLayer === 'number' && <span className="text-muted-foreground text-[12px] shrink-0" title={'Chronology layer ' + r.chronologyLayer}>L{r.chronologyLayer}</span>}
         {onFocusGraph && <Button size="icon-sm" variant="ghost" aria-label={'Focus in Graph: ' + r.title} title="Focus in Graph" onClick={() => onFocusGraph(r.id)}><Network /></Button>}
       </div>
-      {children && <ul className="outline-branch">{children}</ul>}
+      {children && <ul className="ml-2.5 pl-1.5 border-l border-border empty:hidden">{children}</ul>}
     </li>
   }
   const eventRow = (event: StoryRecord) => row(event, (contentByEvent.get(event.id) ?? []).map(c => row(c)))
@@ -98,12 +98,12 @@ export function Outline({ catalog, highlights, open, traceHighlight, onFocusGrap
   const otherContent = content.filter(c => !shown.has(c.id)).map(c => row(c))
   const referenceTypes = [...new Set([...Object.keys(groups), ...records.map(r => r.type)])]
     .filter(type => !['arc', 'milestone', 'event', 'authored-content'].includes(type))
-  return <div className="story-inspector-body story-outline">
-    <details className="outline-status">
+  return <div className="story-inspector-body p-2 flex flex-col gap-1.5 min-w-0 [&>*]:shrink-0 [&_details_summary]:cursor-pointer [&_h3]:font-semibold [&_h3]:mb-1 story-outline text-[13px] [&_h3]:text-[12px] [&_h3]:text-muted-foreground [&_h3]:mt-1.5 [&_h3]:mb-0.5!">
+    <details className="border-b border-border pb-1.5 [&_summary]:cursor-pointer [&_summary]:text-[12px] [&_summary]:leading-[1.8] [&_summary>*]:mr-1.5">
       <summary><Badge variant={catalog.valid ? 'secondary' : 'destructive'}>{catalog.valid ? 'Native validation passed' : 'Native validation reported issues'}</Badge>
         <span>{catalog.totalWordCount ?? 'Unknown'} authored words · {catalog.routes.length} routes · {catalog.diagnostics.length} diagnostics</span></summary>
       <div className="grid gap-1 px-2 py-1">
-        {catalog.routes.map((route, i) => <div className="muted" key={route.id}>Route {i + 1}: {route.wordCount ?? 'Unknown'} words · {formatDuration(route.totalMinutes)} min</div>)}
+        {catalog.routes.map((route, i) => <div className="text-muted-foreground text-[12px]" key={route.id}>Route {i + 1}: {route.wordCount ?? 'Unknown'} words · {formatDuration(route.totalMinutes)} min</div>)}
         {Object.entries(catalog.readiness).map(([stage, status]) => <div key={stage} className="flex flex-wrap items-center gap-1"><span>{stage}</span><Badge variant="outline">{status} (design)</Badge><Badge variant="outline">{catalog.approvedReadiness[stage] ?? 'unknown'} (approved)</Badge></div>)}
         {catalog.diagnostics.map((d, i) => <p className="wrap-anywhere" key={i}>{d.path ? d.path + ': ' : ''}{d.code} — {d.message}</p>)}
       </div>
@@ -111,19 +111,19 @@ export function Outline({ catalog, highlights, open, traceHighlight, onFocusGrap
     <section aria-label="Chronological Progression">
       <h3>Chronological Progression</h3>
       <ul>{arcRows}{otherBound}{otherEvents}</ul>
-      {!arcs.length && !bound.length && !events.length && <p className="hint">No native chronological progression yet.</p>}
+      {!arcs.length && !bound.length && !events.length && <p className="p-1.5 text-muted-foreground text-[12px]">No native chronological progression yet.</p>}
     </section>
     {planned.length > 0 && <section aria-label="Unbound / Planned"><h3>Unbound / Planned</h3><ul>{planned.map(r => row(r))}</ul></section>}
     {(unavailable.length > 0 || otherContent.length > 0) && <section aria-label="Chronology unavailable"><h3>Chronology unavailable</h3><ul>{unavailable.map(r => row(r))}{otherContent}</ul></section>}
     <Disclosure title="Cast & World" defaultOpen>
       {referenceTypes.map(type => {
         const members = records.filter(r => r.type === type)
-        return members.length > 0 && <div key={type} className="outline-reference"><Disclosure title={<>{groups[type] ?? type} <span className="muted">{members.length}</span></>} defaultOpen>
-          <ul className="outline-branch">{members.map(r => row(r))}</ul>
+        return members.length > 0 && <div key={type} className="pl-2"><Disclosure title={<>{groups[type] ?? type} <span className="text-muted-foreground text-[12px]">{members.length}</span></>} defaultOpen>
+          <ul className="ml-2.5 pl-1.5 border-l border-border empty:hidden">{members.map(r => row(r))}</ul>
         </Disclosure></div>
       })}
     </Disclosure>
-    {!records.length && <p className="hint">No canonical Story records yet.</p>}
+    {!records.length && <p className="p-1.5 text-muted-foreground text-[12px]">No canonical Story records yet.</p>}
   </div>
 }
 
@@ -143,25 +143,25 @@ function fileTree(files: StoryFile[]): Tree {
   return root
 }
 function FileTree({ tree, selected, select }: { tree: Tree; selected?: string; select: (path: string) => void }) {
-  return <ul className="story-file-tree">
+  return <ul className="list-none pl-3">
     {[...tree.directories].map(([name, child]) => <li key={name}><Disclosure title={name} defaultOpen><FileTree tree={child} selected={selected} select={select} /></Disclosure></li>)}
-    {tree.files.map(file => <li key={file.path}><Button variant={file.path === selected ? "secondary" : "ghost"} className="h-auto w-full justify-start whitespace-normal wrap-anywhere" aria-current={file.path === selected ? 'true' : undefined} onClick={() => select(file.path)}><span>{file.name}</span>{file.wordCount !== undefined && <small className="muted">{file.wordCount} words</small>}</Button></li>)}
+    {tree.files.map(file => <li key={file.path}><Button variant={file.path === selected ? "secondary" : "ghost"} className="h-auto w-full justify-start whitespace-normal wrap-anywhere" aria-current={file.path === selected ? 'true' : undefined} onClick={() => select(file.path)}><span>{file.name}</span>{file.wordCount !== undefined && <small className="text-muted-foreground text-[12px]">{file.wordCount} words</small>}</Button></li>)}
   </ul>
 }
 export function Explorer({ files, selected, select, markdown }: { files: StoryFile[]; selected?: string; select: (path: string) => void; markdown?: string }) {
   const document = markdown === undefined ? undefined : splitMarkdownFrontmatter(markdown)
   const [treeOpen, setTreeOpen] = useState(true)
   const tree = useMemo(() => fileTree(files), [files])
-  return <div className="story-files">
-    <div className="story-files-bar">
+  return <div className="story-files flex flex-col min-w-0 overflow-hidden flex-[1_1_0] min-h-0">
+    <div className="shrink-0 flex items-center gap-1.5 px-1.5 py-0.5 text-xs border-b border-border">
       <Button variant="ghost" size="icon-sm" aria-label={treeOpen ? 'Hide file tree' : 'Show file tree'} aria-expanded={treeOpen} onClick={() => setTreeOpen(v => !v)}><FolderTree /></Button>
       <nav aria-label="File breadcrumb" className="min-w-0 flex-1 truncate" title={selected}>{selected ? selected.split('/').join(' / ') : 'Story files'}</nav>
     </div>
-    <div className="story-files-split">
-      {treeOpen && <aside className="story-files-tree" aria-label="Story file tree"><FileTree tree={tree} selected={selected} select={select} />
-        {!files.length && <p className="hint">No Story Markdown files.</p>}</aside>}
-      <article key={selected} className="story-reader">
-        {!selected ? <p className="hint">Select a Story file to read.</p> : markdown === undefined ? <PanelSkeleton label="Loading file…" /> : <>
+    <div className="flex flex-1 min-h-0 min-w-0">
+      {treeOpen && <aside className="story-files-tree flex-[0_0_34%] min-w-[100px] max-w-[220px] min-h-0 overflow-auto p-1 border-r border-border [&_button]:text-[12px] [&_button]:px-1 [&_button]:py-[3px] [&_button]:flex-wrap [&_button]:text-left [&_button>span]:min-w-0 [&_button>span]:wrap-anywhere" aria-label="Story file tree"><FileTree tree={tree} selected={selected} select={select} />
+        {!files.length && <p className="p-1.5 text-muted-foreground text-[12px]">No Story Markdown files.</p>}</aside>}
+      <article key={selected} className="story-reader flex-1 min-w-0 min-h-0 overflow-auto px-3.5 py-2.5 text-[14px] leading-[1.65]">
+        {!selected ? <p className="p-1.5 text-muted-foreground text-[12px]">Select a Story file to read.</p> : markdown === undefined ? <PanelSkeleton label="Loading file…" /> : <>
           {document?.frontmatter !== undefined && <Disclosure title="YAML frontmatter"><pre>{document.frontmatter}</pre></Disclosure>}
           <SafeMarkdown>{document!.body}</SafeMarkdown>
         </>}
@@ -186,9 +186,9 @@ function SplitPatch({ patch }: { patch: string }) {
     else { flush(); if (inHunk && line.startsWith(' ')) rows.push({ before: line, after: line }); else if (line) rows.push({ header: line }) }
   }
   flush()
-  return <div className="story-split-patch">{rows.map((row, i) => row.header !== undefined ?
-    <div className="split-header diff-hunk" key={i}>{row.header}</div> :
-    <div className="split-row" key={i}><span className={row.before?.startsWith('-') ? 'diff-removed' : undefined}>{row.before}</span>
+  return <div className="story-split-patch bg-muted font-mono text-[12px] leading-normal wrap-anywhere">{rows.map((row, i) => row.header !== undefined ?
+    <div className="split-header whitespace-pre-wrap px-1 diff-hunk" key={i}>{row.header}</div> :
+    <div className="split-row grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] [&>span]:whitespace-pre-wrap [&>span]:px-1" key={i}><span className={row.before?.startsWith('-') ? 'diff-removed' : undefined}>{row.before}</span>
       <span className={row.after?.startsWith('+') ? 'diff-added' : undefined}>{row.after}</span></div>)}</div>
 }
 export function Diff({ diff }: { diff: StoryDiff }) {
@@ -201,15 +201,15 @@ export function Diff({ diff }: { diff: StoryDiff }) {
   useEffect(() => {
     if (layoutReady) try { localStorage.setItem('studio.diffLayout', layout) } catch {}
   }, [layoutReady, layout])
-  return <div className="story-inspector-body">
-    <div className="actions"><details className="min-w-0 flex-1 muted"><summary>{diff.base?.slice(0, 8) ?? 'Initial tree'} → {diff.revision.slice(0, 8)}</summary><div className="wrap-anywhere">Base: <code>{diff.base ?? 'Initial tree'}</code><br />Revision: <code>{diff.revision}</code></div></details>
+  return <div className="story-inspector-body p-2 flex flex-col gap-1.5 min-w-0 [&>*]:shrink-0 [&_details_summary]:cursor-pointer [&_h3]:font-semibold [&_h3]:mb-1">
+    <div className="flex items-center gap-1 flex-wrap"><details className="min-w-0 flex-1 text-muted-foreground text-[12px]"><summary>{diff.base?.slice(0, 8) ?? 'Initial tree'} → {diff.revision.slice(0, 8)}</summary><div className="wrap-anywhere">Base: <code>{diff.base ?? 'Initial tree'}</code><br />Revision: <code>{diff.revision}</code></div></details>
       <Select items={[{ value: 'unified', label: 'Unified' }, { value: 'split', label: 'Split' }]} value={layout} onValueChange={value => setLayout(value === 'split' ? 'split' : 'unified')}>
         <SelectTrigger aria-label="Diff layout"><SelectValue /></SelectTrigger>
         <SelectContent><SelectItem value="unified">Unified</SelectItem><SelectItem value="split">Split</SelectItem></SelectContent>
       </Select></div>
     {diff.files.map(file => <Disclosure key={file.path} title={file.path} defaultOpen>{layout === 'split' ? <SplitPatch patch={file.patch} /> : <pre className="story-patch">{file.patch.split('\n').map((line, i) =>
       <span key={i} className={line.startsWith('+') ? 'diff-added' : line.startsWith('-') ? 'diff-removed' : line.startsWith('@@') ? 'diff-hunk' : undefined}>{line}{'\n'}</span>)}</pre>}</Disclosure>)}
-    {!diff.files.length && <p className="hint">No Story changes in this revision.</p>}
+    {!diff.files.length && <p className="p-1.5 text-muted-foreground text-[12px]">No Story changes in this revision.</p>}
   </div>
 }
 
@@ -224,7 +224,7 @@ const tabs = [
 type InspectorProps = { controls?: React.ReactNode; navigation?: InspectorNavigation; readOnly?: boolean; storyId?: string; threadId?: string; traceHighlight?: TraceHighlight; onForked?: (id: string) => Promise<void> }
 export function Inspector({ storyId, threadId, traceHighlight, onForked, readOnly, navigation, controls }: InspectorProps = {}) {
   return threadId && navigation ? <ConnectedInspector key={threadId} controls={controls} navigation={navigation} storyId={storyId} threadId={threadId} traceHighlight={traceHighlight?.threadId === threadId ? traceHighlight : undefined} onForked={onForked} readOnly={readOnly} /> :
-    <InspectorTabs tab="outline" setTab={() => {}} controls={controls}><div className="empty">Select a Thread to inspect its Story.</div></InspectorTabs>
+    <InspectorTabs tab="outline" setTab={() => {}} controls={controls}><div className="grid justify-items-center content-center gap-2 m-auto text-center text-muted-foreground p-5 [&_strong]:text-foreground">Select a Thread to inspect its Story.</div></InspectorTabs>
 }
 function InspectorTabs({ tab, setTab, children, revision, controls }: { tab: InspectorTab; setTab: (tab: InspectorTab) => void; children: React.ReactNode; revision?: React.ReactNode; controls?: React.ReactNode }) {
   const tabList = useRef<HTMLDivElement>(null)
@@ -244,16 +244,16 @@ function InspectorTabs({ tab, setTab, children, revision, controls }: { tab: Ins
     observer.observe(list)
     return () => observer.disconnect()
   }, [tab])
-  return <Tabs value={tab} onValueChange={value => { if (tabs.some(t => t.id === value)) setTab(value as InspectorTab) }} className="inspector-tabs">
-    <div className="pane-header inspector-header">
-      <div className="inspector-header-scroll">
-        <TabsList ref={tabList} variant="line" className="inspector-bar">{tabs.map(({ id, name }) =>
+  return <Tabs value={tab} onValueChange={value => { if (tabs.some(t => t.id === value)) setTab(value as InspectorTab) }} className="inspector-tabs min-h-0 flex-1 flex-col min-w-0 gap-0">
+    <div className="pane-header flex flex-none items-center gap-1.5 min-w-0 h-[var(--pane-header-height)] border-b border-border text-[length:var(--chrome-size)] inspector-header px-1 justify-end gap-1!">
+      <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden h-full">
+        <TabsList ref={tabList} variant="line" className="inspector-bar flex-auto w-max min-w-0 overflow-x-auto [scrollbar-width:none] justify-start px-px pt-0.5 pb-[5px] gap-px [&::-webkit-scrollbar]:hidden [&_[role=tab]]:flex-none [&_[role=tab]]:px-[5px] [&_[role=tab]]:py-0.5 [&_[role=tab]]:text-[12px]">{tabs.map(({ id, name }) =>
           <TabsTrigger key={id} value={id}>{name}</TabsTrigger>)}</TabsList>
         {revision}
       </div>
       {controls}
     </div>
-    {tabs.map(({ id }) => <TabsContent key={id} value={id} className="inspector-content">{tab === id ? children : null}</TabsContent>)}
+    {tabs.map(({ id }) => <TabsContent key={id} value={id} className="inspector-content [&:not([hidden])]:flex flex-col min-h-0 min-w-0 overflow-auto [&>*]:shrink-0">{tab === id ? children : null}</TabsContent>)}
   </Tabs>
 }
 
@@ -329,10 +329,18 @@ function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readO
       historical.set(checkpoint.commitSha, 'Checkpoint commit')
   }
   const diffRevision = revision ?? catalog?.revision
-  const approvalUnavailable = Boolean(tab === 'diff' && binding && !approval) || Boolean(approval && approvalStatus !== undefined &&
-    (!approvalStatus || approvalStatus.busy || approvalStatus.inspection?.checkpointId !== approval.checkpointId ||
-      approvalStatus.inspection?.commitSha !== approval.commitSha || approvalStatus.inspection?.draftSha !== approval.draftSha ||
-      !approvalStatus.inspection?.pendingAuthorPrompt))
+  // Chat owns the same durable query; observing it here also catches a rewind
+  // or draft discard that changes revision without a new Git snapshot event.
+  const threadView = useQuery({ queryKey: ['thread', threadId], queryFn: ({ signal }) => getThreadView(threadId, false, signal),
+    enabled: false }).data
+  // A durable author-prompt event refreshes Chat's shared Thread view, not
+  // the initial SSE snapshot. Do not reject a newly paused checkpoint using
+  // the previous Turn's snapshot (or its turn_started invalidation).
+  const currentApprovalStatus = threadView ?? approvalStatus
+  const approvalUnavailable = Boolean(tab === 'diff' && binding && !approval) || Boolean(approval && currentApprovalStatus !== undefined &&
+    (!currentApprovalStatus || currentApprovalStatus.busy || currentApprovalStatus.inspection?.checkpointId !== approval.checkpointId ||
+      currentApprovalStatus.inspection?.commitSha !== approval.commitSha || currentApprovalStatus.inspection?.draftSha !== approval.draftSha ||
+      !currentApprovalStatus.inspection?.pendingAuthorPrompt))
   const diff = useQuery({ queryKey: ['story-diff', threadId, diffRevision, approval?.checkpointId, approval?.commitSha],
     queryFn: async () => {
       if (!approval) return getStoryDiff({ data: { threadId, revision: diffRevision } })
@@ -344,10 +352,6 @@ function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readO
   const lastSnapshot = useRef<ThreadView | undefined>(undefined)
   const requestedRevision = useRef<string | undefined>(undefined)
   const revisionKey = (value: { commitSha: string; draftSha: string | null }) => JSON.stringify([value.commitSha, value.draftSha])
-  // Chat owns the same durable query; observing it here also catches a rewind
-  // or draft discard that changes revision without a new Git snapshot event.
-  const threadView = useQuery({ queryKey: ['thread', threadId], queryFn: ({ signal }) => getThreadView(threadId, false, signal),
-    enabled: false }).data
   useEffect(() => {
     const refreshHistory = () => {
       void client.invalidateQueries({ queryKey: ['story-checkpoints', threadId] })
@@ -424,13 +428,13 @@ function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readO
     else if (tab === 'graph') push({ tab: 'graph', scope: search.scope })
     else push({ ...search, rev: undefined })
   }
-  const revisionChrome = sha && <div className="inspector-revision">
+  const revisionChrome = sha && <div className="inspector-revision flex items-center gap-1 flex-none ml-auto whitespace-nowrap">
     <Badge variant="outline" title={label + ' · ' + sha} aria-label={label + ' · ' + sha.slice(0, 8)}><span className="revision-long">{label} · {sha.slice(0, 8)}</span><span className="revision-short" aria-hidden="true">{draft ? 'Draft' : label === 'Committed revision' ? 'Commit' : 'Revision'} · {sha.slice(0, 8)}</span></Badge>
     {pin && <Button variant="outline" size="xs" className="rounded-full" aria-label="Return to current revision" title="Return to current revision" onClick={returnCurrent}><RotateCcw className="size-3" /><span className="return-revision-label">Return to current revision</span></Button>}
   </div>
   return <InspectorTabs tab={tab} setTab={openTab} controls={controls} revision={revisionChrome}>
     {!!navigation.invalid.length && <Alert variant="destructive">Invalid Inspector parameters: {navigation.invalid.join(', ')}. Showing the available Story view.</Alert>}
-    {error && <p className="error" role="alert">{tab === 'diff' && diff.error && revision && !approval ? 'This Story diff or revision is unavailable.' : error instanceof Error ? error.message : 'Unable to load Story information.'}</p>}
+    {error && <p className="text-destructive p-3 wrap-anywhere" role="alert">{tab === 'diff' && diff.error && revision && !approval ? 'This Story diff or revision is unavailable.' : error instanceof Error ? error.message : 'Unable to load Story information.'}</p>}
     {tab === 'timeline' ? timeline.data ? <CheckpointTimeline view={timeline.data} readOnly={readOnly}
       openDiff={openDiff}
       fork={async (checkpointId, title) => {
@@ -463,7 +467,7 @@ function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readO
         !explorerCatalog ? (!query.error || pinnedFile) && <PanelSkeleton label="Loading Story revision…" /> : <>
           {(selected || fileRecordId) && !explorerPath && (pinnedFile ?
             <Alert variant="destructive">This Story file or revision is unavailable.</Alert> :
-            <p className="hint">This record or file is no longer available in the current revision.</p>)}
+            <p className="p-1.5 text-muted-foreground text-[12px]">This record or file is no longer available in the current revision.</p>)}
           {file.error && <Alert variant="destructive" className="space-y-2">
             <p>This Story file or revision is unavailable.</p>
             {!pinnedFile && <Button variant="outline" size="sm" onClick={() => void file.refetch()}>Retry</Button>}
@@ -483,13 +487,13 @@ function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readO
         onFocusGraph={record => push({ tab: 'graph', record: record.id, rev: readerRevision })} />}
     </> : !catalog && !(tab === 'diff' && revision) ? <PanelSkeleton label="Loading Story…" /> : <>
       {tab === 'outline' && catalog && <Outline catalog={catalog} highlights={recordHighlights(catalog, activity)} traceHighlight={traceHighlight} onFocusGraph={openGraph} open={path => openFile(path, catalog.records.find(r => r.path === path)?.id)} />}
-      {tab === 'diff' && <div className="story-inspector-body"><Select items={revisionOptions} value={revision ?? ''} onValueChange={value => openDiff(value || undefined)}>
+      {tab === 'diff' && <div className="story-inspector-body p-2 flex flex-col gap-1.5 min-w-0 [&>*]:shrink-0 [&_details_summary]:cursor-pointer [&_h3]:font-semibold [&_h3]:mb-1"><Select items={revisionOptions} value={revision ?? ''} onValueChange={value => openDiff(value || undefined)}>
         <SelectTrigger className="w-full min-w-0" aria-label="Diff revision"><SelectValue /></SelectTrigger>
         <SelectContent>{revisionOptions.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
       </Select>
         {commitsQuery.hasNextPage && <Button type="button" variant="outline" disabled={commitsQuery.isFetchingNextPage} onClick={() => void commitsQuery.fetchNextPage()}>{commitsQuery.isFetchingNextPage ? 'Loading older commits…' : 'Load older commits'}</Button>}
-        {commitsQuery.error && <div><p className="error" role="alert">{commitsQuery.error.message}</p>
-          <Button type="button" variant="outline" onClick={() => { void query.refetch(); void commitsQuery.refetch() }}>Refresh history</Button></div>}{history.error && <p className="error" role="alert">{history.error.message}</p>}{approvalUnavailable && <Alert variant="destructive">This approval checkpoint is no longer active. Return to the current revision.</Alert>}{diff.error || approvalUnavailable ? (!pin && <Button variant="outline" onClick={returnCurrent}>Refresh current revision</Button>) : diff.data && !(approval && diff.isFetching) ? <Diff diff={diff.data} /> : <PanelSkeleton label="Loading diff…" />}</div>}
+        {commitsQuery.error && <div><p className="text-destructive p-3 wrap-anywhere" role="alert">{commitsQuery.error.message}</p>
+          <Button type="button" variant="outline" onClick={() => { void query.refetch(); void commitsQuery.refetch() }}>Refresh history</Button></div>}{history.error && <p className="text-destructive p-3 wrap-anywhere" role="alert">{history.error.message}</p>}{approvalUnavailable && <Alert variant="destructive">This approval checkpoint is no longer active. Return to the current revision.</Alert>}{diff.error || approvalUnavailable ? (!pin && <Button variant="outline" onClick={returnCurrent}>Refresh current revision</Button>) : diff.data && !(approval && diff.isFetching) ? <Diff diff={diff.data} /> : <PanelSkeleton label="Loading diff…" />}</div>}
     </>}
   </InspectorTabs>
 }

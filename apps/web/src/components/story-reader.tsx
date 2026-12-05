@@ -181,40 +181,40 @@ export function StoryReader({ threadId, catalog, routeId, onRouteChange, onOpenF
   })
   const markdown = useMemo(() => new Map(scenes.data?.scenes.map(scene => [scene.path, splitMarkdownFrontmatter(scene.markdown).body])), [scenes.data])
   if (!catalog || !plan) return <PanelSkeleton label="Loading Story routes…" />
-  const actions = (record: StoryRecord, event?: StoryRecord) => <span className="reader-actions">
+  const actions = (record: StoryRecord, event?: StoryRecord) => <span className="flex shrink-0">
     <Button size="icon-sm" variant="ghost" title="Open in Files" aria-label={'Open in Files: ' + record.title} onClick={() => onOpenFile(record)}><FileText /></Button>
     <Button size="icon-sm" variant="ghost" title="Focus in Graph" aria-label={'Focus in Graph: ' + (event ?? record).title} onClick={() => onFocusGraph(event ?? record)}><Network /></Button>
   </span>
-  return <div className="story-manuscript">
-    <div className="reader-toolbar">
+  return <div className="min-w-0">
+    <div className="sticky top-0 z-10 bg-background border-b border-border p-2 grid gap-[5px] text-xs">
       <Select items={options} value={route?.id ?? FULL_READING_SEQUENCE} onValueChange={value => { if (value) onRouteChange(value) }}>
         <SelectTrigger aria-label="Reading route" className="w-full min-w-0"><SelectValue /></SelectTrigger>
-        <SelectContent alignItemWithTrigger={false}>{options.map(option => <SelectItem key={option.value} value={option.value} className="reader-route-option">
-          <span className="min-w-0 whitespace-normal wrap-anywhere">{option.label}<small className="block muted">{option.details}</small></span>
+        <SelectContent alignItemWithTrigger={false}>{options.map(option => <SelectItem key={option.value} value={option.value} className="[&>span:first-child]:min-w-0 [&>span:first-child]:shrink [&>span:first-child]:whitespace-normal">
+          <span className="min-w-0 whitespace-normal wrap-anywhere">{option.label}<small className="block text-muted-foreground text-[12px]">{option.details}</small></span>
         </SelectItem>)}</SelectContent>
       </Select>
-      <p className="muted">{route ? `${route.wordCount ?? 'Unknown'} authored words · ${formatDuration(route.totalMinutes)} min` : `${catalog.totalWordCount ?? 'Unknown'} authored words · Whole Story overview`}</p>
+      <p className="text-muted-foreground text-[12px]">{route ? `${route.wordCount ?? 'Unknown'} authored words · ${formatDuration(route.totalMinutes)} min` : `${catalog.totalWordCount ?? 'Unknown'} authored words · Whole Story overview`}</p>
       {stale && <Alert>This reading route is no longer available. Showing {route ? 'the first witnessed route' : fullLabel}.</Alert>}
-      {!catalog.routes.length && <p className="hint">No witnessed Story routes yet. Reading the full sequence.</p>}
-      {plan.chronologyUnavailable && <p className="hint">Native chronology is incomplete; some Events have no confirmed position.</p>}
+      {!catalog.routes.length && <p className="p-1.5 text-muted-foreground text-[12px]">No witnessed Story routes yet. Reading the full sequence.</p>}
+      {plan.chronologyUnavailable && <p className="p-1.5 text-muted-foreground text-[12px]">Native chronology is incomplete; some Events have no confirmed position.</p>}
     </div>
-    <div className="reader-manuscript-body">
+    <div className="max-w-[76ch] mx-auto px-[clamp(12px,3vw,32px)] pt-4 pb-8 grid gap-[22px]">
       {limit && <Alert variant="destructive">{limit}</Alert>}
       {scenes.error && <Alert variant="destructive">Unable to load scenes for this revision. <Button size="xs" variant="outline" disabled={scenes.isFetching} onClick={() => void scenes.refetch()}>Retry</Button></Alert>}
       {plan.paths.length > 0 && !limit && scenes.isPending && <PanelSkeleton label="Loading Story manuscript…" />}
-      {!plan.chapters.length && <p className="hint">No Events or authored scenes yet.</p>}
-      {plan.chapters.map((chapter, index) => <section className="reader-chapter" key={index}>
-        {chapter.headings.length ? chapter.headings.map(heading => <h2 key={heading.id}>{heading.title}</h2>)
-          : <h2>{chapter.unplaced ? 'Chronology unavailable' : 'Other Events'}</h2>}
+      {!plan.chapters.length && <p className="p-1.5 text-muted-foreground text-[12px]">No Events or authored scenes yet.</p>}
+      {plan.chapters.map((chapter, index) => <section className="grid gap-4 min-w-0" key={index}>
+        {chapter.headings.length ? chapter.headings.map(heading => <h2 className="text-[19px] font-[650] wrap-anywhere border-b border-border pb-1.5" key={heading.id}>{heading.title}</h2>)
+          : <h2 className="text-[19px] font-[650] wrap-anywhere border-b border-border pb-1.5">{chapter.unplaced ? 'Chronology unavailable' : 'Other Events'}</h2>}
         {chapter.entries.map(entry => entry.kind === 'scene' ? <article className="reader-scene" key={entry.record.path}>
-          <header className="reader-entry-header"><h3>{entry.record.title}</h3>{actions(entry.record, entry.events[0])}</header>
-          {!!entry.branches.length && <div className="reader-branches" aria-label="Active branches"><span className="muted">Active branches</span>{entry.branches.map(branch => <Badge key={branch} variant="secondary">{branch}</Badge>)}</div>}
+          <header className="flex items-center gap-1 justify-between"><h3 className="min-w-0 text-[13px] text-muted-foreground font-semibold wrap-anywhere">{entry.record.title}</h3>{actions(entry.record, entry.events[0])}</header>
+          {!!entry.branches.length && <div className="reader-branches flex flex-wrap items-center gap-[5px] text-[12px] my-1 [&_[data-slot=badge]]:max-w-full [&_[data-slot=badge]]:whitespace-normal [&_[data-slot=badge]]:h-auto [&_[data-slot=badge]]:wrap-anywhere" aria-label="Active branches"><span className="text-muted-foreground text-[12px]">Active branches</span>{entry.branches.map(branch => <Badge key={branch} variant="secondary">{branch}</Badge>)}</div>}
           {markdown.has(entry.record.path) && <SafeMarkdown>{markdown.get(entry.record.path)!}</SafeMarkdown>}
-        </article> : <article className="reader-beat" key={entry.record.id}>
-          <header className="reader-entry-header"><h3>{entry.record.title}</h3>{actions(entry.record)}</header>
+        </article> : <article className="grid gap-1.5 px-[11px] py-[9px] bg-muted rounded-md wrap-anywhere text-[13px]" key={entry.record.id}>
+          <header className="flex items-center gap-1 justify-between"><h3 className="min-w-0 text-[13px] text-muted-foreground font-semibold wrap-anywhere">{entry.record.title}</h3>{actions(entry.record)}</header>
           <div className="flex flex-wrap gap-1"><Badge variant="outline">Unwritten Event</Badge><Badge variant="secondary">{entry.record.status}</Badge></div>
-          <dl><dt>Participants</dt><dd>{entry.record.participants?.map(id => plan.titles.get(id) ?? id).join(', ') || 'None specified'}</dd>
-            <dt>Consequences</dt><dd>{entry.record.consequences?.length ? <ul>{entry.record.consequences.map((text, i) => <li key={i}>{text}</li>)}</ul> : 'None specified'}</dd></dl>
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2.5 gap-y-1"><dt className="text-muted-foreground">Participants</dt><dd>{entry.record.participants?.map(id => plan.titles.get(id) ?? id).join(', ') || 'None specified'}</dd>
+            <dt className="text-muted-foreground">Consequences</dt><dd>{entry.record.consequences?.length ? <ul className="list-disc pl-4">{entry.record.consequences.map((text, i) => <li key={i}>{text}</li>)}</ul> : 'None specified'}</dd></dl>
         </article>)}
       </section>)}
     </div>

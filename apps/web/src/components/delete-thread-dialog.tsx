@@ -13,8 +13,8 @@ export function DeleteThreadDialog({ kind = 'thread', title, busy, error, onClos
     <AlertDialogContent finalFocus={trigger}>
       <AlertDialogTitle>Delete {title}?</AlertDialogTitle>
       <AlertDialogDescription>{scope} Execution checkpoints, conversation and session history are permanently removed. External repositories, local source checkouts, remote branches and PRs/MRs are not deleted. Uncommitted changes must be resolved first.</AlertDialogDescription>
-      {error && <p className="error" role="alert">{error}</p>}
-      <div className="actions justify-end"><AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
+      {error && <p className="text-destructive p-3 wrap-anywhere" role="alert">{error}</p>}
+      <div className="flex items-center gap-1 flex-wrap justify-end"><AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
         <Button variant="destructive" disabled={busy || title === undefined} onClick={onConfirm}>Delete {label}</Button></div>
     </AlertDialogContent>
   </AlertDialog>

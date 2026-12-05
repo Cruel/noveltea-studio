@@ -128,7 +128,7 @@ export function StudioWorkspace({ selection, navigation, inspectorNavigation }: 
     })
   }
 
-  return <main className="workspace">
+  return <main className="workspace flex flex-1 min-h-0 overflow-hidden flex-col">
     <WorkspaceLayout navigation={navigation} inspectorRequest={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} sidebar={close => <WorkspaceRail catalog={data} storyId={story?.id} threadId={thread?.id} inspectorNavigation={inspectorNavigation} busy={busy} close={close}
           onNewStory={() => { close(); openForm('story') }}
           onAction={(action, target, trigger) => {
@@ -136,8 +136,8 @@ export function StudioWorkspace({ selection, navigation, inspectorNavigation }: 
             else if (action === 'delete') { close(); setActionError(''); setForm(null); setActionTrigger(trigger); setDeleteTarget(target) }
             else { close(); mutation.mutate(() => lifecycle(target, action)) }
           }} />} chatHeader={<>
-          <div className="chat-title"><strong>{thread?.title ?? 'No Thread selected'}</strong><div className="muted">{story?.title ?? 'Story workspace'}</div></div>
-            {thread && !archived && (story?.sourceKind === 'github' || story?.sourceKind === 'gitlab') && <div className="actions chat-actions">
+          <div className="chat-title min-w-0 flex-1 leading-tight [&>*]:block [&>*]:truncate"><strong>{thread?.title ?? 'No Thread selected'}</strong><div className="text-muted-foreground text-[11px]">{story?.title ?? 'Story workspace'}</div></div>
+            {thread && !archived && (story?.sourceKind === 'github' || story?.sourceKind === 'gitlab') && <div className="chat-actions flex items-center flex-nowrap gap-0.5 max-w-full overflow-x-auto p-0.5">
               <PublishSheet key={thread.id} threadId={thread.id} provider={story.sourceKind} disabled={busy || publicationDisabled} />
             </div>}
         </>} chat={<>
@@ -146,19 +146,19 @@ export function StudioWorkspace({ selection, navigation, inspectorNavigation }: 
           </div>}
           {isPending && <div role="status" aria-label="Loading workspace" className="grid gap-3 p-4"><Skeleton className="h-5 w-1/2" /><Skeleton className="h-16" /></div>}
           {error && <p role="alert">{error.message}</p>}
-          {actionError && !form && !deleteTarget && <p className="error" role="alert">{actionError}</p>}
+          {actionError && !form && !deleteTarget && <p className="text-destructive p-3 wrap-anywhere" role="alert">{actionError}</p>}
           {thread ? <ThreadChat key={thread.id} threadId={thread.id} graphAvailable={true} readOnly={archived}
             settingsTrigger={<Button type="button" ref={threadSettingsTrigger} variant="ghost" size="icon-sm" aria-label="Thread settings" title="Thread settings"
               onClick={() => setThreadSettingsId(v => v === thread.id ? null : thread.id)}><Settings /></Button>}
             onHighlight={setTraceHighlight}
             onNavigate={openInspector} openDiff={(revision: InspectorRevision) => openInspector({ threadId: thread.id, tab: 'diff', revision })} /> :
-            <div className="transcript"><div className="empty"><MessageSquare size={26} /><strong>{story ? 'No active Thread' : 'Select or create a Story'}</strong>
+            <div className="transcript flex-1 min-h-0 flex flex-col gap-3.5 p-4 overflow-auto text-[14px] leading-[1.65] [&>*]:shrink-0 [&_article]:wrap-anywhere"><div className="grid justify-items-center content-center gap-2 m-auto text-center text-muted-foreground p-5 [&_strong]:text-foreground"><MessageSquare size={26} /><strong>{story ? 'No active Thread' : 'Select or create a Story'}</strong>
               <p>Each Thread evolves its own Story revision.</p>{story && !archived && <Button disabled={busy} onClick={() => openForm('thread', { kind: 'story', id: story.id, storyId: story.id, title: story.title })}>Create a Thread</Button>}</div></div>}
         </>} inspector={controls => <Inspector controls={controls} key={thread?.id} storyId={story?.id} threadId={thread?.id} readOnly={archived} traceHighlight={traceHighlight?.threadId === thread?.id ? traceHighlight ?? undefined : undefined} navigation={inspectorNavigation} onForked={async id => { await queryClient.invalidateQueries({ queryKey: ['workspace'] }); if (story) await goThread(story.id, id) }} />} />
     <Dialog open={!!form} onOpenChange={open => { if (!open && !busy) setForm(null) }}>
       <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg" showCloseButton={!busy} finalFocus={actionTrigger}>
         <DialogTitle>{form === 'story' ? 'New Story' : form === 'thread' ? 'New Thread' : 'Rename Thread'}</DialogTitle>
-        {actionError && <p className="error" role="alert">{actionError}</p>}
+        {actionError && <p className="text-destructive p-3 wrap-anywhere" role="alert">{actionError}</p>}
           {form === 'story' && <NewStoryForm repositories={data?.repositories ?? []} busy={busy} onCancel={() => setForm(null)}
             onCreate={request => mutation.mutate(async () => {
               const result = await createStory({ data: request })
@@ -169,7 +169,7 @@ export function StudioWorkspace({ selection, navigation, inspectorNavigation }: 
             })} />}
           {form && form !== 'story' && <form className="grid gap-3" onSubmit={submit}>
             <Field><FieldLabel htmlFor="thread-title">Title</FieldLabel><Input id="thread-title" autoFocus required maxLength={200} value={name} onChange={e => setName(e.target.value)} /></Field>
-            <div className="actions"><Button type="submit" disabled={busy || !name.trim()}>{busy ? 'Saving…' : form === 'rename' ? 'Save' : 'Create'}</Button>
+            <div className="flex items-center gap-1 flex-wrap"><Button type="submit" disabled={busy || !name.trim()}>{busy ? 'Saving…' : form === 'rename' ? 'Save' : 'Create'}</Button>
               <Button type="button" variant="ghost" disabled={busy} onClick={() => setForm(null)}>Cancel</Button></div>
           </form>}
       </DialogContent>

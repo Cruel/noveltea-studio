@@ -33,32 +33,32 @@ export function CheckpointTimeline({ view, openDiff, fork, rewind, readOnly = fa
   function choose(kind: 'fork' | 'rewind', checkpoint: VerifiedCheckpoint) {
     setTitle(''); setError(''); select({ kind, checkpoint })
   }
-  return <div className="story-inspector-body checkpoint-timeline">
-    {view.ancestry && <details className="wrap-anywhere muted" open>
+  return <div className="story-inspector-body p-2 flex flex-col gap-1.5 min-w-0 [&>*]:shrink-0 [&_details_summary]:cursor-pointer [&_h3]:font-semibold [&_h3]:mb-1 checkpoint-timeline">
+    {view.ancestry && <details className="wrap-anywhere text-muted-foreground text-[12px]" open>
       <summary>Fork ancestry</summary>
       <p>Parent Thread: <code>{view.ancestry.parentThreadId}</code></p>
       <p>Source checkpoint: <code>{view.ancestry.checkpointId}</code></p>
       <p>Source commit: <code>{view.ancestry.commitSha}</code></p>
     </details>}
-    {!checkpoints.length && <p className="hint">No checkpoints yet. Start a Turn to create history.</p>}
+    {!checkpoints.length && <p className="p-1.5 text-muted-foreground text-[12px]">No checkpoints yet. Start a Turn to create history.</p>}
     {checkpoints.map(checkpoint => {
       const current = checkpoint.checkpointId === view.inspection?.checkpointId
       const verified = checkpoint.commitSha ? { ...checkpoint, commitSha: checkpoint.commitSha } : undefined
       const authorPause = checkpoint.next.includes('await_author') && checkpoint.pendingAuthorPrompt
-      return <article className="checkpoint-row" key={checkpoint.checkpointId} aria-label={'Checkpoint ' + checkpoint.checkpointId}>
+      return <article className="checkpoint-row [&_summary]:cursor-pointer grid gap-[3px] py-1.5 border-b border-border wrap-anywhere" key={checkpoint.checkpointId} aria-label={'Checkpoint ' + checkpoint.checkpointId}>
         <div className="flex flex-wrap gap-1">{current && <Badge>Current</Badge>}<Badge variant="secondary">{authorPause ? 'Await author · ' + authorPause.kind.replaceAll('_', ' ') :
           checkpoint.draftSha ? 'Draft checkpoint' : checkpoint.commitSha ? 'Committed checkpoint' : 'Execution checkpoint'}</Badge></div>
-        <div className="muted">{checkpoint.createdAt ?? 'Unknown time'} · Step {checkpoint.step ?? '—'} · <code>{(checkpoint.draftSha ?? checkpoint.commitSha ?? checkpoint.checkpointId).slice(0, 8)}</code></div>
-        {checkpoint.plan[0] && <div className="wrap-anywhere">{checkpoint.plan[0].title ?? checkpoint.plan[0].objective} · {checkpoint.plan[0].status}{checkpoint.plan.length > 1 && <span className="muted"> · +{checkpoint.plan.length - 1} work units</span>}</div>}
-        <div className="muted"><UsageSummary usage={checkpoint.usage} elapsed compact /></div>
-        <details className="muted"><summary>Revision details</summary>
+        <div className="text-muted-foreground text-[12px]">{checkpoint.createdAt ?? 'Unknown time'} · Step {checkpoint.step ?? '—'} · <code>{(checkpoint.draftSha ?? checkpoint.commitSha ?? checkpoint.checkpointId).slice(0, 8)}</code></div>
+        {checkpoint.plan[0] && <div className="wrap-anywhere">{checkpoint.plan[0].title ?? checkpoint.plan[0].objective} · {checkpoint.plan[0].status}{checkpoint.plan.length > 1 && <span className="text-muted-foreground text-[12px]"> · +{checkpoint.plan.length - 1} work units</span>}</div>}
+        <div className="text-muted-foreground text-[12px]"><UsageSummary usage={checkpoint.usage} elapsed compact /></div>
+        <details className="text-muted-foreground text-[12px]"><summary>Revision details</summary>
           <div>Checkpoint <code>{checkpoint.checkpointId}</code></div>
           <div>Parent <code>{checkpoint.parentCheckpointId ?? 'None'}</code></div>
           {checkpoint.commitSha && <div>Commit <code>{checkpoint.commitSha}</code></div>}
           {checkpoint.draftSha && <div>Draft <code>{checkpoint.draftSha}</code></div>}
           {checkpoint.plan.length > 1 && <ul>{checkpoint.plan.map((unit, i) => <li key={i}>{unit.title ?? unit.objective} · {unit.status}</li>)}</ul>}
         </details>
-        <div className="actions flex-wrap">
+        <div className="flex items-center gap-0.5 flex-wrap flex-wrap">
           {verified && <Button size="xs" variant="ghost" onClick={() => openDiff(verified.commitSha)}>Inspect commit diff</Button>}
           {checkpoint.draftSha && <Button size="xs" variant="ghost" onClick={() => openDiff(checkpoint.draftSha!)}>Inspect draft diff</Button>}
           {!readOnly && verified && <Button size="xs" variant="secondary" disabled={pending} onClick={() => choose('fork', verified)}>Fork</Button>}
@@ -77,7 +77,7 @@ export function CheckpointTimeline({ view, openDiff, fork, rewind, readOnly = fa
               disabled={active || pending || selection.checkpoint.checkpointId === view.inspection?.checkpointId}
               submit={response => { void run(() => rewind(selection.checkpoint.checkpointId, response)) }} />
           </>}
-          {error && <p role="alert" className="error">{error}</p>}
+          {error && <p role="alert" className="text-destructive p-3 wrap-anywhere">{error}</p>}
           <Button variant="ghost" disabled={pending} onClick={() => select(undefined)}>Cancel</Button>
         </DialogContent></Dialog>}
       </article>

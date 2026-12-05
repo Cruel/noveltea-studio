@@ -104,6 +104,7 @@ function GraphCameraController({
   followActivity,
   activeHighlightIds,
   hasSavedViewport,
+  cameraState,
   onFocusHandled,
   onProgrammaticMoveStart,
   onProgrammaticMoveEnd,
@@ -114,15 +115,13 @@ function GraphCameraController({
   followActivity: boolean
   activeHighlightIds: readonly string[]
   hasSavedViewport: boolean
+  cameraState: { current: { handledFocusToken: number | null; initialCameraSettled: boolean; lastFollowedKey: string } }
   onFocusHandled?: (token: number) => void
   onProgrammaticMoveStart: () => void
   onProgrammaticMoveEnd: () => void
 }) {
   const flow = useReactFlow()
   const nodesInitialized = useNodesInitialized()
-  const handledFocusTokenRef = useRef<number | null>(null)
-  const initialCameraSettledRef = useRef(false)
-  const lastFollowedKeyRef = useRef('')
 
   const visibleKey = useMemo(() => [...visibleNodeIds].sort().join('|'), [visibleNodeIds])
   const highlightKey = useMemo(() => [...activeHighlightIds].sort().join('|'), [activeHighlightIds])
@@ -135,29 +134,29 @@ function GraphCameraController({
     const action = resolveGraphCameraAction({
       visibleNodeIds,
       focusRequest,
-      handledFocusToken: handledFocusTokenRef.current,
+      handledFocusToken: cameraState.current.handledFocusToken,
       followActivity,
       activeHighlightIds,
-      lastFollowedKey: lastFollowedKeyRef.current,
+      lastFollowedKey: cameraState.current.lastFollowedKey,
       hasSavedViewport,
-      initialCameraSettled: initialCameraSettledRef.current,
+      initialCameraSettled: cameraState.current.initialCameraSettled,
     })
 
     if (action.kind === 'none') return
     onProgrammaticMoveStart()
     if (action.kind === 'focus-node') {
-      handledFocusTokenRef.current = action.token
-      initialCameraSettledRef.current = true
+      cameraState.current.handledFocusToken = action.token
+      cameraState.current.initialCameraSettled = true
       onFocusHandled?.(action.token)
       void Promise.resolve(flow.fitView({ nodes: [{ id: action.nodeId }], padding: 0.45, duration: 0 }))
         .finally(onProgrammaticMoveEnd)
     } else if (action.kind === 'follow-activity') {
-      lastFollowedKeyRef.current = action.key
-      initialCameraSettledRef.current = true
+      cameraState.current.lastFollowedKey = action.key
+      cameraState.current.initialCameraSettled = true
       void Promise.resolve(flow.fitView({ nodes: action.nodeIds.map(id => ({ id })), padding: 0.3, duration: 0 }))
         .finally(onProgrammaticMoveEnd)
     } else if (action.kind === 'initial-fit') {
-      initialCameraSettledRef.current = true
+      cameraState.current.initialCameraSettled = true
       void Promise.resolve(flow.fitView({ padding: 0.25, duration: 0 }))
         .finally(onProgrammaticMoveEnd)
     }
@@ -170,6 +169,7 @@ function GraphCameraController({
     focusRequest,
     followActivity,
     hasSavedViewport,
+    cameraState,
     visibleNodeIds,
     activeHighlightIds,
     onFocusHandled,
@@ -216,6 +216,8 @@ function ConnectedStoryRelationshipGraph({
   const [canvasEl, setCanvasEl] = useState<HTMLDivElement | null>(null)
   const visible = useElementVisible(canvasEl)
   const programmaticMovesRef = useRef(0)
+  // A revision fetch can unmount the canvas, but must not replay a handled URL focus.
+  const cameraState = useRef({ handledFocusToken: null as number | null, initialCameraSettled: false, lastFollowedKey: '' })
 
   const [ready, setReady] = useState(false)
   const [prefs, setPrefs] = useState<StoryGraphPreferences>(defaultStoryGraphPreferences)
@@ -426,10 +428,9 @@ function ConnectedStoryRelationshipGraph({
 
   const rememberViewport = (event: MouseEvent | TouchEvent | null, viewport: Viewport) => {
     if (!ready || !visible) return
-    if (programmaticMovesRef.current > 0 && event === null) return
     const next: StoryGraphViewport = { x: viewport.x, y: viewport.y, zoom: viewport.zoom }
     setSavedViewport(next)
-    saveStoryGraphPreferences(storyId, threadId, { viewport: next })
+    if (programmaticMovesRef.current === 0 || event !== null) saveStoryGraphPreferences(storyId, threadId, { viewport: next })
   }
 
   const focusNode = (id: string) => {
@@ -440,16 +441,16 @@ function ConnectedStoryRelationshipGraph({
   }
 
   if (!catalog.records.length && missingRequestedId) {
-    return <div className="story-inspector-body" aria-label="Story Graph">
+    return <div className="story-inspector-body p-2 flex flex-col gap-1.5 min-w-0 [&>*]:shrink-0 [&_details_summary]:cursor-pointer [&_h3]:font-semibold [&_h3]:mb-1" aria-label="Story Graph">
       <Alert variant="destructive">Requested record {missingRequestedId} is not available in this revision.</Alert>
-      <p className="muted">No canonical Story records are available at this revision.</p>
+      <p className="text-muted-foreground text-[12px]">No canonical Story records are available at this revision.</p>
     </div>
   }
 
   if (!catalog.records.length) {
     return (
-      <div className="story-inspector-body" aria-label="Story Graph">
-        <div className="empty">
+      <div className="story-inspector-body p-2 flex flex-col gap-1.5 min-w-0 [&>*]:shrink-0 [&_details_summary]:cursor-pointer [&_h3]:font-semibold [&_h3]:mb-1" aria-label="Story Graph">
+        <div className="grid justify-items-center content-center gap-2 m-auto text-center text-muted-foreground p-5 [&_strong]:text-foreground">
           <strong>No canonical Story records yet</strong>
           <p>Once canonical Story records exist in this Thread, their native relationships will appear here.</p>
         </div>
@@ -459,7 +460,7 @@ function ConnectedStoryRelationshipGraph({
 
   if (!ready) {
     return (
-      <div className="story-inspector-body" aria-label="Story Graph">
+      <div className="story-inspector-body p-2 flex flex-col gap-1.5 min-w-0 [&>*]:shrink-0 [&_details_summary]:cursor-pointer [&_h3]:font-semibold [&_h3]:mb-1" aria-label="Story Graph">
         <PanelSkeleton label="Restoring Graph preferences…" />
       </div>
     )
@@ -468,7 +469,7 @@ function ConnectedStoryRelationshipGraph({
   const graphError = graphQuery.error as (Error & { status?: number }) | null
 
   return (
-    <div className="story-inspector-body story-graph-panel" aria-label="Story Graph">
+    <div className="story-inspector-body p-2 flex flex-col gap-1.5 min-w-0 [&>*]:shrink-0 [&_details_summary]:cursor-pointer [&_h3]:font-semibold [&_h3]:mb-1 story-graph-panel flex-[1_1_0] min-h-0 overflow-auto" aria-label="Story Graph">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0 flex-1">
           <div className="text-xs text-muted-foreground">
@@ -480,7 +481,7 @@ function ConnectedStoryRelationshipGraph({
         </Button>
       </div>
 
-      <Collapsible.Root className="story-graph-disclosure px-1 py-1 border-b border-border">
+      <Collapsible.Root className="max-h-[35%] overflow-auto shrink-0 px-1 py-1 border-b border-border">
         <Collapsible.Trigger className="group flex w-full items-center gap-1.5 text-left text-xs font-medium">
           <ChevronRight className="size-3.5 shrink-0 group-data-[panel-open]:rotate-90" />
           <SlidersHorizontal className="size-3.5 shrink-0" />
@@ -586,7 +587,7 @@ function ConnectedStoryRelationshipGraph({
         <PanelSkeleton label="Loading native Story Graph…" />
       ) : (
         <>
-          <p className="muted" role="status">
+          <p className="text-muted-foreground text-[12px]" role="status">
             {projected.records.length} visible records · {projected.edges.length} native links
             {projected.collapsedCount > 0 ? ` · ${projected.collapsedCount} outer ring collapsed` : ''}
             {projected.hiddenCount > 0 ? ` · ${projected.hiddenCount} hidden by cap` : ''}
@@ -612,7 +613,7 @@ function ConnectedStoryRelationshipGraph({
             </div>
           )}
 
-          <div ref={setCanvasEl} className="story-graph-canvas" aria-label="Interactive Story relationship graph">
+          <div ref={setCanvasEl} className="story-graph-canvas flex-[1_1_0] min-h-[min(120px,40%)] w-full border border-border rounded-lg overflow-hidden bg-background" aria-label="Interactive Story relationship graph">
             <ReactFlow
               nodes={nodes}
               edges={edges}
@@ -638,6 +639,7 @@ function ConnectedStoryRelationshipGraph({
                 followActivity={prefs.followActivity}
                 activeHighlightIds={activeHighlightIds}
                 hasSavedViewport={savedViewport !== null}
+                cameraState={cameraState}
                 onFocusHandled={onFocusHandled}
                 onProgrammaticMoveStart={() => { programmaticMovesRef.current++ }}
                 onProgrammaticMoveEnd={() => {
@@ -650,11 +652,11 @@ function ConnectedStoryRelationshipGraph({
           </div>
 
           {!projected.edges.length && (
-            <p className="hint">No native relationship links between the currently visible records.</p>
+            <p className="p-1.5 text-muted-foreground text-[12px]">No native relationship links between the currently visible records.</p>
           )}
 
           {projected.edges.length > 0 && (
-            <Collapsible.Root className="story-graph-disclosure px-1 py-1 border-b border-border">
+            <Collapsible.Root className="max-h-[35%] overflow-auto shrink-0 px-1 py-1 border-b border-border">
               <Collapsible.Trigger className="group flex w-full items-center gap-1 text-left text-xs font-medium">
                 <ChevronRight className="size-3.5 shrink-0 group-data-[panel-open]:rotate-90" />
                 <span>Native links ({projected.edges.length})</span>
