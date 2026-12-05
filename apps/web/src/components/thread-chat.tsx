@@ -1,6 +1,6 @@
 import { UsageSummary } from './usage-summary'
 import { PanelSkeleton } from './ui/panel-skeleton'
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertCircle, CheckCircle2, Info, MessageSquare } from 'lucide-react'
 import type { ThreadView, CreativeMode } from '../lib/turn-service'
@@ -14,6 +14,7 @@ import { Textarea } from './ui/textarea'
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from './ui/select'
 import { AlertDialog, AlertDialogTrigger, AlertDialogContent, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel, AlertDialogAction } from './ui/alert-dialog'
 import { AuthorPromptCard, type ResumeResponse, type StagedDiff } from './author-prompt-card'
+import { SafeMarkdown } from './safe-markdown'
 import { ThreadTrace, type TraceNavigation, type TracePin } from './thread-trace'
 
 const nodeLabel = (node: string) => node.replaceAll('_', ' ')
@@ -52,12 +53,18 @@ function completedSummary(message: ThreadView['messages'][number]) {
   return /^Turn completed(?: · [a-f0-9]+)?$/.test(message.body)
 }
 
+function committedWorkUnits(message: ThreadView['messages'][number]) {
+  try {
+    const count = JSON.parse(message.payloadJson ?? '{}')?.committedUnits
+    if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) return count
+  } catch { /* Legacy summary */ }
+}
+
 function CompletionSummary({ message }: { message: ThreadView['messages'][number] }) {
-  let committedUnits: unknown
-  try { committedUnits = JSON.parse(message.payloadJson ?? '{}')?.committedUnits } catch { /* Legacy summary */ }
+  const committedUnits = committedWorkUnits(message)
   return <div className="mt-2 text-sm leading-relaxed">
     <p>Requested work finished.</p>
-    <p className="text-xs text-muted-foreground">{typeof committedUnits === 'number' && Number.isSafeInteger(committedUnits) && committedUnits > 0
+    <p className="text-xs text-muted-foreground">{committedUnits !== undefined && committedUnits > 0
       ? `${committedUnits} Work unit${committedUnits === 1 ? '' : 's'} committed. ` : ''}{message.commitSha ? 'Checkpoint saved to this Thread.' : 'Turn complete.'}</p>
   </div>
 }
@@ -76,10 +83,10 @@ function MessageSummary({ message }: { message: ThreadView['messages'][number] }
   } catch { return null }
 }
 
-export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit, pending, error, connection, control, respond, openDiff, readOnly = false, ...navigation }:
+export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit, pending, error, connection, control, respond, openDiff, settingsTrigger, readOnly = false, ...navigation }:
   TraceNavigation & { view?: ThreadView; mode: CreativeMode; setMode: (mode: CreativeMode) => void
     prompt: string; setPrompt: (prompt: string) => void; submit: () => void; pending: boolean; error?: string
-    connection: string; readOnly?: boolean; respond?: (checkpointId: string, response: ResumeResponse) => void; openDiff?: (diff: StagedDiff | string) => void; control: (action: 'pause' | 'cancel' | 'resume') => void }) {
+    connection: string; settingsTrigger?: ReactNode; readOnly?: boolean; respond?: (checkpointId: string, response: ResumeResponse) => void; openDiff?: (diff: StagedDiff | string) => void; control: (action: 'pause' | 'cancel' | 'resume') => void }) {
   const inspection = view?.inspection
   const approval = inspection?.checkpointId && inspection.pendingAuthorPrompt && 'draftSha' in inspection.pendingAuthorPrompt
     ? { checkpointId: inspection.checkpointId, commitSha: inspection.commitSha, draftSha: inspection.pendingAuthorPrompt.draftSha } : undefined
@@ -103,17 +110,17 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
   useEffect(() => { if (!active && !resumable) setConfirmCancel(false) }, [active, resumable])
   function send() { if (prompt.trim() && canCompose && !pending) submit() }
   function onSubmit(event: FormEvent) { event.preventDefault(); send() }
-  const controls = !readOnly && (active || resumable) && <div className="mt-2 flex flex-wrap items-center gap-2">
+  const controls = !readOnly && (active || resumable) && <div className="flex flex-wrap items-center gap-1.5">
     {active && inspection?.pauseRequested && <span className="text-xs text-muted-foreground">Pause requested · waiting for the active node to finish</span>}
-    {inspection?.draftSha && openDiff && <Button variant="ghost" size="sm" onClick={() => {
+    {inspection?.draftSha && openDiff && <Button type="button" variant="ghost" size="sm" onClick={() => {
       if (inspection.checkpointId && inspection.pendingAuthorPrompt && 'draftSha' in inspection.pendingAuthorPrompt)
         openDiff({ checkpointId: inspection.checkpointId, commitSha: inspection.commitSha, draftSha: inspection.pendingAuthorPrompt.draftSha })
       else openDiff(inspection.draftSha!)
     }}>Review staged draft</Button>}
-    {active && <Button size="sm" variant="secondary" disabled={pending || inspection?.pauseRequested} onClick={() => control('pause')}>{inspection?.pauseRequested ? 'Pausing…' : 'Pause'}</Button>}
-    {canContinue && !active && <Button size="sm" disabled={pending} onClick={() => control('resume')}>Resume</Button>}
+    {active && <Button type="button" size="sm" variant="secondary" disabled={pending || inspection?.pauseRequested} onClick={() => control('pause')}>{inspection?.pauseRequested ? 'Pausing…' : 'Pause'}</Button>}
+    {canContinue && !active && <Button type="button" size="sm" disabled={pending} onClick={() => control('resume')}>Resume</Button>}
     <AlertDialog open={confirmCancel} onOpenChange={setConfirmCancel}>
-      <AlertDialogTrigger render={<Button size="sm" variant="ghost" disabled={pending} />}>Cancel Turn</AlertDialogTrigger>
+      <AlertDialogTrigger render={<Button type="button" size="sm" variant="ghost" disabled={pending} />}>Cancel Turn</AlertDialogTrigger>
       <AlertDialogContent>
         <AlertDialogTitle>Confirm cancellation</AlertDialogTitle>
         <AlertDialogDescription>Stop this Turn? Committed progress stays on the Thread; uncommitted changes are rescued when present.</AlertDialogDescription>
@@ -126,55 +133,71 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
   </div>
   return <>
     <div className="transcript" aria-live="polite">
-      {view?.messages.map(message => {
-        const historical = historicalTraces.get(message.id)
-        const completed = historical ? historical.status === 'completed' : completedSummary(message)
-        const actions = <>
-          {completed && <CompletionSummary message={message} />}
-          <MessageSummary message={message} />
-          {message.commitSha && openDiff && <Button variant="ghost" size="sm" onClick={() => openDiff(message.commitSha!)}>Review commit</Button>}
-        </>
-        if (historical) return <ThreadTrace key={message.id} trace={historical} approval={approval} pin={pin} onPinChange={setPin} {...navigation}>{actions}</ThreadTrace>
-        if (completed) return <article key={message.id} className="min-w-0 rounded-lg bg-verified-bg/35 p-3">
-          <div className="flex items-center gap-2 font-medium text-verified"><CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />Turn completed</div>
-          {actions}
-        </article>
-        return <article key={message.id}>
-          {message.kind === 'system_notice' ? <TurnNotice body={message.body} payloadJson={message.payloadJson} /> : <><small className="muted">{nodeLabel(message.kind)}</small><p>{message.body}</p></>}
-          {actions}
-        </article>
-      })}
-      {view && !view.messages.length && !trace && <div className="empty"><MessageSquare size={26} /><strong>Your conversation starts here</strong>
-        <p>Describe the Story you want to develop or a change to make.</p></div>}
-      {trace && <ThreadTrace key={trace.id} trace={trace} active approval={approval} pin={pin} onPinChange={setPin} {...navigation}>{controls}</ThreadTrace>}
-      {!trace && (active || resumable) && <div className="rounded-lg bg-muted/40 p-3">{active && <strong>Turn running</strong>}{controls}</div>}
-      {inspection?.pendingAuthorPrompt && !active && resumable && respond && !readOnly && <AuthorPromptCard
-        key={inspection.checkpointId} inspection={inspection} disabled={pending} openDiff={openDiff}
-        submit={response => respond(inspection.checkpointId!, response)} />}
-      {!view && <PanelSkeleton label="Loading Thread…" />}
+      <div className="mx-auto flex w-full max-w-3xl min-w-0 grow flex-col gap-3">
+        {view?.messages.map(message => {
+          const historical = historicalTraces.get(message.id)
+          const completed = historical ? historical.status === 'completed' : completedSummary(message)
+          const actions = <>
+            {completed && <CompletionSummary message={message} />}
+            <MessageSummary message={message} />
+            {message.commitSha && openDiff && <Button variant="ghost" size="sm" onClick={() => openDiff(message.commitSha!)}>Review commit</Button>}
+          </>
+          if (historical) return <ThreadTrace key={message.id} trace={historical} committedUnits={committedWorkUnits(message)}
+            diffAction={message.commitSha && openDiff ? () => openDiff(message.commitSha!) : undefined}
+            approval={approval} pin={pin} onPinChange={setPin} {...navigation}>
+            {completed && <p className="text-xs text-muted-foreground">Requested work finished. {message.commitSha ? 'Checkpoint saved to this Thread.' : 'Turn complete.'}</p>}
+            <MessageSummary message={message} />
+          </ThreadTrace>
+          if (completed) return <article key={message.id} className="min-w-0 rounded-lg bg-verified-bg/35 p-3">
+            <div className="flex items-center gap-2 font-medium text-verified"><CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />Turn completed</div>
+            {actions}
+          </article>
+          const author = ['author_prompt', 'author_response', 'steering'].includes(message.kind)
+          return <article key={message.id} className={author ? 'chat-author-message self-end w-fit max-w-[92%] min-w-0 rounded-xl bg-muted/70 px-3 py-2' : 'min-w-0'}>
+            {message.kind === 'system_notice' ? <TurnNotice body={message.body} payloadJson={message.payloadJson} /> : <>
+              <small className="text-xs font-medium text-muted-foreground capitalize">{nodeLabel(message.kind)}</small>
+              <SafeMarkdown>{message.body}</SafeMarkdown>
+            </>}
+            {actions}
+          </article>
+        })}
+        {view && !view.messages.length && !trace && <div className="empty"><MessageSquare size={26} /><strong>Your conversation starts here</strong>
+          <p>Describe the Story you want to develop or a change to make.</p></div>}
+        {trace && <ThreadTrace key={trace.id} trace={trace} active approval={approval} pin={pin} onPinChange={setPin} {...navigation} />}
+        {!trace && active && <div className="rounded-lg bg-muted/40 p-3"><strong>Turn running</strong></div>}
+        {inspection?.pendingAuthorPrompt && !active && resumable && respond && !readOnly && <AuthorPromptCard
+          key={inspection.checkpointId} inspection={inspection} disabled={pending} openDiff={openDiff}
+          submit={response => respond(inspection.checkpointId!, response)} />}
+        {!view && <PanelSkeleton label="Loading Thread…" />}
+      </div>
     </div>
-    {error && <TurnNotice body={error} payloadJson='{"severity":"error"}' />}
-    {!readOnly && <form className="composer" onSubmit={onSubmit}>
-      {!active && !pending && !error && inspection?.status === 'completed' && <div role="status" data-turn-ready="" className="flex items-center gap-1.5 text-xs font-medium text-verified"><CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />Ready for your next request</div>}
-      <Textarea aria-label={active ? 'Steering' : 'Author prompt'} value={prompt} onChange={e => setPrompt(e.target.value)}
-        onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) { e.preventDefault(); send() } }}
-        placeholder={active ? 'Steer remaining work…' : 'Describe what to develop…'} disabled={!canCompose || pending} maxLength={100_000}
-        className="min-h-20 max-h-48 resize-y" />
-      <div className="flex flex-wrap items-center gap-2">
-        <Select items={[{ value: 'collaborative', label: 'Collaborative' }, { value: 'autonomous', label: 'Autonomous' }]} value={mode}
-          disabled={active || pending || resumable} onValueChange={value => { if (value === 'collaborative' || value === 'autonomous') setMode(value) }}>
-          <SelectTrigger aria-label="Creative mode"><SelectValue /></SelectTrigger>
-          <SelectContent><SelectItem value="collaborative">Collaborative</SelectItem><SelectItem value="autonomous">Autonomous</SelectItem></SelectContent>
-        </Select>
-        <Badge variant="outline" role="status">{connection}</Badge>
-        <span className="ml-auto text-xs text-muted-foreground">Ctrl/⌘ + Enter to send</span>
-        <Button type="submit" disabled={!canCompose || pending || !prompt.trim()}>{active ? 'Send Steering' : 'Send'}</Button>
+    {error && <div className="mx-auto w-full max-w-3xl shrink-0 px-4"><TurnNotice body={error} payloadJson='{"severity":"error"}' /></div>}
+    {!readOnly && <form className="composer" aria-label="Thread composer" onSubmit={onSubmit}>
+      <div className="composer-surface mx-auto grid w-full max-w-3xl min-w-0 gap-1 rounded-2xl border border-input bg-card p-2 focus-within:border-ring">
+        <Textarea aria-label={active ? 'Steering' : 'Author prompt'} value={prompt} onChange={e => setPrompt(e.target.value)}
+          onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) { e.preventDefault(); send() } }}
+          placeholder={active ? 'Steer remaining work…' : 'Describe what to develop…'} disabled={!canCompose || pending} maxLength={100_000}
+          className="min-h-16 max-h-48 resize-none border-0 bg-transparent shadow-none focus-visible:ring-0 dark:bg-transparent" />
+        <div className="flex flex-wrap items-center gap-2">
+          <Select items={[{ value: 'collaborative', label: 'Collaborative' }, { value: 'autonomous', label: 'Autonomous' }]} value={mode}
+            disabled={active || pending || resumable} onValueChange={value => { if (value === 'collaborative' || value === 'autonomous') setMode(value) }}>
+            <SelectTrigger aria-label="Creative mode"><SelectValue /></SelectTrigger>
+            <SelectContent><SelectItem value="collaborative">Collaborative</SelectItem><SelectItem value="autonomous">Autonomous</SelectItem></SelectContent>
+          </Select>
+          {settingsTrigger}
+          {connection !== 'Live' && <Badge variant="outline" role="status">{connection}</Badge>}
+          <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+            {controls}
+            <Button type="submit" disabled={!canCompose || pending || !prompt.trim()}>{active ? 'Send Steering' : 'Send'}</Button>
+          </div>
+        </div>
+        <span className="px-1 text-right text-[11px] text-muted-foreground">Ctrl/⌘ + Enter to send</span>
       </div>
     </form>}
   </>
 }
 
-export function ThreadChat({ threadId, openDiff, onHighlight, onNavigate, graphAvailable, readOnly = false }: TraceNavigation & { threadId: string; readOnly?: boolean; openDiff?: (diff: StagedDiff | string) => void }) {
+export function ThreadChat({ threadId, openDiff, onHighlight, onNavigate, graphAvailable, settingsTrigger, readOnly = false }: TraceNavigation & { threadId: string; settingsTrigger?: ReactNode; readOnly?: boolean; openDiff?: (diff: StagedDiff | string) => void }) {
   const client = useQueryClient()
   const queryKey = ['thread', threadId]
   const [connection, setConnection] = useState<ConnectionState>('connecting')
@@ -221,7 +244,7 @@ export function ThreadChat({ threadId, openDiff, onHighlight, onNavigate, graphA
     },
     onSettled: () => client.invalidateQueries({ queryKey }),
   })
-  return <ThreadChatView readOnly={readOnly} view={query.data} mode={mode} setMode={setMode} prompt={prompt}
+  return <ThreadChatView settingsTrigger={settingsTrigger} readOnly={readOnly} view={query.data} mode={mode} setMode={setMode} prompt={prompt}
     setPrompt={setPrompt} submit={() => mutation.mutate('send')} pending={mutation.isPending}
     error={mutation.error?.message ?? query.error?.message} connection={connectionLabel} control={action => mutation.mutate(action)}
     respond={(checkpointId, response) => mutation.mutate({ checkpointId, response })} openDiff={openDiff}

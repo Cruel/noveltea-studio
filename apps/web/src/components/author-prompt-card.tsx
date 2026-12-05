@@ -1,11 +1,14 @@
 import { UsageSummary } from './usage-summary'
 import { useId, useState } from 'react'
-import { Star } from 'lucide-react'
+import { Check, ChevronRight, GitCompare, Star } from 'lucide-react'
+import { Radio } from '@base-ui/react/radio'
+import { Checkbox as CheckboxPrimitive } from '@base-ui/react/checkbox'
+import { Button as ButtonPrimitive } from '@base-ui/react/button'
 import type { AuthorPrompt, QuestionSetPrompt, QuestionAnswer, ResumeTurnInput, ThreadInspection, TurnBudget } from '@noveltea/engine'
 import { budgetLimits as limits, isBudgetIncrease } from '../lib/budget-increase'
 import { Button } from './ui/button'
 import { Card, CardContent } from './ui/card'
-import { RadioGroup, RadioGroupItem } from './ui/radio-group'
+import { RadioGroup } from './ui/radio-group'
 import { Checkbox } from './ui/checkbox'
 import { Textarea } from './ui/textarea'
 import { Input } from './ui/input'
@@ -17,6 +20,34 @@ export type ResumeResponse = NonNullable<ResumeTurnInput['response']>
 export type StagedDiff = { checkpointId: string; commitSha: string; draftSha: string }
 type PromptInspection = Pick<ThreadInspection, 'checkpointId' | 'commitSha' | 'draftSha' | 'usage' | 'budget' | 'pendingAuthorPrompt'>
 type Submit = (response: ResumeResponse) => void
+
+// The entire choice is the focusable Radio/Checkbox, not an extra click
+// handler on a wrapper. Base UI retains keyboard and disabled semantics.
+const choiceClass = 'group/choice flex min-w-0 cursor-pointer items-start gap-2.5 rounded-lg border border-border p-2.5 text-left outline-none transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring data-checked:border-primary data-checked:bg-primary/5 data-disabled:cursor-not-allowed data-disabled:opacity-60 motion-reduce:transition-none'
+const radioMark = <span aria-hidden="true" className="mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-input group-data-checked/choice:border-primary group-data-checked/choice:bg-primary"><Radio.Indicator className="size-1.5 rounded-full bg-primary-foreground" /></span>
+
+type ProtectedFinding = Extract<AuthorPrompt, { kind: 'protected_canon_approval' }>['findings'][number]
+
+function ProtectedFindingCard({ finding }: { finding: ProtectedFinding }) {
+  const [expanded, setExpanded] = useState(false)
+  const detailsId = useId()
+  return <div className="min-w-0 rounded-lg border border-border">
+    <ButtonPrimitive render={<div />} nativeButton={false} aria-expanded={expanded} aria-controls={detailsId}
+      onClick={() => setExpanded(value => !value)} className="flex w-full min-w-0 cursor-pointer items-start gap-2 rounded-lg p-2.5 text-left outline-none hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring">
+      <div className="min-w-0 flex-1">
+        <SafeMarkdown>{finding.message}</SafeMarkdown>
+        <p className="text-xs text-muted-foreground break-all">{finding.code} · {finding.severity} · {finding.recordId} / {finding.decisionId}</p>
+        <SafeMarkdown>{'Before: ' + finding.before.statement}</SafeMarkdown>
+        <SafeMarkdown>{'After: ' + (finding.after?.statement ?? 'Removed')}</SafeMarkdown>
+        <span className="text-xs text-muted-foreground">Native finding details</span>
+      </div>
+      <ChevronRight aria-hidden="true" className={'mt-1 size-4 shrink-0 transition-transform motion-reduce:transition-none ' + (expanded ? 'rotate-90' : '')} />
+    </ButtonPrimitive>
+    <div id={detailsId} hidden={!expanded} className="border-t p-2.5">
+      <pre className="whitespace-pre-wrap break-all text-xs">{JSON.stringify(finding, null, 2)}</pre>
+    </div>
+  </div>
+}
 
 function QuestionSet({ prompt, submit, disabled }: { prompt: QuestionSetPrompt; submit: Submit; disabled: boolean }) {
   const [answers, setAnswers] = useState<Record<string, QuestionAnswer>>({})
@@ -59,12 +90,20 @@ function QuestionSet({ prompt, submit, disabled }: { prompt: QuestionSetPrompt; 
             if (value === 'delegate') change({ kind: 'delegate', questionId: q.id })
             else if (typeof value === 'string' && value.startsWith('option:')) change({ kind: 'option', questionId: q.id, optionId: value.slice(7) })
           }}>
-          {q.options.map((option, optionIndex) => <div className="grid gap-1" key={option.id}><label className="flex items-start gap-2">
-            <RadioGroupItem value={'option:' + option.id} aria-label={option.label} aria-describedby={option.description ? questionLabel + "-option-" + optionIndex : undefined} className="mt-0.5" />
-            <span>{option.label} {q.recommendedOptionId === option.id && <Badge variant="secondary"><Star size={13} /> Recommended</Badge>}
-              </span>
-          </label>{option.description && <div id={questionLabel + "-option-" + optionIndex} className="pl-6"><SafeMarkdown className="text-muted-foreground text-xs">{option.description}</SafeMarkdown></div>}</div>)}
-          {q.allowDelegation && <label className="flex items-center gap-2"><RadioGroupItem value="delegate" aria-label="Decide for me" />Decide for me</label>}
+          {q.options.map((option, optionIndex) => <Radio.Root render={<div />} className={choiceClass} key={option.id}
+            value={'option:' + option.id} aria-label={option.label} aria-describedby={[
+              option.description ? questionLabel + "-option-" + optionIndex : '',
+              q.recommendedOptionId === option.id ? questionLabel + "-recommended-" + optionIndex : '',
+            ].filter(Boolean).join(' ') || undefined}>
+            {radioMark}
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5"><span className="font-medium">{option.label}</span>
+                {q.recommendedOptionId === option.id && <Badge id={questionLabel + "-recommended-" + optionIndex} variant="secondary"><Star size={13} aria-hidden="true" /> Recommended</Badge>}
+              </div>
+              {option.description && <div id={questionLabel + "-option-" + optionIndex}><SafeMarkdown className="text-muted-foreground text-xs">{option.description}</SafeMarkdown></div>}
+            </div>
+          </Radio.Root>)}
+          {q.allowDelegation && <Radio.Root render={<div />} className={choiceClass} value="delegate" aria-label="Decide for me">{radioMark}<span>Decide for me</span></Radio.Root>}
         </RadioGroup>
         {q.recommendation && <SafeMarkdown className="text-muted-foreground">{q.recommendation}</SafeMarkdown>}
         {q.allowFreeText && <label className="grid gap-1"><span id={textLabel}>Your answer</span>
@@ -101,20 +140,25 @@ function DraftDecision({ prompt, submit, disabled }: { prompt: Exclude<AuthorPro
       <strong>{prompt.foundationTitle}</strong><p className="muted">{prompt.foundationPath}</p>
       {prompt.direction?.map(field => <div key={field.label}><strong>{field.label}:</strong><SafeMarkdown>{field.value}</SafeMarkdown></div>)}
       <p>Approve as-is, or select agent proposals to protect as canon.</p>
-      {prompt.decisions.map((decision, index) => <div key={decision.id} className="grid gap-2 border-t pt-3">
-        <div className="flex items-start gap-2">{decision.origin === 'agent' && decision.authority === 'delegated' &&
-          <Checkbox aria-labelledby={decisionId + "-statement-" + index} disabled={disabled} checked={accepted.includes(decision.id)}
-            onCheckedChange={checked => setAccepted(prev => checked ? [...prev, decision.id] : prev.filter(id => id !== decision.id))} />}
-          <div><div id={decisionId + "-statement-" + index}><SafeMarkdown>{decision.statement}</SafeMarkdown></div><small className="muted block">Origin: {decision.origin} · Authority: {decision.authority}</small></div></div>
-      </div>)}
+      {prompt.decisions.map((decision, index) => {
+        const statementId = decisionId + "-statement-" + index
+        const content = <div className="min-w-0 flex-1"><div id={statementId}><SafeMarkdown>{decision.statement}</SafeMarkdown></div>
+          <small id={statementId + "-authority"} className="muted block">Origin: {decision.origin} · Authority: {decision.authority}</small></div>
+        return decision.origin === 'agent' && decision.authority === 'delegated'
+          ? <CheckboxPrimitive.Root render={<div />} className={choiceClass} key={decision.id} aria-labelledby={statementId} aria-describedby={statementId + "-authority"}
+              disabled={disabled} checked={accepted.includes(decision.id)}
+              onCheckedChange={checked => setAccepted(prev => checked ? [...prev, decision.id] : prev.filter(id => id !== decision.id))}>
+              <span aria-hidden="true" className="mt-0.5 grid size-4 shrink-0 place-items-center rounded border border-input group-data-checked/choice:border-primary group-data-checked/choice:bg-primary">
+                <CheckboxPrimitive.Indicator><Check className="size-3.5 text-primary-foreground" /></CheckboxPrimitive.Indicator>
+              </span>
+              {content}
+            </CheckboxPrimitive.Root>
+          : <div className="min-w-0 rounded-lg border border-border bg-muted/30 p-2.5" key={decision.id}>{content}</div>
+      })}
     </>}
     {prompt.kind === 'protected_canon_approval' && <>
       <Alert>Explicit approval is required for these changes to Protected canon.</Alert>
-      {prompt.findings.map((finding, i) => <div className="grid gap-2 border-t pt-3" key={i}>
-        <SafeMarkdown>{finding.message}</SafeMarkdown><p>{finding.code} · {finding.severity} · {finding.recordId} / {finding.decisionId}</p>
-        <SafeMarkdown>{'Before: ' + finding.before.statement}</SafeMarkdown><SafeMarkdown>{'After: ' + (finding.after?.statement ?? 'Removed')}</SafeMarkdown>
-        <details><summary>Native finding details</summary><pre className="whitespace-pre-wrap break-all">{JSON.stringify(finding, null, 2)}</pre></details>
-      </div>)}
+      {prompt.findings.map((finding, i) => <ProtectedFindingCard finding={finding} key={i} />)}
       {prompt.requiresValidation && <p>Further validation is required after approval.</p>}
     </>}
     {prompt.kind === 'validation_escalation' && <>
@@ -181,9 +225,13 @@ function PauseCard({ inspection, submit, disabled }: { inspection: PromptInspect
 export function AuthorPromptCard({ inspection, disabled, submit, openDiff }: { inspection: PromptInspection; disabled: boolean; submit: Submit; openDiff?: (diff: StagedDiff) => void }) {
   const prompt = inspection.pendingAuthorPrompt
   if (!prompt || !inspection.checkpointId) return null
-  return <Card role="region" aria-label="Author interaction" className="min-w-0 break-words"><CardContent className="grid gap-3">
-    {'draftSha' in prompt && openDiff && <Button variant="ghost" size="sm" onClick={() => openDiff({ checkpointId: inspection.checkpointId!, commitSha: inspection.commitSha, draftSha: prompt.draftSha })}>
-      Inspect staged diff · {inspection.commitSha.slice(0, 8)}…{prompt.draftSha.slice(0, 8)}</Button>}
+  return <Card role="region" aria-label="Author interaction" size="sm" className="min-w-0 break-words"><CardContent className="grid gap-3">
+    {'draftSha' in prompt && openDiff && <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+      <span className="text-xs font-medium text-muted-foreground">Staged draft</span>
+      <Button type="button" variant="outline" size="xs" onClick={() => openDiff({ checkpointId: inspection.checkpointId!, commitSha: inspection.commitSha, draftSha: prompt.draftSha })}>
+        <GitCompare aria-hidden="true" />Inspect staged diff · {inspection.commitSha.slice(0, 8)}…{prompt.draftSha.slice(0, 8)}
+      </Button>
+    </div>}
     {prompt.kind === 'question_set' ? <QuestionSet prompt={prompt} submit={submit} disabled={disabled} /> :
       prompt.kind === 'turn_pause' ? <PauseCard inspection={inspection} submit={submit} disabled={disabled} /> :
       <DraftDecision prompt={prompt} submit={submit} disabled={disabled} />}

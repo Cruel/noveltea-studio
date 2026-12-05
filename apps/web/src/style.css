@@ -163,7 +163,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .chat-title .muted { font-size: 11px; }
 .chat-actions.actions { flex-wrap: nowrap; gap: 2px; max-width: 100%; overflow-x: auto; padding: 2px; }
 @container (width < 520px) {
-  .chat-mode-label, .chat-publish-label { display: none; }
+  .chat-publish-label { display: none; }
   .chat-actions [data-slot=button], .chat-actions [data-slot=sheet-trigger] { padding-inline: 5px; }
 }
 .actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
@@ -172,7 +172,10 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .transcript { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 14px; padding: 16px; overflow: auto; font-size: 14px; line-height: 1.65; }
 /* Keep messages and author interactions at their content height; the transcript scrolls, not the cards. */
 .transcript > * { flex-shrink: 0; }
-.transcript article { white-space: pre-wrap; overflow-wrap: anywhere; }
+.transcript article { overflow-wrap: anywhere; }
+.chat-author-message .markdown-source > :first-child { margin-top: 2px; }
+.chat-author-message .markdown-source > :last-child { margin-bottom: 0; }
+.chat-author-message .markdown-source p { white-space: pre-wrap; }
 .empty { display: grid; justify-items: center; align-content: center; gap: 8px; margin: auto; text-align: center; color: var(--muted-foreground); padding: 20px; }
 .empty strong { color: var(--foreground); }
 .inspector { min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; background: var(--inspector-surface); }
@@ -195,7 +198,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 }
 .composer, .chat-header, .inspector-bar { flex-shrink: 0; }
 
-.composer { display: grid; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); }
+.composer { padding: 8px 16px 12px; }
 .story-inspector-body { padding: 12px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .story-inspector-body h3 { font-weight: 600; margin-bottom: 4px; }
 .story-revision { padding: 8px 12px; }

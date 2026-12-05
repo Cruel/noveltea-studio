@@ -147,7 +147,6 @@ export function StudioWorkspace({ selection, navigation }: { selection?: Selecti
             {thread && !archived && <div className="actions chat-actions">
               {(story?.sourceKind === 'github' || story?.sourceKind === 'gitlab') &&
                 <PublishSheet key={thread.id} threadId={thread.id} provider={story.sourceKind} disabled={busy || publicationDisabled} />}
-              <Button ref={threadSettingsTrigger} variant="ghost" size="sm" aria-label="Thread settings" onClick={() => setThreadSettingsId(v => v === thread.id ? null : thread.id)}><Settings /><span className="chat-mode-label">{thread.defaultMode === 'autonomous' ? 'Autonomous' : 'Collaborative'}</span></Button>
               <IconButton label="Rename Thread" disabled={busy} onClick={() => openForm('rename', thread.title)}><Pencil /></IconButton>
               <IconButton label="Archive Thread" disabled={busy} onClick={() => mutation.mutate(async () => { await changeCatalogLifecycle({ data: { kind: 'thread', id: thread.id, action: 'archive' } }); await queryClient.invalidateQueries({ queryKey: ['workspace'] }); await goStory(thread.storyId); return 'navigated' })}><Archive /></IconButton>
               <IconButton ref={deleteTrigger} label="Delete Thread" disabled={busy} onClick={() => { setActionError(''); setDeleteTarget({ kind: 'thread', id: thread.id, title: thread.title, storyId: thread.storyId }); setForm(null) }}><Trash2 /></IconButton>
@@ -163,6 +162,8 @@ export function StudioWorkspace({ selection, navigation }: { selection?: Selecti
           {error && <p role="alert">{error.message}</p>}
           {actionError && !form && !deleteTarget && <p className="error" role="alert">{actionError}</p>}
           {thread ? <ThreadChat key={thread.id} threadId={thread.id} graphAvailable={true} readOnly={archived}
+            settingsTrigger={<Button type="button" ref={threadSettingsTrigger} variant="ghost" size="icon-sm" aria-label="Thread settings" title="Thread settings"
+              onClick={() => setThreadSettingsId(v => v === thread.id ? null : thread.id)}><Settings /></Button>}
             onHighlight={setTraceHighlight}
             onNavigate={selection => setInspectorSelection(previous => ({ ...selection, focusToken: (previous?.focusToken ?? 0) + 1 }))} openDiff={(revision: InspectorRevision) => setInspectorSelection(previous => ({ threadId: thread.id, tab: 'diff', revision, focusToken: (previous?.focusToken ?? 0) + 1 }))} /> :
             <div className="transcript"><div className="empty"><MessageSquare size={26} /><strong>{story ? 'No active Thread' : 'Select or create a Story'}</strong>

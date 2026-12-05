@@ -156,7 +156,7 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.getByRole('link', { name: /My managed Story/ }).click()
     await page.waitForURL(base + firstThreadURL)
     // Actual production GET + SSE endpoints must be reachable.
-    await page.getByText('Live', { exact: true }).waitFor()
+    await page.locator('.composer:not(:has([role="status"]))').waitFor()
     // The real workspace must preserve the composer through mobile navigation.
     const composer = page.getByRole('textbox', { name: 'Author prompt' })
     await composer.fill('Unsent mobile draft')
@@ -193,7 +193,7 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     assert.equal(await composer.inputValue(), 'Unsent mobile draft')
     await page.reload()
     assert.equal(await page.locator('html').evaluate(el => el.classList.contains('dark')), false)
-    await page.getByText('Live', { exact: true }).waitFor()
+    await page.locator('.composer:not(:has([role="status"]))').waitFor()
     assert.ok(await page.evaluate(() => document.documentElement.scrollHeight <= document.documentElement.clientHeight))
     const db = new Database(join(dir, 'data', 'studio.sqlite'), { readonly: true })
     const { id: threadId, storyId } = db.prepare('select id, story_id as storyId from threads').get() as { id: string; storyId: string }
@@ -358,11 +358,11 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.unroute(endpoint + '/turn')
     await page.unroute(endpoint + '/events')
     await page.reload()
-    await page.getByText('Live', { exact: true }).waitFor()
+    await page.locator('.composer:not(:has([role="status"]))').waitFor()
     // Verify unsent draft and selected Thread survive dedicated Settings navigation.
     await composer.fill('Draft survives settings')
     async function assertWorkspacePreserved() {
-      await page.getByText('Live', { exact: true }).waitFor()
+      await page.locator('.composer:not(:has([role="status"]))').waitFor()
       assert.equal(await composer.inputValue(), 'Draft survives settings')
     }
     const ownerTrigger = page.getByRole('button', { name: 'Account', exact: true })
@@ -483,7 +483,7 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.getByRole('group', { name: 'Author', exact: true }).getByLabel('Profile name').fill('Thread Author')
     await page.getByLabel('Tokens', { exact: true }).fill('0')
     await page.getByRole('button', { name: 'Save Thread settings' }).click()
-    await page.getByRole('button', { name: 'Thread settings' }).filter({ hasText: 'Autonomous' }).waitFor()
+    await page.locator('.composer').getByRole('combobox', { name: 'Creative mode' }).filter({ hasText: 'Autonomous' }).waitFor()
     await page.reload()
     await page.getByRole('button', { name: 'Thread settings' }).click()
     assert.equal(await page.getByRole('dialog', { name: 'Thread settings' }).getByRole('combobox', { name: 'Creative mode' }).locator('[data-slot=select-value]').textContent(), 'Autonomous')
@@ -674,7 +674,7 @@ End of character record.
     // snapshot and transient progress. Neither panel should refetch during a
     // period exceeding both of the former active-Turn polling intervals.
     await inspector.getByRole('tab', { name: 'Outline' }).click()
-    await page.getByText('Live', { exact: true }).waitFor()
+    await page.locator('.composer:not(:has([role="status"]))').waitFor()
     const idleView = await page.evaluate(async id => (await fetch('/api/threads/' + id + '/turn')).json(), inspected.id)
     let progressTrace = newTrace('injected-live', 'start')
     const progressVersion = { ...idleView.traceVersion, sequence: idleView.traceVersion.sequence + 1 }

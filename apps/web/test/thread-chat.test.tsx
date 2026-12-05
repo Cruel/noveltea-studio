@@ -188,7 +188,7 @@ test('Thread chat renders durable messages and reconnect activity without duplic
 })
 
 
-test('a completed Turn has a visible outcome and the composer announces readiness without expanding the Trace', () => {
+test('a completed Turn summarizes its outcome and diff without expanding the Trace or shifting the composer', () => {
   const commitSha = 'b'.repeat(40)
   const settledInspection = { ...view.inspection!, status: 'completed' as const, commitSha, activeNodes: [] }
   const trace = settleTrace(newTrace('finished', 'resume'), settledInspection)
@@ -201,14 +201,59 @@ test('a completed Turn has a visible outcome and the composer announces readines
   const outcome = doc.querySelector('[aria-label="Settled Trace"]')!
   assert.equal(outcome.querySelector('[aria-expanded]')?.getAttribute('aria-expanded'), 'false')
   assert.match(outcome.textContent!, /Requested work finished/)
-  assert.match(outcome.textContent!, /3 Work units committed/)
+  assert.match(outcome.querySelector('[aria-expanded]')!.textContent!, /3 Work units committed/)
+  assert.match(outcome.querySelector('[aria-expanded]')!.textContent!, /21 tokens/)
+  assert.ok(Array.from(outcome.querySelectorAll('button')).some(button => button.textContent === 'Review commit' && !button.closest('[aria-hidden=true]')))
   assert.match(outcome.textContent!, /Review commit/)
-  assert.match(doc.querySelector('form [role="status"][data-turn-ready]')?.textContent ?? '', /Ready for your next request/)
+  assert.equal(doc.querySelector('form [role="status"]'), null)
+  assert.equal(doc.querySelector('[data-turn-ready]'), null)
   assert.equal(render({ ...settled, busy: true, inspection: view.inspection }).querySelector('[data-turn-ready]'), null)
   assert.equal(render({ ...settled, inspection: { ...settledInspection, status: 'interrupted' } }).querySelector('[data-turn-ready]'), null)
   assert.equal(render(settled, true).querySelector('[data-turn-ready]'), null)
   const legacy = render({ ...settled, messages: [{ ...summary, payloadJson: JSON.stringify({ status: 'completed' }) }] })
   assert.match(legacy.querySelector('.transcript')?.textContent ?? '', /Requested work finished/)
+})
+
+test('Chat renders safe Markdown and keeps connection warnings and Turn controls in the composer', () => {
+  const messages = [{ ...view.messages[0]!, body: '**Harbor** [unsafe](https://example.test) ![image](https://example.test/a.png)' }]
+  for (const connection of ['Live', 'Connecting…', 'Reconnecting…', 'Sign in again']) {
+    const doc = new JSDOM(renderToStaticMarkup(<ThreadChatView view={{ ...view, messages }} mode="collaborative"
+      setMode={noop} prompt="" setPrompt={noop} submit={noop} pending={false} connection={connection} control={noop} />)).window.document
+    assert.equal(doc.querySelector('.transcript strong')?.textContent, 'Harbor')
+    assert.equal(doc.querySelector('.transcript a, .transcript img'), null)
+    const composer = doc.querySelector('form')!
+    assert.equal(composer.querySelector('[role="status"]')?.textContent ?? null, connection === 'Live' ? null : connection)
+    assert.ok(Array.from(composer.querySelectorAll('button')).some(button => button.textContent === 'Pause'))
+    assert.ok(Array.from(composer.querySelectorAll('button')).some(button => button.textContent === 'Cancel Turn'))
+  }
+})
+
+test('paused and cancelled Traces retain an independently clickable commit diff in read-only history', async () => {
+  const { render, cleanup, screen, within } = await import('@testing-library/react')
+  const { default: userEvent } = await import('@testing-library/user-event')
+  const user = userEvent.setup()
+  const commitSha = 'b'.repeat(40)
+  const diffs: unknown[] = []
+  const messages = (['paused', 'cancelled'] as const).map(status => {
+    const trace = settleTrace(newTrace(status, 'start'), { ...view.inspection!, status, commitSha })
+    return { ...view.messages[0]!, id: status, kind: 'turn_summary' as const, body: 'Turn ' + status,
+      commitSha, payloadJson: JSON.stringify({ status, trace, committedUnits: 0, rescueRef: status === 'cancelled' ? 'refs/rescue' : null }) }
+  })
+  try {
+    render(<ThreadChatView view={{ ...view, busy: false, messages, inspection: { ...view.inspection!, status: 'cancelled' } }}
+      mode="collaborative" setMode={noop} prompt="" setPrompt={noop} submit={noop} pending={false} connection="Live" control={noop}
+      openDiff={diff => diffs.push(diff)} readOnly />)
+    assert.equal(screen.queryByRole('form', { name: 'Thread composer' }), null)
+    for (const [i, region] of screen.getAllByRole('region', { name: 'Settled Trace' }).entries()) {
+      const trace = within(region)
+      const toggle = trace.getByRole('button', { name: i === 0 ? /Turn paused/ : /Turn cancelled/ })
+      assert.match(toggle.textContent ?? '', /0 Work units committed/)
+      assert.equal(toggle.getAttribute('aria-expanded'), 'false')
+      await user.click(trace.getByRole('button', { name: 'Review commit' }))
+      assert.equal(toggle.getAttribute('aria-expanded'), 'false')
+    }
+    assert.deepEqual(diffs, [commitSha, commitSha])
+  } finally { cleanup() }
 })
 
 test('Trace hover is passive, keyboard pinning is exclusive, and navigation preserves full SHAs and approval binding', async () => {

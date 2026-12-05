@@ -53,7 +53,7 @@ test('Live local Pi browser smoke: Discovery, Foundation, authoring, Diff and Th
     await page.getByLabel('Title', { exact: true }).fill('The Silent Beacon')
     await page.getByRole('button', { name: 'Create', exact: true }).click()
     await page.getByRole('link', { name: 'Main', exact: true }).waitFor()
-    await page.getByText('Live', { exact: true }).waitFor()
+    await page.locator('.composer:not(:has([role="status"]))').waitFor()
     const threadPath = async () => {
       const response = page.waitForResponse(r => /\/api\/threads\/[^/]+\/turn$/.test(r.url()) && r.request().method() === 'GET')
       await page.reload()
