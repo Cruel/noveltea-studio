@@ -89,7 +89,7 @@ async function graphWorkflow(page: Page, capture: (state: string) => Promise<voi
   await page.locator('.react-flow__edge').first().waitFor({ state: 'attached' })
   await capture('graph')
   await node.click()
-  await page.getByRole('button', { name: 'Open in Explorer' }).click()
+  await page.getByRole('button', { name: 'Open in Files' }).click()
   await page.getByText(expectedText, { exact: true }).waitFor()
   await page.getByText('YAML frontmatter', { exact: true }).waitFor()
 }
@@ -635,7 +635,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
       // Existing conversation and Inspector content must remain independently
       // scrollable under a short desktop viewport, without page scrolling.
       await page.setViewportSize({ width: viewport.width, height: 420 })
-      await inspectorTab('Timeline')
+      await inspectorTab('History')
       for (const selector of ['.transcript', '.inspector-content:not([hidden])']) {
         const pane = page.locator(selector)
         await page.waitForFunction(selector => {
@@ -723,7 +723,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     const originalSha = (await turns.inspectThread(managedKey, false)).inspection!.commitSha
     const gitManaged = (...args: string[]) => execFileSync('git', ['-C', main!.worktreePath, ...args], { encoding: 'utf8' }).trim()
     assert.match(gitManaged('show', 'HEAD:story/creative-direction/harbor.md'), /id: pace\s+statement: Balanced pacing\.\s+origin: agent\s+authority: user-protected/)
-    await inspectorTab('Timeline')
+    await inspectorTab('History')
     const pauseCheckpoint = page.getByRole('article', { name: 'Checkpoint ' + staged.checkpointId })
     await pauseCheckpoint.getByRole('button', { name: 'Rewind', exact: true }).click()
     const rewind = page.getByRole('dialog', { name: 'Rewind Thread' })
@@ -736,7 +736,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await completed(2)
     assert.notEqual(gitManaged('rev-parse', 'HEAD'), originalSha)
     assert.match(gitManaged('show', 'HEAD:story/creative-direction/harbor.md'), /id: tone\s+statement: Quiet tension\.\s+origin: agent\s+authority: user-protected/)
-    await inspectorTab('Timeline')
+    await inspectorTab('History')
     await pauseCheckpoint.getByRole('button', { name: 'Fork', exact: true }).click()
     const fork = page.getByRole('dialog', { name: 'Fork Thread' })
     await fork.getByLabel('Thread title').fill('Alternate Foundation')
@@ -748,7 +748,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     assert.match(forkUrl.pathname, /^\/stories\/[0-9a-f-]{36}\/[0-9a-f-]{36}$/)
     const [forkStoryId, forkThreadId] = forkUrl.pathname.split('/').slice(2)
     assert.equal((await store.getThread(user.id, forkThreadId!)).storyId, forkStoryId)
-    await inspectorTab('Timeline')
+    await inspectorTab('History')
     await page.getByText('Fork ancestry', { exact: true }).waitFor()
     await capture('timeline')
     assert.equal(steps.length, 0)
@@ -1110,7 +1110,7 @@ for (const mobile of [false, true]) {
       await inspector.getByRole('tab', { name: 'Outline' }).click()
       await graphWorkflow(page, capture, 'Mara watches the harbor.')
       await historyWorkflow(page, initial, capture)
-      await inspector.getByRole('tab', { name: 'Timeline' }).click()
+      await inspector.getByRole('tab', { name: 'History' }).click()
       await inspector.getByText('No checkpoints yet.', { exact: false }).waitFor()
       if (mobile) await page.getByRole('tab', { name: 'Chat', exact: true }).click()
       else {
@@ -1302,7 +1302,7 @@ for (const mobile of [false, true]) {
       await capture('foundation')
       await author.getByRole('button', { name: 'Approve selected decisions' }).click()
       await complete(1)
-      await tab('Timeline')
+      await tab('History')
       const pausedCheckpoint = inspector.getByRole('article').filter({ hasText: /Foundation approval/i }).first()
       await pausedCheckpoint.getByRole('button', { name: 'Rewind', exact: true }).click()
       const rewind = page.getByRole('dialog', { name: 'Rewind Thread' })
@@ -1313,7 +1313,7 @@ for (const mobile of [false, true]) {
       await rewind.waitFor({ state: 'hidden' })
       await chat()
       await complete(2)
-      await tab('Timeline')
+      await tab('History')
       await pausedCheckpoint.getByRole('button', { name: 'Fork', exact: true }).click()
       const fork = page.getByRole('dialog', { name: 'Fork Thread' })
       await fork.getByLabel('Thread title').fill('Local Alternate')
@@ -1321,7 +1321,7 @@ for (const mobile of [false, true]) {
       await fork.waitFor({ state: 'hidden' })
       await chat()
       await header.getByText('Local Alternate', { exact: true }).waitFor()
-      await tab('Timeline')
+      await tab('History')
       await page.getByText('Fork ancestry', { exact: true }).waitFor()
       await capture('timeline')
       await chat()

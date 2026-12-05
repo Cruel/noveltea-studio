@@ -37,7 +37,7 @@ function Chat() {
 }
 function Layout() {
   return <TooltipProvider><WorkspaceLayout sidebar={close => <button onClick={close}>Select Story</button>}
-    chat={<Chat />} inspector={<p>Story Inspector contents</p>} /></TooltipProvider>
+    chat={<Chat />} inspector={controls => <>{controls}<p>Story Inspector contents</p></>} /></TooltipProvider>
 }
 
 test('mobile drawer navigation and Inspector switching preserve unsent draft and approval selection', async () => {
@@ -117,7 +117,7 @@ test('desktop pane shortcuts, keyboard sidebar resize and maximize persist witho
 test('explicit Inspector navigation reveals a collapsed desktop pane without changing mobile layout preferences', async () => {
   localStorage.setItem('studio.inspectorMode', 'collapsed')
   const view = (request?: { threadId: string; tab: 'graph'; focusToken: number }) =>
-    <TooltipProvider><WorkspaceLayout sidebar={() => null} chat={<Chat />} inspector={<p>Story Inspector contents</p>}
+    <TooltipProvider><WorkspaceLayout sidebar={() => null} chat={<Chat />} inspector={controls => <>{controls}<p>Story Inspector contents</p></>}
       inspectorRequest={request} /></TooltipProvider>
   const first = render(view())
   assert.ok(screen.getByRole('button', { name: 'Expand Inspector' }))

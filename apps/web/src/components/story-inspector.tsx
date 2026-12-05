@@ -2,9 +2,8 @@ import { PanelSkeleton } from './ui/panel-skeleton'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { SafeMarkdown } from './safe-markdown'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
-import { BookOpen, FileText, GitCompare, History, ChevronRight, Network } from 'lucide-react'
+import { ChevronRight, Network, FolderTree, RotateCcw } from 'lucide-react'
 import { Collapsible } from '@base-ui/react/collapsible'
-import { Card, CardContent, CardHeader, CardTitle } from './ui/card'
 import { Badge } from './ui/badge'
 import { Alert } from './ui/alert'
 import { Button } from './ui/button'
@@ -17,7 +16,7 @@ import type { ThreadView } from '../lib/turn-service'
 import { getStagedDiff, getThreadView, postFork, postResume } from '../lib/turn-client'
 import { getStoryCatalog, getStoryDiff, getStoryFile, getStoryCheckpoints, getStoryHistory } from '../lib/studio.functions'
 import { subscribeThreadEvents, threadEventRefreshesView } from '../lib/thread-events'
-import { applyInspectorEvent, inspectorEventRefreshesCatalog, recordHighlights, snapshotActivity, type Activity, type Catalog, type DurationRange, type InspectorTab, type TraceHighlight, type Highlight, type StoryDiff, type StoryFile } from '../lib/story-inspector'
+import { applyInspectorEvent, inspectorEventRefreshesCatalog, recordHighlights, snapshotActivity, type Activity, type Catalog, type DurationRange, type InspectorTab, type TraceHighlight, type Highlight, type StoryDiff, type StoryFile, type StoryRecord } from '../lib/story-inspector'
 
 const groups: Record<string, string> = {
   'creative-direction': 'Creative Direction', arc: 'Arcs', milestone: 'Milestones', character: 'Characters',
@@ -45,38 +44,90 @@ export function Outline({ catalog, highlights, open, traceHighlight, onFocusGrap
   catalog: Catalog; highlights: Record<string, Highlight>; open: (path: string) => void
   traceHighlight?: TraceHighlight; onFocusGraph?: (recordId: string) => void
 }) {
-  const types = [...new Set([...Object.keys(groups), ...catalog.records.map(r => r.type)])]
-  return <div className="story-inspector-body">
-    <Card size="sm">
-      <CardHeader><CardTitle>Native validation</CardTitle><Badge variant={catalog.valid ? 'secondary' : 'destructive'}>{catalog.valid ? 'Native validation passed' : 'Native validation reported issues'}</Badge></CardHeader>
-      <CardContent className="grid gap-2">
-        <div>{catalog.totalWordCount ?? 'Unknown'} authored words · {catalog.routes.length} routes</div>
+  const records = catalog.records
+  const arcs = records.filter(r => r.type === 'arc')
+  const milestones = records.filter(r => r.type === 'milestone')
+  const events = records.filter(r => r.type === 'event')
+  const content = records.filter(r => r.type === 'authored-content')
+  const bound = milestones.filter(r => typeof r.chronologyLayer === 'number')
+  const planned = milestones.filter(r => r.chronologyLayer === null)
+  const unavailable = milestones.filter(r => r.chronologyLayer === undefined)
+  const byLink = (members: StoryRecord[], links: (record: StoryRecord) => string[] | undefined) => {
+    const index = new Map<string, StoryRecord[]>()
+    for (const record of members) for (const id of new Set(links(record))) {
+      const list = index.get(id)
+      if (list) list.push(record)
+      else index.set(id, [record])
+    }
+    return index
+  }
+  const milestonesByArc = byLink(bound, r => r.arcs)
+  const eventsByArc = byLink(events, r => r.arcs)
+  const contentByEvent = byLink(content, r => r.events)
+  const eventOrder = new Map(events.map((r, index) => [r.id, index]))
+  const eventById = new Map(events.map(r => [r.id, r]))
+  const shown = new Set<string>()
+  // Iterate native catalog order, never metadata link order or title order.
+  const row = (r: StoryRecord, children?: React.ReactNode) => {
+    shown.add(r.id)
+    const highlight = highlights[r.id]
+    const traced = traceHighlight && (traceHighlight.paths.includes(r.path) || traceHighlight.milestoneId === r.id)
+    return <li key={r.id}>
+      <div className="outline-record">
+        <Button variant="ghost" className="h-auto min-w-0 flex-1 flex-wrap justify-start whitespace-normal text-left" onClick={() => open(r.path)}>
+          <span className="min-w-0 flex-1 wrap-anywhere">{r.title}</span>
+          <Badge variant="outline">{r.status}{r.wordCount === undefined ? '' : ' · ' + r.wordCount + ' words'}</Badge>
+          {highlight && <Badge className={highlightClasses[highlight]}>{highlight}</Badge>}
+          {traced && <Badge variant={traceHighlight.pinned ? 'default' : 'secondary'}>{traceHighlight.pinned ? 'Pinned trace' : 'Trace'}</Badge>}
+        </Button>
+        {typeof r.chronologyLayer === 'number' && <span className="muted shrink-0" title={'Chronology layer ' + r.chronologyLayer}>L{r.chronologyLayer}</span>}
+        {onFocusGraph && <Button size="icon-sm" variant="ghost" aria-label={'Focus in Graph: ' + r.title} title="Focus in Graph" onClick={() => onFocusGraph(r.id)}><Network /></Button>}
+      </div>
+      {children && <ul className="outline-branch">{children}</ul>}
+    </li>
+  }
+  const eventRow = (event: StoryRecord) => row(event, (contentByEvent.get(event.id) ?? []).map(c => row(c)))
+  const milestoneRow = (milestone: StoryRecord) => {
+    const ids = [...new Set(milestone.fulfillment?.any_of.flat() ?? [])]
+      .filter(id => eventById.has(id)).sort((a, b) => eventOrder.get(a)! - eventOrder.get(b)!)
+    return row(milestone, ids.map(id => eventRow(eventById.get(id)!)))
+  }
+  const arcRows = arcs.map(arc => {
+    const members = milestonesByArc.get(arc.id) ?? []
+    const linkedEvents = new Set(members.flatMap(m => m.fulfillment?.any_of.flat() ?? []))
+    return row(arc, [...members.map(milestoneRow), ...(eventsByArc.get(arc.id) ?? []).filter(e => !linkedEvents.has(e.id)).map(eventRow)])
+  })
+  const otherBound = bound.filter(m => !shown.has(m.id)).map(milestoneRow)
+  const otherEvents = events.filter(e => !shown.has(e.id)).map(eventRow)
+  const otherContent = content.filter(c => !shown.has(c.id)).map(c => row(c))
+  const referenceTypes = [...new Set([...Object.keys(groups), ...records.map(r => r.type)])]
+    .filter(type => !['arc', 'milestone', 'event', 'authored-content'].includes(type))
+  return <div className="story-inspector-body story-outline">
+    <details className="outline-status">
+      <summary><Badge variant={catalog.valid ? 'secondary' : 'destructive'}>{catalog.valid ? 'Native validation passed' : 'Native validation reported issues'}</Badge>
+        <span>{catalog.totalWordCount ?? 'Unknown'} authored words · {catalog.routes.length} routes · {catalog.diagnostics.length} diagnostics</span></summary>
+      <div className="grid gap-1 px-2 py-1">
         {catalog.routes.map((route, i) => <div className="muted" key={route.id}>Route {i + 1}: {route.wordCount ?? 'Unknown'} words · {formatDuration(route.totalMinutes)} min</div>)}
         {Object.entries(catalog.readiness).map(([stage, status]) => <div key={stage} className="flex flex-wrap items-center gap-1"><span>{stage}</span><Badge variant="outline">{status} (design)</Badge><Badge variant="outline">{catalog.approvedReadiness[stage] ?? 'unknown'} (approved)</Badge></div>)}
-        {catalog.diagnostics.length > 0 && <Disclosure title={catalog.diagnostics.length + ' diagnostics'}>
-          {catalog.diagnostics.map((d, i) => <p className="wrap-anywhere" key={i}>{d.path ? d.path + ': ' : ''}{d.code} — {d.message}</p>)}</Disclosure>}
-      </CardContent>
-    </Card>
-    {types.map(type => {
-      const records = catalog.records.filter(r => r.type === type)
-      return records.length > 0 && <Card size="sm" key={type}><CardContent>
-        <Disclosure defaultOpen title={<>{groups[type] ?? type} <Badge variant="secondary">{records.length}</Badge></>}>
-          {records.map(r => {
-            const highlight = highlights[r.id]
-            const traced = traceHighlight && (traceHighlight.paths.includes(r.path) || traceHighlight.milestoneId === r.id)
-            return <div key={r.path} className="flex items-center gap-1">
-              <Button variant="ghost" className="h-auto min-w-0 flex-1 flex-wrap justify-start whitespace-normal text-left" onClick={() => open(r.path)}>
-                <span className="min-w-0 flex-1 wrap-anywhere">{r.title}</span><Badge variant="outline">{r.status}{r.wordCount === undefined ? '' : ' · ' + r.wordCount + ' words'}</Badge>
-                {highlight && <Badge className={highlightClasses[highlight]}>{highlight}</Badge>}
-                {traced && <Badge variant={traceHighlight.pinned ? 'default' : 'secondary'}>{traceHighlight.pinned ? 'Pinned trace' : 'Trace'}</Badge>}
-              </Button>
-              {onFocusGraph && <Button size="icon-sm" variant="ghost" aria-label={'Focus in Graph: ' + r.title} title="Focus in Graph" onClick={() => onFocusGraph(r.id)}><Network /></Button>}
-            </div>
-          })}
-        </Disclosure>
-      </CardContent></Card>
-    })}
-    {!catalog.records.length && <p className="hint">No canonical Story records yet.</p>}
+        {catalog.diagnostics.map((d, i) => <p className="wrap-anywhere" key={i}>{d.path ? d.path + ': ' : ''}{d.code} — {d.message}</p>)}
+      </div>
+    </details>
+    <section aria-label="Chronological Progression">
+      <h3>Chronological Progression</h3>
+      <ul>{arcRows}{otherBound}{otherEvents}</ul>
+      {!arcs.length && !bound.length && !events.length && <p className="hint">No native chronological progression yet.</p>}
+    </section>
+    {planned.length > 0 && <section aria-label="Unbound / Planned"><h3>Unbound / Planned</h3><ul>{planned.map(r => row(r))}</ul></section>}
+    {(unavailable.length > 0 || otherContent.length > 0) && <section aria-label="Chronology unavailable"><h3>Chronology unavailable</h3><ul>{unavailable.map(r => row(r))}{otherContent}</ul></section>}
+    <Disclosure title="Cast & World" defaultOpen>
+      {referenceTypes.map(type => {
+        const members = records.filter(r => r.type === type)
+        return members.length > 0 && <div key={type} className="outline-reference"><Disclosure title={<>{groups[type] ?? type} <span className="muted">{members.length}</span></>} defaultOpen>
+          <ul className="outline-branch">{members.map(r => row(r))}</ul>
+        </Disclosure></div>
+      })}
+    </Disclosure>
+    {!records.length && <p className="hint">No canonical Story records yet.</p>}
   </div>
 }
 
@@ -103,15 +154,23 @@ function FileTree({ tree, selected, select }: { tree: Tree; selected?: string; s
 }
 export function Explorer({ files, selected, select, markdown }: { files: StoryFile[]; selected?: string; select: (path: string) => void; markdown?: string }) {
   const match = markdown?.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)
-  return <div className="story-inspector-body">
-    <FileTree tree={fileTree(files)} selected={selected} select={select} />
-    {selected && <Card size="sm" role="article" className="story-reader px-3"><h3>{selected}</h3>
-      {markdown === undefined ? <PanelSkeleton label="Loading file…" /> : <>
-        {match && <Disclosure title="YAML frontmatter" defaultOpen><pre>{match[1]}</pre></Disclosure>}
-        <SafeMarkdown>{match ? markdown.slice(match[0].length) : markdown}</SafeMarkdown>
-      </>}
-    </Card>}
-    {!files.length && <p className="hint">No Story Markdown files.</p>}
+  const [treeOpen, setTreeOpen] = useState(true)
+  const tree = useMemo(() => fileTree(files), [files])
+  return <div className="story-files">
+    <div className="story-files-bar">
+      <Button variant="ghost" size="icon-sm" aria-label={treeOpen ? 'Hide file tree' : 'Show file tree'} aria-expanded={treeOpen} onClick={() => setTreeOpen(v => !v)}><FolderTree /></Button>
+      <nav aria-label="File breadcrumb" className="min-w-0 flex-1 truncate" title={selected}>{selected ? selected.split('/').join(' / ') : 'Story files'}</nav>
+    </div>
+    <div className="story-files-split">
+      {treeOpen && <aside className="story-files-tree" aria-label="Story file tree"><FileTree tree={tree} selected={selected} select={select} />
+        {!files.length && <p className="hint">No Story Markdown files.</p>}</aside>}
+      <article key={selected} className="story-reader">
+        {!selected ? <p className="hint">Select a Story file to read.</p> : markdown === undefined ? <PanelSkeleton label="Loading file…" /> : <>
+          {match && <Disclosure title="YAML frontmatter"><pre>{match[1]}</pre></Disclosure>}
+          <SafeMarkdown>{match ? markdown.slice(match[0].length) : markdown}</SafeMarkdown>
+        </>}
+      </article>
+    </div>
   </div>
 }
 
@@ -147,7 +206,7 @@ export function Diff({ diff }: { diff: StoryDiff }) {
     if (layoutReady) try { localStorage.setItem('studio.diffLayout', layout) } catch {}
   }, [layoutReady, layout])
   return <div className="story-inspector-body">
-    <div className="actions"><p className="muted">{diff.base?.slice(0, 8) ?? 'Initial tree'} → {diff.revision.slice(0, 8)}</p>
+    <div className="actions"><details className="min-w-0 flex-1 muted"><summary>{diff.base?.slice(0, 8) ?? 'Initial tree'} → {diff.revision.slice(0, 8)}</summary><div className="wrap-anywhere">Base: <code>{diff.base ?? 'Initial tree'}</code><br />Revision: <code>{diff.revision}</code></div></details>
       <Select items={[{ value: 'unified', label: 'Unified' }, { value: 'split', label: 'Split' }]} value={layout} onValueChange={value => setLayout(value === 'split' ? 'split' : 'unified')}>
         <SelectTrigger aria-label="Diff layout"><SelectValue /></SelectTrigger>
         <SelectContent><SelectItem value="unified">Unified</SelectItem><SelectItem value="split">Split</SelectItem></SelectContent>
@@ -180,28 +239,51 @@ export function ReadingRoutes({ catalog, routeId, onRouteChange }: {
 }
 
 const tabs = [
-  { id: 'read', name: 'Read', Icon: BookOpen },
-  { id: 'outline', name: 'Outline', Icon: BookOpen },
-  { id: 'explorer', name: 'Explorer', Icon: FileText },
-  { id: 'graph', name: 'Graph', Icon: Network },
-  { id: 'diff', name: 'Diff', Icon: GitCompare },
-  { id: 'timeline', name: 'Timeline', Icon: History },
+  { id: 'read', name: 'Read' },
+  { id: 'outline', name: 'Outline' },
+  { id: 'explorer', name: 'Files' },
+  { id: 'graph', name: 'Graph' },
+  { id: 'diff', name: 'Diff' },
+  { id: 'timeline', name: 'History' },
 ] as const
-type InspectorProps = { navigation?: InspectorNavigation; readOnly?: boolean; storyId?: string; threadId?: string; traceHighlight?: TraceHighlight; onForked?: (id: string) => Promise<void> }
-export function Inspector({ storyId, threadId, traceHighlight, onForked, readOnly, navigation }: InspectorProps = {}) {
-  return threadId && navigation ? <ConnectedInspector key={threadId} navigation={navigation} storyId={storyId} threadId={threadId} traceHighlight={traceHighlight?.threadId === threadId ? traceHighlight : undefined} onForked={onForked} readOnly={readOnly} /> :
-    <InspectorTabs tab="outline" setTab={() => {}}><div className="empty">Select a Thread to inspect its Story.</div></InspectorTabs>
+type InspectorProps = { controls?: React.ReactNode; navigation?: InspectorNavigation; readOnly?: boolean; storyId?: string; threadId?: string; traceHighlight?: TraceHighlight; onForked?: (id: string) => Promise<void> }
+export function Inspector({ storyId, threadId, traceHighlight, onForked, readOnly, navigation, controls }: InspectorProps = {}) {
+  return threadId && navigation ? <ConnectedInspector key={threadId} controls={controls} navigation={navigation} storyId={storyId} threadId={threadId} traceHighlight={traceHighlight?.threadId === threadId ? traceHighlight : undefined} onForked={onForked} readOnly={readOnly} /> :
+    <InspectorTabs tab="outline" setTab={() => {}} controls={controls}><div className="empty">Select a Thread to inspect its Story.</div></InspectorTabs>
 }
-function InspectorTabs({ tab, setTab, children }: { tab: InspectorTab; setTab: (tab: InspectorTab) => void; children: React.ReactNode }) {
+function InspectorTabs({ tab, setTab, children, revision, controls }: { tab: InspectorTab; setTab: (tab: InspectorTab) => void; children: React.ReactNode; revision?: React.ReactNode; controls?: React.ReactNode }) {
+  const tabList = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const list = tabList.current
+    if (!list) return
+    const reveal = () => {
+      const active = list.querySelector<HTMLElement>('[aria-selected="true"]')
+      if (!active || !list.clientWidth) return
+      const bounds = list.getBoundingClientRect()
+      const selected = active.getBoundingClientRect()
+      if (selected.left < bounds.left) list.scrollLeft += selected.left - bounds.left
+      else if (selected.right > bounds.right) list.scrollLeft += selected.right - bounds.right
+    }
+    reveal()
+    const observer = new ResizeObserver(reveal)
+    observer.observe(list)
+    return () => observer.disconnect()
+  }, [tab])
   return <Tabs value={tab} onValueChange={value => { if (tabs.some(t => t.id === value)) setTab(value as InspectorTab) }} className="inspector-tabs">
-    <TabsList variant="line" className="inspector-bar">{tabs.map(({ id, name, Icon }) =>
-      <TabsTrigger key={id} value={id}><Icon />{name}</TabsTrigger>)}</TabsList>
+    <div className="pane-header inspector-header">
+      <div className="inspector-header-scroll">
+        <TabsList ref={tabList} variant="line" className="inspector-bar">{tabs.map(({ id, name }) =>
+          <TabsTrigger key={id} value={id}>{name}</TabsTrigger>)}</TabsList>
+        {revision}
+      </div>
+      {controls}
+    </div>
     {tabs.map(({ id }) => <TabsContent key={id} value={id} className="inspector-content">{tab === id ? children : null}</TabsContent>)}
   </Tabs>
 }
 
 /** One catalog query and transient activity overlay, independent of tab presentation. */
-function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readOnly, navigation }: InspectorProps & { threadId: string; navigation: InspectorNavigation }) {
+function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readOnly, navigation, controls }: InspectorProps & { threadId: string; navigation: InspectorNavigation }) {
   const client = useQueryClient()
   const { search, approval: binding, push } = navigation
   const tab = inspectorTab(search)
@@ -356,7 +438,22 @@ function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readO
   ]
   if (revision && !revisionOptions.some(option => option.value === revision)) revisionOptions.push({ value: revision, label: revision.slice(0, 8) + ' · Selected checkpoint' })
   const error = tab === 'timeline' ? timeline.error : (tab === 'graph' && historicalGraph) || (tab === 'explorer' && pinnedFile) || readerRevision ? null : tab === 'diff' && revision ? diff.error : query.error ?? (tab === 'diff' ? diff.error : null)
-  return <InspectorTabs tab={tab} setTab={openTab}>
+  const pin = pinnedRevision ?? (tab === 'diff' ? revision : undefined)
+  const displayedCatalog = pinnedRevision ? pinnedCatalogQuery.data : catalog
+  const sha = pin ?? displayedCatalog?.revision
+  const draft = pin ? approval?.draftSha === pin || displayedCatalog?.draftSha === pin || history.data?.some(c => c.draftSha === pin) : Boolean(displayedCatalog?.draftSha)
+  const knownCommit = !pin || displayedCatalog?.commitSha === pin || commits.some(c => c.sha === pin) || history.data?.some(c => c.commitSha === pin)
+  const label = draft ? 'Staged draft' : knownCommit ? 'Committed revision' : 'Selected revision'
+  const returnCurrent = () => {
+    if (tab === 'diff') { openDiff(); void query.refetch() }
+    else if (tab === 'graph') push({ tab: 'graph', scope: search.scope })
+    else push({ ...search, rev: undefined })
+  }
+  const revisionChrome = sha && <div className="inspector-revision">
+    <Badge variant="outline" title={label + ' · ' + sha} aria-label={label + ' · ' + sha.slice(0, 8)}><span className="revision-long">{label} · {sha.slice(0, 8)}</span><span className="revision-short" aria-hidden="true">{draft ? 'Draft' : label === 'Committed revision' ? 'Commit' : 'Revision'} · {sha.slice(0, 8)}</span></Badge>
+    {pin && <Button variant="outline" size="xs" className="rounded-full" aria-label="Return to current revision" title="Return to current revision" onClick={returnCurrent}><RotateCcw className="size-3" /><span className="return-revision-label">Return to current revision</span></Button>}
+  </div>
+  return <InspectorTabs tab={tab} setTab={openTab} controls={controls} revision={revisionChrome}>
     {!!navigation.invalid.length && <Alert variant="destructive">Invalid Inspector parameters: {navigation.invalid.join(', ')}. Showing the available Story view.</Alert>}
     {error && <p className="error" role="alert">{tab === 'diff' && diff.error && revision && !approval ? 'This Story diff or revision is unavailable.' : error instanceof Error ? error.message : 'Unable to load Story information.'}</p>}
     {tab === 'timeline' ? timeline.data ? <CheckpointTimeline view={timeline.data} readOnly={readOnly}
@@ -370,8 +467,6 @@ function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readO
         await Promise.all([client.invalidateQueries({ queryKey: ['thread', threadId] }),
           client.invalidateQueries({ queryKey: ['checkpoint-timeline', threadId] })])
       }} /> : <PanelSkeleton label="Loading checkpoints…" /> : tab === 'graph' ? <>
-      {graphCatalog || historicalGraph ? <div className="story-revision muted">{historicalGraph ? 'Selected revision · ' + graphRevision?.slice(0, 8) : (graphCatalog!.draftSha ? 'Staged draft' : 'Committed revision') + ' · ' + graphCatalog!.revision.slice(0, 8)}</div> : null}
-      {historicalGraph && <div className="actions"><Button variant="outline" size="sm" onClick={() => push({ tab: 'graph', scope: search.scope })}>Return to current revision</Button></div>}
       {historicalGraph && pinnedCatalogQuery.error && <Alert variant="destructive">This Story revision is unavailable.</Alert>}
       {!graphCatalog && !(historicalGraph ? pinnedCatalogQuery.error : query.error) && <PanelSkeleton label="Loading Story revision…" />}
       {graphCatalog && !(historicalGraph && pinnedCatalogQuery.error) && <StoryRelationshipGraph
@@ -389,8 +484,6 @@ function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readO
         onOpenInExplorer={record => openFile(record.path, record.id, graphRevision)}
       />}
     </> : tab === 'explorer' ? <>
-      {explorerCatalog || pinnedFile ? <div className="story-revision muted">{pinnedFile ? 'Selected revision · ' + fileRevision?.slice(0, 8) : (explorerCatalog!.draftSha ? 'Staged draft' : 'Committed revision') + ' · ' + explorerCatalog!.revision.slice(0, 8)}</div> : null}
-      {pinnedFile && <div className="actions"><Button variant="outline" size="sm" onClick={() => push({ ...search, tab: 'files', rev: undefined })}>Return to current revision</Button></div>}
       {pinnedFile && pinnedCatalogQuery.error ? <Alert variant="destructive">This Story file or revision is unavailable.</Alert> :
         !explorerCatalog ? (!query.error || pinnedFile) && <PanelSkeleton label="Loading Story revision…" /> : <>
           {(selected || fileRecordId) && !explorerPath && (pinnedFile ?
@@ -408,12 +501,10 @@ function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readO
     </> : tab === 'read' ? <>
       {readerRevision && pinnedCatalogQuery.error ? <>
         <Alert variant="destructive">This Story revision is unavailable.</Alert>
-        <Button variant="outline" size="sm" onClick={() => push({ tab: 'read', route: search.route })}>Return to current revision</Button>
       </> : !readerRevision && query.error ? null : <ReadingRoutes catalog={readerRevision ? pinnedCatalogQuery.data : catalog}
         routeId={search.route}
         onRouteChange={route => push({ ...search, tab: 'read', route })} />}
     </> : !catalog && !(tab === 'diff' && revision) ? <PanelSkeleton label="Loading Story…" /> : <>
-      {catalog && <div className="story-revision muted">{(catalog.draftSha ? 'Staged draft' : 'Committed revision') + ' · ' + catalog.revision.slice(0, 8)}</div>}
       {tab === 'outline' && catalog && <Outline catalog={catalog} highlights={recordHighlights(catalog, activity)} traceHighlight={traceHighlight} onFocusGraph={openGraph} open={path => openFile(path, catalog.records.find(r => r.path === path)?.id)} />}
       {tab === 'diff' && <div className="story-inspector-body"><Select items={revisionOptions} value={revision ?? ''} onValueChange={value => openDiff(value || undefined)}>
         <SelectTrigger className="w-full min-w-0" aria-label="Diff revision"><SelectValue /></SelectTrigger>
@@ -421,7 +512,7 @@ function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readO
       </Select>
         {commitsQuery.hasNextPage && <Button type="button" variant="outline" disabled={commitsQuery.isFetchingNextPage} onClick={() => void commitsQuery.fetchNextPage()}>{commitsQuery.isFetchingNextPage ? 'Loading older commits…' : 'Load older commits'}</Button>}
         {commitsQuery.error && <div><p className="error" role="alert">{commitsQuery.error.message}</p>
-          <Button type="button" variant="outline" onClick={() => { void query.refetch(); void commitsQuery.refetch() }}>Refresh history</Button></div>}{history.error && <p className="error" role="alert">{history.error.message}</p>}{approvalUnavailable && <Alert variant="destructive">This approval checkpoint is no longer active. Return to the current revision.</Alert>}{diff.error || approvalUnavailable ? <Button variant="outline" onClick={() => { openDiff(); void query.refetch() }}>Return to current revision</Button> : diff.data && !(approval && diff.isFetching) ? <Diff diff={diff.data} /> : <PanelSkeleton label="Loading diff…" />}</div>}
+          <Button type="button" variant="outline" onClick={() => { void query.refetch(); void commitsQuery.refetch() }}>Refresh history</Button></div>}{history.error && <p className="error" role="alert">{history.error.message}</p>}{approvalUnavailable && <Alert variant="destructive">This approval checkpoint is no longer active. Return to the current revision.</Alert>}{diff.error || approvalUnavailable ? (!pin && <Button variant="outline" onClick={returnCurrent}>Refresh current revision</Button>) : diff.data && !(approval && diff.isFetching) ? <Diff diff={diff.data} /> : <PanelSkeleton label="Loading diff…" />}</div>}
     </>}
   </InspectorTabs>
 }

@@ -480,7 +480,7 @@ function ConnectedStoryRelationshipGraph({
         </Button>
       </div>
 
-      <Collapsible.Root className="rounded-lg border border-border bg-card px-2.5 py-2">
+      <Collapsible.Root className="story-graph-disclosure px-1 py-1 border-b border-border">
         <Collapsible.Trigger className="group flex w-full items-center gap-1.5 text-left text-xs font-medium">
           <ChevronRight className="size-3.5 shrink-0 group-data-[panel-open]:rotate-90" />
           <SlidersHorizontal className="size-3.5 shrink-0" />
@@ -594,8 +594,7 @@ function ConnectedStoryRelationshipGraph({
           </p>
 
           {inspectedRecord && (
-            <Card size="sm" aria-label="Selected Graph record">
-              <CardContent className="flex flex-wrap items-center gap-2 py-2">
+            <div aria-label="Selected Graph record" className="flex flex-wrap items-center gap-1 border-b border-border py-1">
                 <div className="min-w-0 flex-1">
                   <div className="font-medium wrap-anywhere">{inspectedRecord.title}</div>
                   <div className="text-xs text-muted-foreground">
@@ -604,14 +603,13 @@ function ConnectedStoryRelationshipGraph({
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Button type="button" size="sm" variant="outline" onClick={() => onOpenInExplorer(inspectedRecord)}>
-                    <ExternalLink className="size-3.5" />Open in Explorer
+                    <ExternalLink className="size-3.5" />Open in Files
                   </Button>
                   <Button type="button" size="sm" onClick={() => focusNode(inspectedRecord.id)}>
                     <Compass className="size-3.5" />Focus neighborhood
                   </Button>
                 </div>
-              </CardContent>
-            </Card>
+            </div>
           )}
 
           <div ref={setCanvasEl} className="story-graph-canvas" aria-label="Interactive Story relationship graph">
@@ -656,7 +654,7 @@ function ConnectedStoryRelationshipGraph({
           )}
 
           {projected.edges.length > 0 && (
-            <Collapsible.Root className="rounded-lg border border-border bg-card px-2.5 py-2">
+            <Collapsible.Root className="story-graph-disclosure px-1 py-1 border-b border-border">
               <Collapsible.Trigger className="group flex w-full items-center gap-1 text-left text-xs font-medium">
                 <ChevronRight className="size-3.5 shrink-0 group-data-[panel-open]:rotate-90" />
                 <span>Native links ({projected.edges.length})</span>

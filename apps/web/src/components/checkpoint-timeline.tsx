@@ -4,7 +4,6 @@ import type { ThreadCheckpointSummary } from '@noveltea/engine'
 import type { ThreadView } from '../lib/turn-service'
 import { AuthorPromptCard, type ResumeResponse } from './author-prompt-card'
 import { Button } from './ui/button'
-import { Card, CardContent } from './ui/card'
 import { Badge } from './ui/badge'
 import { Dialog, DialogContent, DialogTitle } from './ui/dialog'
 import { Input } from './ui/input'
@@ -35,32 +34,35 @@ export function CheckpointTimeline({ view, openDiff, fork, rewind, readOnly = fa
     setTitle(''); setError(''); select({ kind, checkpoint })
   }
   return <div className="story-inspector-body checkpoint-timeline">
-    {view.ancestry && <Card size="sm"><CardContent className="wrap-anywhere">
-      <strong>Fork ancestry</strong>
+    {view.ancestry && <details className="wrap-anywhere muted" open>
+      <summary>Fork ancestry</summary>
       <p>Parent Thread: <code>{view.ancestry.parentThreadId}</code></p>
       <p>Source checkpoint: <code>{view.ancestry.checkpointId}</code></p>
       <p>Source commit: <code>{view.ancestry.commitSha}</code></p>
-    </CardContent></Card>}
+    </details>}
     {!checkpoints.length && <p className="hint">No checkpoints yet. Start a Turn to create history.</p>}
     {checkpoints.map(checkpoint => {
       const current = checkpoint.checkpointId === view.inspection?.checkpointId
       const verified = checkpoint.commitSha ? { ...checkpoint, commitSha: checkpoint.commitSha } : undefined
       const authorPause = checkpoint.next.includes('await_author') && checkpoint.pendingAuthorPrompt
-      return <Card role="article" key={checkpoint.checkpointId} aria-label={'Checkpoint ' + checkpoint.checkpointId} size="sm"><CardContent className="grid gap-1 wrap-anywhere">
+      return <article className="checkpoint-row" key={checkpoint.checkpointId} aria-label={'Checkpoint ' + checkpoint.checkpointId}>
         <div className="flex flex-wrap gap-1">{current && <Badge>Current</Badge>}<Badge variant="secondary">{authorPause ? 'Await author · ' + authorPause.kind.replaceAll('_', ' ') :
           checkpoint.draftSha ? 'Draft checkpoint' : checkpoint.commitSha ? 'Committed checkpoint' : 'Execution checkpoint'}</Badge></div>
-        <div className="muted">{checkpoint.createdAt ?? 'Unknown time'} · Step {checkpoint.step ?? '—'}</div>
-        <div>Checkpoint <code title={checkpoint.checkpointId}>{checkpoint.checkpointId.slice(0, 12)}</code></div>
-        <div>Parent <code title={checkpoint.parentCheckpointId ?? undefined}>{checkpoint.parentCheckpointId?.slice(0, 12) ?? 'None'}</code></div>
-        {checkpoint.commitSha && <div>Commit <code title={checkpoint.commitSha}>{checkpoint.commitSha.slice(0, 12)}</code></div>}
-        {checkpoint.draftSha && <div>Draft <code title={checkpoint.draftSha}>{checkpoint.draftSha.slice(0, 12)}</code></div>}
-        {checkpoint.plan.map((unit, i) => <div className="muted" key={i}>{unit.title ?? unit.objective} · {unit.status}</div>)}
-        <div className="muted"><UsageSummary usage={checkpoint.usage} elapsed /></div>
+        <div className="muted">{checkpoint.createdAt ?? 'Unknown time'} · Step {checkpoint.step ?? '—'} · <code>{(checkpoint.draftSha ?? checkpoint.commitSha ?? checkpoint.checkpointId).slice(0, 8)}</code></div>
+        {checkpoint.plan[0] && <div className="wrap-anywhere">{checkpoint.plan[0].title ?? checkpoint.plan[0].objective} · {checkpoint.plan[0].status}{checkpoint.plan.length > 1 && <span className="muted"> · +{checkpoint.plan.length - 1} work units</span>}</div>}
+        <div className="muted"><UsageSummary usage={checkpoint.usage} elapsed compact /></div>
+        <details className="muted"><summary>Revision details</summary>
+          <div>Checkpoint <code>{checkpoint.checkpointId}</code></div>
+          <div>Parent <code>{checkpoint.parentCheckpointId ?? 'None'}</code></div>
+          {checkpoint.commitSha && <div>Commit <code>{checkpoint.commitSha}</code></div>}
+          {checkpoint.draftSha && <div>Draft <code>{checkpoint.draftSha}</code></div>}
+          {checkpoint.plan.length > 1 && <ul>{checkpoint.plan.map((unit, i) => <li key={i}>{unit.title ?? unit.objective} · {unit.status}</li>)}</ul>}
+        </details>
         <div className="actions flex-wrap">
-          {verified && <Button size="sm" variant="ghost" onClick={() => openDiff(verified.commitSha)}>Inspect commit diff</Button>}
-          {checkpoint.draftSha && <Button size="sm" variant="ghost" onClick={() => openDiff(checkpoint.draftSha!)}>Inspect draft diff</Button>}
-          {!readOnly && verified && <Button size="sm" variant="secondary" disabled={pending} onClick={() => choose('fork', verified)}>Fork</Button>}
-          {!readOnly && verified && !current && authorPause && <Button size="sm" variant="secondary" disabled={active || pending} onClick={() => choose('rewind', verified)}>Rewind</Button>}
+          {verified && <Button size="xs" variant="ghost" onClick={() => openDiff(verified.commitSha)}>Inspect commit diff</Button>}
+          {checkpoint.draftSha && <Button size="xs" variant="ghost" onClick={() => openDiff(checkpoint.draftSha!)}>Inspect draft diff</Button>}
+          {!readOnly && verified && <Button size="xs" variant="secondary" disabled={pending} onClick={() => choose('fork', verified)}>Fork</Button>}
+          {!readOnly && verified && !current && authorPause && <Button size="xs" variant="secondary" disabled={active || pending} onClick={() => choose('rewind', verified)}>Rewind</Button>}
         </div>
         {!readOnly && selection?.checkpoint.checkpointId === checkpoint.checkpointId && <Dialog open onOpenChange={open => { if (!open && !pending) select(undefined) }}><DialogContent showCloseButton={!pending} className="max-h-[90dvh] overflow-auto wrap-anywhere sm:max-w-lg">
           <DialogTitle>{selection.kind === 'fork' ? 'Fork Thread' : 'Rewind Thread'}</DialogTitle>
@@ -78,7 +80,7 @@ export function CheckpointTimeline({ view, openDiff, fork, rewind, readOnly = fa
           {error && <p role="alert" className="error">{error}</p>}
           <Button variant="ghost" disabled={pending} onClick={() => select(undefined)}>Cancel</Button>
         </DialogContent></Dialog>}
-      </CardContent></Card>
+      </article>
     })}
   </div>
 }

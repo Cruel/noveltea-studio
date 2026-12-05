@@ -401,7 +401,7 @@ test('StoryRelationshipGraph supports node inspection, incident edge highlightin
   assert.ok(screen.getByText(/2 incident links/))
 
   // Open in Explorer calls callback with the clicked record
-  await user.click(screen.getByRole('button', { name: 'Open in Explorer' }))
+  await user.click(screen.getByRole('button', { name: 'Open in Files' }))
   assert.deepEqual(opened.map(r => r.id), ['event.share'])
 
   // Focus neighborhood re-queries native context centered on event.share

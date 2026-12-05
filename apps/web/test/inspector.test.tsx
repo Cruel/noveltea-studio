@@ -52,7 +52,7 @@ const catalog: Catalog = {
 }
 test('Story inspector has six tabs and Outline groups native records and activity', () => {
   const html = renderToStaticMarkup(<Inspector />)
-  for (const tab of ['Read', 'Outline', 'Explorer', 'Graph', 'Diff', 'Timeline']) assert.match(html, new RegExp(tab))
+  for (const tab of ['Read', 'Outline', 'Files', 'Graph', 'Diff', 'History']) assert.match(html, new RegExp(tab))
   const activity = applyInspectorEvent({ milestoneIds: ['milestone.one'] }, {
     type: 'draft_snapshotted', ownerId: 'owner', threadId: 'thread', draftSha: 'draft', changedPaths: ['authored-content/text.md'],
   })
@@ -63,7 +63,7 @@ test('Story inspector has six tabs and Outline groups native records and activit
   })
   assert.deepEqual(recordHighlights(catalog, verified), { 'authored-content.text': 'verified' })
   const outline = renderToStaticMarkup(<Outline catalog={catalog} highlights={highlights} open={() => {}} />)
-  for (const value of ['Milestones', 'Authored Content', 'working', 'staged', '42', 'passed']) assert.match(outline, new RegExp(value))
+  for (const value of ['Chronological Progression', 'Chronology unavailable', 'working', 'staged', '42', 'passed']) assert.match(outline, new RegExp(value))
   assert.match(outline, /3\.5–8 min/)
   assert.match(outline, /5 min/)
   assert.match(outline, /Unknown min/)
@@ -73,7 +73,7 @@ test('Explorer and Diff render read-only content without executing markup', () =
     markdown={'---\nid: milestone.one\n---\n# Heading\n<script>alert(1)</script>\n[link](https://example.com) ![image](https://example.com/image.png)'} />)
   assert.match(explorer, /one.md/)
   assert.match(explorer, /42 words/)
-  assert.match(explorer, /milestone.one/)
+  assert.match(explorer, /YAML frontmatter/)
   assert.match(explorer, /<h1>Heading<\/h1>/)
   assert.doesNotMatch(explorer, /<script>|<a |<img /)
   const diff = renderToStaticMarkup(<Diff diff={{ revision: 'draft', base: 'base', files: [{ path: 'milestones/one.md', patch: '@@ -1 +1 @@\n-old\n+new' }] }} />)
@@ -128,7 +128,7 @@ test('Inspector ignores cross-Thread intents, follows a renamed record and repor
     await screen.findByText('This record or file is no longer available in the current revision.')
     assert.equal(screen.queryByRole('heading', { name: 'Renamed record' }), null)
     view.rerender(ui(undefined, { threadId: 'thread', paths: [renamed], pinned: false }))
-    await waitFor(() => assert.equal(screen.getByRole('tab', { name: 'Explorer' }).getAttribute('aria-selected'), 'true'))
+    await waitFor(() => assert.equal(screen.getByRole('tab', { name: 'Files' }).getAttribute('aria-selected'), 'true'))
     view.rerender(ui({ threadId: 'thread', tab: 'graph', recordId: 'milestone.one', focusToken: 2 }))
     await waitFor(() => assert.equal(screen.getByRole('tab', { name: 'Graph' }).getAttribute('aria-selected'), 'true'))
   } finally { cleanup(); client.clear(); globalThis.fetch = originalFetch }
@@ -175,12 +175,12 @@ test('explicit historical Graph intent selects the authorized historical catalog
   globalThis.fetch = async () => new Response(null, { status: 401 })
   try {
     render(<QueryClientProvider client={client}><Inspector threadId="thread" selection={{ threadId: 'thread', tab: 'graph', recordId: 'milestone.old', revision: historical.revision, focusToken: 1 }} /></QueryClientProvider>)
-    await screen.findByText('Selected revision · ' + historical.revision.slice(0, 8))
-    await screen.findByRole('button', { name: 'Open in Explorer' })
+    await screen.findByText('Committed revision · ' + historical.revision.slice(0, 8))
+    await screen.findByRole('button', { name: 'Open in Files' })
     const user = userEvent.setup()
-    await user.click(screen.getByRole('button', { name: 'Open in Explorer' }))
+    await user.click(screen.getByRole('button', { name: 'Open in Files' }))
     await screen.findByRole('heading', { name: 'Historical file' })
-    await screen.findByText('Selected revision · ' + historical.revision.slice(0, 8))
+    await screen.findByText('Committed revision · ' + historical.revision.slice(0, 8))
     await user.click(screen.getByRole('tab', { name: 'Graph' }))
     await user.click(await screen.findByRole('button', { name: 'Return to current revision' }))
     await screen.findByText('Committed revision · ' + current.revision.slice(0, 8))
@@ -211,17 +211,17 @@ test('historical Graph renders independently of a failed current catalog and exp
     <QueryClientProvider client={client}><Inspector threadId="thread" selection={{ threadId: 'thread', tab: 'graph', revision, recordId: graph.selectedId, focusToken }} /></QueryClientProvider>
   try {
     const view = render(ui(historical.revision, 1))
-    await screen.findByText('Selected revision · ' + historical.revision.slice(0, 8))
-    await screen.findByRole('button', { name: 'Open in Explorer' })
+    await screen.findByText('Committed revision · ' + historical.revision.slice(0, 8))
+    await screen.findByRole('button', { name: 'Open in Files' })
     assert.equal(screen.queryByText('Unable to load Story information.'), null)
     const user = userEvent.setup()
-    await user.click(screen.getByRole('button', { name: 'Open in Explorer' }))
+    await user.click(screen.getByRole('button', { name: 'Open in Files' }))
     await screen.findByRole('heading', { name: 'Historical file despite current failure' })
     assert.equal(screen.queryByText('Unable to load Story information.'), null)
     await user.click(screen.getByRole('tab', { name: 'Graph' }))
     view.rerender(ui(unavailable, 2))
     await screen.findByText('This Story revision is unavailable.')
-    assert.equal(screen.queryByRole('button', { name: 'Open in Explorer' }), null)
+    assert.equal(screen.queryByRole('button', { name: 'Open in Files' }), null)
     await userEvent.setup().click(screen.getByRole('button', { name: 'Return to current revision' }))
     await screen.findByText('Unable to load Story information.')
   } finally { cleanup(); client.clear(); globalThis.fetch = original }
@@ -249,14 +249,14 @@ test('Explorer opened from a SHA-pinned Graph stays pinned across file selection
   try {
     render(<QueryClientProvider client={client}><Inspector threadId="thread" selection={{ threadId: 'thread', tab: 'graph', revision: head.revision, recordId: first.id, focusToken: 1 }} /></QueryClientProvider>)
     const user = userEvent.setup()
-    await user.click(await screen.findByRole('button', { name: 'Open in Explorer' }))
+    await user.click(await screen.findByRole('button', { name: 'Open in Files' }))
     await screen.findByRole('heading', { name: 'First pinned file' })
     await user.click(screen.getByRole('button', { name: /text\.md/ }))
     await screen.findByRole('heading', { name: 'Second pinned file' })
     await act(async () => client.setQueryData(['story-catalog', 'thread'], next))
     await screen.findByRole('heading', { name: 'Second pinned file' })
     assert.equal(screen.queryByRole('heading', { name: 'Second live file' }), null)
-    await screen.findByText('Selected revision · ' + head.revision.slice(0, 8))
+    await screen.findByText('Committed revision · ' + head.revision.slice(0, 8))
     await user.click(screen.getByRole('button', { name: 'Return to current revision' }))
     await screen.findByRole('heading', { name: 'Second live file' })
   } finally { cleanup(); client.clear(); globalThis.fetch = original }
@@ -326,4 +326,41 @@ test('Read route selection is URL-controlled and stale witnessed routes fall bac
     await screen.findByText(/This reading route is no longer available/)
     await screen.findByText('42 authored words · 3.5–8 min')
   } finally { cleanup(); client.clear(); globalThis.fetch = originalFetch }
+})
+
+test('Outline nests native chronological records, keeps concurrent catalog order, and separates planned Milestones', () => {
+  const record = (type: string, name: string, fields: Partial<Catalog['records'][number]> = {}) =>
+    ({ id: type + '.' + name, type, title: name, path: type + '/' + name + '.md', status: 'draft', ...fields })
+  const native = { ...catalog, records: [
+    record('arc', 'Arc'),
+    record('milestone', 'Zulu', { arcs: ['arc.Arc'], chronologyLayer: 0, fulfillment: { any_of: [['event.Zulu', 'event.Alpha']] } }),
+    record('milestone', 'Alpha', { arcs: ['arc.Arc'], chronologyLayer: 0 }),
+    record('milestone', 'Planned', { arcs: ['arc.Arc'], chronologyLayer: null }),
+    record('event', 'Zulu', { arcs: ['arc.Arc'], chronologyLayer: 0 }),
+    record('event', 'Alpha', { arcs: ['arc.Arc'], chronologyLayer: 0 }),
+    record('authored-content', 'Scene', { events: ['event.Zulu'], chronologyLayer: 0 }),
+    record('character', 'Ada'),
+  ] }
+  render(<Outline catalog={native} highlights={{}} open={() => {}} />)
+  const progression = screen.getByRole('region', { name: 'Chronological Progression' })
+  const buttons = Array.from(progression.querySelectorAll('button')).map(b => b.textContent)
+  assert.deepEqual(buttons.filter(t => /Zulu|Alpha|Scene/.test(t ?? '')), [
+    'Zuludraft', 'Zuludraft', 'Scenedraft', 'Alphadraft', 'Alphadraft',
+  ])
+  assert.ok(screen.getByRole('region', { name: 'Unbound / Planned' }).textContent?.includes('Planned'))
+  assert.ok(screen.getByRole('button', { name: /Ada/ }))
+})
+
+test('Files keeps a breadcrumb and independently collapsible tree and hides YAML until requested', async () => {
+  const user = userEvent.setup()
+  render(<Explorer files={catalog.files} selected="milestones/one.md" select={() => {}}
+    markdown={'---\nid: milestone.one\n---\n# Heading'} />)
+  assert.ok(screen.getByRole('navigation', { name: 'File breadcrumb' }))
+  const yaml = screen.getByRole('button', { name: 'YAML frontmatter' })
+  assert.equal(yaml.getAttribute('aria-expanded'), 'false')
+  await user.click(yaml)
+  assert.equal(yaml.getAttribute('aria-expanded'), 'true')
+  await user.click(screen.getByRole('button', { name: 'Hide file tree' }))
+  assert.equal(screen.queryByRole('button', { name: /text\.md/ }), null)
+  assert.ok(screen.getByRole('heading', { name: 'Heading' }))
 })

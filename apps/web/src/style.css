@@ -167,16 +167,34 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .chat-author-message .markdown-source p { white-space: pre-wrap; }
 .empty { display: grid; justify-items: center; align-content: center; gap: 8px; margin: auto; text-align: center; color: var(--muted-foreground); padding: 20px; }
 .empty strong { color: var(--foreground); }
-.inspector { min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; background: var(--inspector-surface); }
+.inspector { container-type: inline-size; min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; background: var(--inspector-surface); }
 .inspector[data-collapsed=true] { border-left: 1px solid var(--border); }
-.inspector-header { padding: 0 6px; justify-content: flex-end; }
+.inspector-header { padding: 0 4px; justify-content: flex-end; gap: 4px; }
+.inspector-header-scroll { min-width: 0; flex: 1; display: flex; align-items: center; gap: 4px; overflow: hidden; height: 100%; }
+.inspector-pane-controls { display: flex; flex: none; align-items: center; gap: 1px; }
+.inspector-revision { display: flex; align-items: center; gap: 4px; flex: none; margin-left: auto; white-space: nowrap; }
+.revision-short { display: none; }
+@container (width < 650px) {
+  .return-revision-label { display: none; }
+  .inspector-revision [data-slot=button] { padding-inline: 5px; }
+}
+@container (width < 510px) {
+  .revision-long { display: none; }
+  .revision-short { display: inline; }
+}
+@container (width < 330px) {
+  .inspector-revision [data-slot=badge] { max-width: 76px; padding-inline: 4px; }
+  .revision-short { overflow: hidden; text-overflow: ellipsis; }
+}
 .inspector-pane-content { min-width: 0; min-height: 0; flex: 1; display: flex; flex-direction: column; }
-.inspector-tabs { min-height: 0; flex: 1; flex-direction: column; min-width: 0; }
-.inspector-bar { width: 100%; justify-content: flex-start; padding: 2px 6px 5px; border-bottom: 1px solid var(--border); min-height: 34px; overflow-x: auto; }
-.inspector-bar [role=tab] { flex: none; padding: 2px 7px; font-size: 13px; }
-/* The active tab owns vertical scrolling, including its revision header and all content. */
+.inspector-tabs { min-height: 0; flex: 1; flex-direction: column; min-width: 0; gap: 0; }
+.inspector-bar { flex: 1 1 auto; width: max-content; min-width: 0; overflow-x: auto; scrollbar-width: none; justify-content: flex-start; padding: 2px 1px 5px; gap: 1px; }
+.inspector-bar::-webkit-scrollbar { display: none; }
+.inspector-bar [role=tab] { flex: none; padding: 2px 5px; font-size: 12px; }
+/* The tab owns scrolling except for full-height graph and file surfaces. */
 .inspector-content:not([hidden]) { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: auto; }
 .inspector-content > *, .story-inspector-body > * { flex-shrink: 0; }
+.inspector-content > :is(.story-graph-panel, .story-files) { flex: 1 1 0; min-height: 0; }
 .error { color: var(--destructive); padding: 12px; overflow-wrap: anywhere; }
 @media (width < 900px) {
   .workspace-sidebar, .split-handle { display: none; }
@@ -185,12 +203,32 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
   .studio-header { padding-inline: 10px; }
   .chat-header { padding: 0 8px; }
 }
-.composer, .chat-header, .inspector-bar { flex-shrink: 0; }
+.composer, .chat-header { flex-shrink: 0; }
 
 .composer { padding: 8px 16px 12px; }
-.story-inspector-body { padding: 12px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.story-inspector-body { padding: 8px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .story-inspector-body h3 { font-weight: 600; margin-bottom: 4px; }
-.story-revision { padding: 8px 12px; }
+.story-outline { font-size: 13px; }
+.outline-status { border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+.outline-status summary { cursor: pointer; font-size: 12px; line-height: 1.8; }
+.outline-status summary > * { margin-right: 6px; }
+.story-outline h3 { font-size: 12px; color: var(--muted-foreground); margin: 6px 0 2px; }
+.outline-record [data-slot=badge] { max-width: 100%; text-overflow: ellipsis; }
+.outline-record { display: flex; align-items: center; min-width: 0; gap: 3px; }
+.outline-record > button:first-child { min-height: 26px; overflow-wrap: anywhere; padding: 3px 5px; font-size: 13px; }
+.outline-branch { margin-left: 10px; padding-left: 6px; border-left: 1px solid var(--border); }
+.outline-branch:empty { display: none; }
+.outline-reference { padding-left: 8px; }
+.story-files { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
+.story-files-bar { flex: none; display: flex; align-items: center; gap: 6px; padding: 2px 6px; font-size: 12px; border-bottom: 1px solid var(--border); }
+.story-files-split { flex: 1; min-height: 0; min-width: 0; display: flex; }
+.story-files-tree { flex: 0 0 34%; min-width: 100px; max-width: 220px; min-height: 0; overflow: auto; padding: 4px; border-right: 1px solid var(--border); }
+.story-files-tree button { font-size: 12px; padding: 3px 4px; flex-wrap: wrap; text-align: left; }
+.story-files-tree button > span { min-width: 0; overflow-wrap: anywhere; }
+.story-files .story-reader { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 10px 14px; }
+.checkpoint-row { display: grid; gap: 3px; padding: 6px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.checkpoint-row summary, .story-inspector-body details summary { cursor: pointer; }
+.checkpoint-row .actions { gap: 2px; }
 .story-file-tree { list-style: none; padding-left: 12px; }
 .story-reader { font-size: 14px; line-height: 1.65; }
 .story-reader pre, .story-patch { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--muted); border-radius: 4px; padding: 10px; font-size: 12px; }
@@ -209,7 +247,10 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .story-split-patch { background: var(--muted); font: 12px/1.5 monospace; overflow-wrap: anywhere; }
 .split-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .split-row > span, .split-header { white-space: pre-wrap; padding: 0 4px; }
-.story-graph-canvas { width: 100%; height: 420px; min-height: 320px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--background); }
+.story-graph-panel { overflow: auto; min-height: 0; }
+.story-graph-panel > .story-graph-canvas { flex: 1 1 0; min-height: min(120px, 40%); }
+.story-graph-panel > .story-graph-disclosure { max-height: 35%; overflow: auto; flex-shrink: 0; }
+.story-graph-canvas { width: 100%; min-height: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--background); }
 .story-graph-canvas .react-flow { --xy-background-color: var(--background); --xy-background-pattern-dots-color-default: var(--border); --xy-controls-button-background-color: var(--card); --xy-controls-button-background-color-hover: var(--muted); --xy-controls-button-color: var(--foreground); --xy-controls-button-color-hover: var(--foreground); --xy-controls-button-border-color: var(--border); --xy-edge-stroke-default: var(--muted-foreground); --xy-edge-stroke-selected-default: var(--primary); --xy-edge-label-background-color: var(--card); --xy-edge-label-color: var(--foreground); }
 .story-graph-canvas .react-flow__node.story-graph-node { width: 210px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--card-foreground); font-size: 12px; box-shadow: 0 1px 2px oklch(0 0 0 / 0.08); }
 .story-graph-canvas .react-flow__node.story-graph-node-focused { border-width: 2px; border-color: var(--primary); }

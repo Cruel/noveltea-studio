@@ -49,7 +49,7 @@ type Navigation = (compact: boolean) => ReactNode
 
 export function WorkspaceLayout({ sidebar, navigation, chatHeader, chat, inspector, inspectorRequest }: {
   sidebar: (close: () => void) => ReactNode; navigation?: Navigation; chatHeader?: ReactNode
-  chat: ReactNode; inspector: ReactNode; inspectorRequest?: InspectorSelection
+  chat: ReactNode; inspector: (controls: ReactNode) => ReactNode; inspectorRequest?: InspectorSelection
 }) {
   const [collapsed, setCollapsed] = usePreference('studio.sidebarCollapsed', false, raw => raw === 'true')
   const [width, setWidth] = usePreference('studio.sidebarWidth', 240, raw => numericPreference(raw, 240, sidebarBounds))
@@ -128,14 +128,16 @@ export function WorkspaceLayout({ sidebar, navigation, chatHeader, chat, inspect
           }} />}
         <section id="workspace-inspector" className="inspector" role={narrow ? 'tabpanel' : undefined} aria-labelledby={narrow ? 'workspace-inspector-tab' : undefined}
           aria-label={narrow ? undefined : 'Story inspector'} hidden={inspectorHidden} data-collapsed={inspectorBodyHidden}>
-          {!narrow && <div className="pane-header inspector-header">
-            {!inspectorCollapsed && <><strong className="min-w-0 flex-1 truncate">Story Inspector</strong>
-              <IconButton label={inspectorMaximized ? 'Restore Inspector' : 'Maximize Inspector'} aria-pressed={inspectorMaximized}
-                onClick={() => setMode(current => current === 'maximized' ? 'split' : 'maximized')}>{inspectorMaximized ? <Minimize2 /> : <Maximize2 />}</IconButton></>}
-            <IconButton label={inspectorCollapsed ? 'Expand Inspector' : 'Collapse Inspector'} aria-expanded={!inspectorCollapsed} aria-controls="workspace-inspector-content"
-              aria-keyshortcuts="Control+Alt+B Meta+Alt+B" onClick={() => setMode(current => current === 'collapsed' ? 'split' : 'collapsed')}>{inspectorCollapsed ? <PanelRight /> : <PanelRightClose />}</IconButton>
+          {inspectorBodyHidden && <div className="pane-header inspector-header">
+            <IconButton label="Expand Inspector" aria-expanded={false} aria-controls="workspace-inspector-content"
+              aria-keyshortcuts="Control+Alt+B Meta+Alt+B" onClick={() => setMode('split')}><PanelRight /></IconButton>
           </div>}
-          <div id="workspace-inspector-content" className="inspector-pane-content" hidden={inspectorBodyHidden}>{inspector}</div>
+          <div id="workspace-inspector-content" className="inspector-pane-content" hidden={inspectorBodyHidden}>{inspector(!narrow && !inspectorBodyHidden ? <div className="inspector-pane-controls">
+            <IconButton label={inspectorMaximized ? 'Restore Inspector' : 'Maximize Inspector'} aria-pressed={inspectorMaximized}
+              onClick={() => setMode(current => current === 'maximized' ? 'split' : 'maximized')}>{inspectorMaximized ? <Minimize2 /> : <Maximize2 />}</IconButton>
+            <IconButton label="Collapse Inspector" aria-expanded={true} aria-controls="workspace-inspector-content"
+              aria-keyshortcuts="Control+Alt+B Meta+Alt+B" onClick={() => setMode('collapsed')}><PanelRightClose /></IconButton>
+          </div> : null)}</div>
         </section>
       </div>
     </div>
