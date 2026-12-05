@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { validateInspectorSearch, validateThreadSearch, invalidInspectorParameters, threadSwitchSearch, selectionSearch, selectionApproval, shouldReloadThread } from '../src/lib/inspector-navigation'
+import { validateInspectorSearch, validateThreadSearch, invalidInspectorParameters, threadSwitchSearch, selectionSearch, selectionApproval, shouldReloadThread, validateStorySearch } from '../src/lib/inspector-navigation'
 
 const rev = 'a'.repeat(40)
 const route = 'xxh3-128:' + 'b'.repeat(32)
@@ -27,6 +27,8 @@ test('Thread search validates individual parameters without rejecting the Thread
 
 test('Thread switches carry only the tab, and approval navigation retains an exact checkpoint binding', () => {
   assert.deepEqual(threadSwitchSearch(validateInspectorSearch({ tab: 'read', file: 'characters/ada.md', record: 'character.ada', route, rev, scope: 'related' })), { tab: 'read' })
+  assert.deepEqual(validateStorySearch({ tab: 'read', rev, route, file: 'characters/ada.md' }), { tab: 'read' })
+  assert.deepEqual(validateStorySearch({ tab: 'invalid', rev }), {})
   const intent = { tab: 'diff' as const, threadId: 'thread-a', revision: { checkpointId: 'checkpoint', commitSha: 'c'.repeat(40), draftSha: rev } }
   assert.deepEqual(selectionSearch(intent), { tab: 'diff', file: undefined, record: undefined, rev })
   assert.deepEqual(selectionApproval(intent), { threadId: 'thread-a', ...intent.revision })

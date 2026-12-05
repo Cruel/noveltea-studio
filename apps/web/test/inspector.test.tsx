@@ -539,6 +539,23 @@ test('Outline nests native chronological records, keeps concurrent catalog order
   assert.ok(screen.getByRole('button', { name: /Ada/ }))
 })
 
+test('Outline preserves native Event order when Milestones overlap or skip intervening Events', () => {
+  const arc = readerRecord('arc', 'arc', 'Arc')
+  const a = { ...opening, arcs: [arc.id] }
+  const b = { ...decision, arcs: [arc.id] }
+  const c = { ...optionalBeat, arcs: [arc.id] }
+  const d = { ...ending, arcs: [arc.id] }
+  const first = readerRecord('milestone', 'first', 'First milestone', { arcs: [arc.id], chronologyLayer: 0, fulfillment: { any_of: [[a.id, d.id]] } })
+  const second = readerRecord('milestone', 'second', 'Second milestone', { arcs: [arc.id], chronologyLayer: 1, fulfillment: { any_of: [[c.id, d.id]] } })
+  const native = { ...catalog, records: [arc, first, second, a, b, c, d, sharedScene] }
+  render(<Outline catalog={native} highlights={{}} open={() => {}} />)
+  const region = screen.getByRole('region', { name: 'Chronological Progression' })
+  const buttons = Array.from(region.querySelectorAll('button')).map(b => b.textContent)
+  assert.deepEqual(buttons.filter(t => [a, b, c, d].some(e => t === e.title + 'draft')), [a, b, c, d].map(e => e.title + 'draft'))
+  assert.ok(buttons.indexOf(first.title + 'draft') < buttons.indexOf(second.title + 'draft'))
+  assert.ok(screen.getByText('Milestones: First milestone · Second milestone'))
+})
+
 test('Files keeps a breadcrumb and independently collapsible tree and hides YAML until requested', async () => {
   const user = userEvent.setup()
   render(<Explorer files={catalog.files} selected="milestones/one.md" select={() => {}}

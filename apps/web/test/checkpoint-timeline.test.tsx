@@ -26,7 +26,7 @@ test('Checkpoint timeline opens exact revisions, forks and explicitly rewinds a 
     ] } } as unknown as ThreadView
   const calls: unknown[] = []
   try {
-    render(<CheckpointTimeline view={view} openDiff={sha => calls.push(sha)} fork={async (id, title) => { calls.push({ id, title }) }}
+    render(<CheckpointTimeline view={view} openDiff={sha => calls.push(sha)} openRead={sha => calls.push({ read: sha })} fork={async (id, title) => { calls.push({ id, title }) }}
       rewind={async (id, response) => { calls.push({ id, response }) }} />)
     assert.ok(screen.getByText(/parent-thread/))
     assert.equal(screen.getAllByText(/30 tokens/).length, 2)
@@ -43,6 +43,10 @@ test('Checkpoint timeline opens exact revisions, forks and explicitly rewinds a 
     assert.equal(calls.pop(), base.commitSha)
     await user.click(old.getByRole('button', { name: 'Inspect draft diff' }))
     assert.equal(calls.pop(), pause.draftSha)
+    await user.click(latest.getByRole('button', { name: 'Read commit' }))
+    assert.deepEqual(calls.pop(), { read: base.commitSha })
+    await user.click(old.getByRole('button', { name: 'Read draft' }))
+    assert.deepEqual(calls.pop(), { read: pause.draftSha })
     await user.click(old.getByRole('button', { name: 'Fork' }))
     const fork = within(screen.getByRole('dialog', { name: 'Fork Thread' }))
     await user.type(fork.getByLabelText('Thread title'), 'Alternate')

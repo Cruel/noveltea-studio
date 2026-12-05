@@ -8,7 +8,7 @@ import { ThreadChat } from './thread-chat'
 import { Button } from './ui/button'
 import { SettingsOverlay } from './settings-panel'
 import { Inspector, type InspectorSelection } from './story-inspector'
-import { selectionSearch, selectionApproval, threadSwitchSearch, type InspectorNavigation } from '../lib/inspector-navigation'
+import { selectionSearch, selectionApproval, threadSwitchSearch, type InspectorNavigation, type StorySearch } from '../lib/inspector-navigation'
 import type { InspectorRevision, TraceHighlight } from '../lib/story-inspector'
 import { changeCatalogLifecycle, createStory, createThread, getWorkspace, renameThread } from '../lib/studio.functions'
 
@@ -16,7 +16,7 @@ import { resolveWorkspace } from '../lib/workspace-navigation.functions'
 import { NewStoryForm } from './remote-repository-browser'
 import { Input } from './ui/input'
 import { Field, FieldLabel } from './ui/field'
-import { WorkspaceLayout } from './workspace-layout'
+import { WorkspaceLayout, type InspectorLocation } from './workspace-layout'
 import { Dialog, DialogContent, DialogTitle } from './ui/dialog'
 import { DeleteThreadDialog } from './delete-thread-dialog'
 import { Skeleton } from './ui/skeleton'
@@ -25,7 +25,7 @@ import { WorkspaceRail, type RailTarget } from './workspace-rail'
 type Selection = NonNullable<Awaited<ReturnType<typeof resolveWorkspace>>>
 type Action = () => Promise<void | 'navigated'>
 
-export function StudioWorkspace({ selection, navigation, inspectorNavigation }: { selection?: Selection; navigation?: (compact: boolean) => ReactNode; inspectorNavigation?: InspectorNavigation } = {}) {
+export function StudioWorkspace({ selection, navigation, inspectorNavigation, storySearch, inspectorLocation }: { selection?: Selection; navigation?: (compact: boolean) => ReactNode; inspectorNavigation?: InspectorNavigation; storySearch?: StorySearch; inspectorLocation?: InspectorLocation } = {}) {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const router = useRouter()
@@ -48,9 +48,9 @@ export function StudioWorkspace({ selection, navigation, inspectorNavigation }: 
   const thread = selectedThread && { ...selectedThread,
     title: catalogThread?.title ?? selectedThread.title, defaultMode: catalogThread?.defaultMode ?? selectedThread.defaultMode }
   const archived = !!thread?.effectivelyArchived || !!story?.effectivelyArchived
-  const goStory = (storyId: string) => navigate({ to: '/stories/$storyId', params: { storyId } })
-  const threadSearch = threadSwitchSearch(inspectorNavigation?.search)
-  const goThread = (storyId: string, threadId: string) => navigate({ to: '/stories/$storyId/$threadId', params: { storyId, threadId }, search: threadSearch, state: { inspectorApproval: undefined } })
+  const threadSearch = threadSwitchSearch(inspectorNavigation?.search ?? storySearch)
+  const goStory = (storyId: string) => navigate({ to: '/stories/$storyId', params: { storyId }, search: {}, state: { inspectorApproval: undefined, inspectorView: undefined } })
+  const goThread = (storyId: string, threadId: string) => navigate({ to: '/stories/$storyId/$threadId', params: { storyId, threadId }, search: threadSearch, state: { inspectorApproval: undefined, inspectorView: undefined } })
   const openInspector = (intent: InspectorSelection) => {
     if (intent.threadId !== thread?.id) return
     const approval = selectionApproval(intent)
@@ -129,7 +129,7 @@ export function StudioWorkspace({ selection, navigation, inspectorNavigation }: 
   }
 
   return <main className="workspace flex flex-1 min-h-0 overflow-hidden flex-col">
-    <WorkspaceLayout navigation={navigation} inspectorRequest={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} sidebar={close => <WorkspaceRail catalog={data} storyId={story?.id} threadId={thread?.id} inspectorNavigation={inspectorNavigation} busy={busy} close={close}
+    <WorkspaceLayout navigation={navigation} inspectorLocation={inspectorLocation} inspectorRequest={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} sidebar={close => <WorkspaceRail catalog={data} storyId={story?.id} threadId={thread?.id} inspectorNavigation={inspectorNavigation ?? (storySearch ? { search: storySearch } : undefined)} busy={busy} close={close}
           onNewStory={() => { close(); openForm('story') }}
           onAction={(action, target, trigger) => {
             if (action === 'new-thread' || action === 'rename') { close(); openForm(action === 'rename' ? 'rename' : 'thread', target, trigger) }

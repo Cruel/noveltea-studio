@@ -47,8 +47,14 @@ export function validateThreadSearch(raw: Record<string, unknown>): { [K in keyo
   }
 }
 
-export function threadSwitchSearch(search?: InspectorSearch): InspectorSearch {
+export type StorySearch = Pick<InspectorSearch, 'tab'>
+
+export function threadSwitchSearch(search?: InspectorSearch): StorySearch {
   return search?.tab && search.tab !== 'outline' ? { tab: search.tab } : {}
+}
+
+export function validateStorySearch(raw: Record<string, unknown>): StorySearch {
+  return threadSwitchSearch(validateInspectorSearch(raw))
 }
 
 export function inspectorTab(search: InspectorSearch): InspectorTab {
@@ -92,5 +98,6 @@ export type InspectorNavigation = {
 declare module '@tanstack/react-router' {
   interface HistoryState {
     inspectorApproval?: InspectorApproval
+    inspectorView?: boolean
   }
 }

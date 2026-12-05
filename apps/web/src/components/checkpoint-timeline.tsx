@@ -14,10 +14,11 @@ type Props = {
   readOnly?: boolean
   view: ThreadView
   openDiff: (sha: string) => void
+  openRead: (sha: string) => void
   fork: (id: string, title: string) => Promise<void>
   rewind: (id: string, response: ResumeResponse) => Promise<void>
 }
-export function CheckpointTimeline({ view, openDiff, fork, rewind, readOnly = false }: Props) {
+export function CheckpointTimeline({ view, openDiff, openRead, fork, rewind, readOnly = false }: Props) {
   const [selection, select] = useState<{ kind: 'fork' | 'rewind'; checkpoint: VerifiedCheckpoint }>()
   const [title, setTitle] = useState('')
   const [pending, setPending] = useState(false)
@@ -61,6 +62,8 @@ export function CheckpointTimeline({ view, openDiff, fork, rewind, readOnly = fa
         <div className="flex items-center gap-0.5 flex-wrap flex-wrap">
           {verified && <Button size="xs" variant="ghost" onClick={() => openDiff(verified.commitSha)}>Inspect commit diff</Button>}
           {checkpoint.draftSha && <Button size="xs" variant="ghost" onClick={() => openDiff(checkpoint.draftSha!)}>Inspect draft diff</Button>}
+          {verified && <Button size="xs" variant="ghost" onClick={() => openRead(verified.commitSha)}>Read commit</Button>}
+          {checkpoint.draftSha && <Button size="xs" variant="ghost" onClick={() => openRead(checkpoint.draftSha!)}>Read draft</Button>}
           {!readOnly && verified && <Button size="xs" variant="secondary" disabled={pending} onClick={() => choose('fork', verified)}>Fork</Button>}
           {!readOnly && verified && !current && authorPause && <Button size="xs" variant="secondary" disabled={active || pending} onClick={() => choose('rewind', verified)}>Rewind</Button>}
         </div>

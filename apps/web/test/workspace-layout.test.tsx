@@ -134,6 +134,40 @@ test('explicit Inspector navigation reveals a collapsed desktop pane without cha
   assert.ok(screen.getByRole('button', { name: 'Expand Inspector' }))
 })
 
+test('URL Inspector history reveals the pane once, preserving mobile Chat state and desktop collapse controls', async () => {
+  const user = userEvent.setup()
+  const view = (key: string, explicit: boolean, pathname = '/thread', requested = false) =>
+    <TooltipProvider><WorkspaceLayout sidebar={() => null} chat={<Chat />} inspector={controls => <>{controls}<p>Story Inspector contents</p></>}
+      inspectorLocation={{ key, pathname, explicit, requested }} /></TooltipProvider>
+  mobile = true
+  const initial = render(view('/thread?tab=read', true))
+  assert.ok(screen.getByRole('tabpanel', { name: 'Inspector' }))
+  await user.click(screen.getByRole('tab', { name: 'Chat' }))
+  await user.type(screen.getByRole('textbox', { name: 'Author prompt' }), 'My draft')
+  initial.rerender(view('/thread?tab=read', true))
+  assert.ok(screen.getByRole('tabpanel', { name: 'Chat' }))
+  initial.rerender(view('/other?tab=read', true, '/other'))
+  assert.ok(screen.getByRole('tabpanel', { name: 'Chat' }))
+  initial.rerender(view('/thread?tab=files', true, '/thread', true))
+  assert.ok(screen.getByRole('tabpanel', { name: 'Inspector' }))
+  await user.click(screen.getByRole('tab', { name: 'Chat' }))
+  initial.rerender(view('/thread', false))
+  assert.ok(screen.getByRole('tabpanel', { name: 'Inspector' }))
+  await user.click(screen.getByRole('tab', { name: 'Chat' }))
+  assert.equal((screen.getByRole('textbox', { name: 'Author prompt' }) as HTMLTextAreaElement).value, 'My draft')
+  initial.unmount()
+
+  mobile = false
+  localStorage.setItem('studio.inspectorMode', 'collapsed')
+  const desktop = render(view('/thread?tab=read', true))
+  assert.ok(screen.getByRole('button', { name: 'Collapse Inspector' }))
+  await user.click(screen.getByRole('button', { name: 'Collapse Inspector' }))
+  desktop.rerender(view('/thread?tab=read', true))
+  assert.ok(screen.getByRole('button', { name: 'Expand Inspector' }))
+  desktop.rerender(view('/thread?tab=files', true))
+  assert.ok(screen.getByRole('button', { name: 'Collapse Inspector' }))
+})
+
 test('appearance selection persists and early script restores theme; system tracks changes', async () => {
   const user = userEvent.setup()
   render(<><AppearanceSync /><AppearanceSettings /></>)

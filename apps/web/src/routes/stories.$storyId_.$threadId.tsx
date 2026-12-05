@@ -44,9 +44,12 @@ export const Route = createFileRoute('/stories/$storyId_/$threadId')({
     const navigate = Route.useNavigate()
     const location = useLocation()
     const approval = location.state.inspectorApproval
-    return <StudioShell user={identity} authMode={authMode} workspace>{navigation => <StudioWorkspace selection={selected} navigation={navigation} inspectorNavigation={{
+    return <StudioShell user={identity} authMode={authMode} workspace>{navigation => <StudioWorkspace selection={selected} navigation={navigation} inspectorLocation={{
+      key: location.href, pathname: location.pathname, explicit: Boolean(location.searchStr || location.state.inspectorView),
+      requested: location.state.inspectorView,
+    }} inspectorNavigation={{
       search, invalid: invalidInspectorParameters(rawSearch), approval,
-      push: (next, binding) => { void navigate({ search: next, state: { inspectorApproval: binding }, replace: false, resetScroll: false }) },
+      push: (next, binding) => { void navigate({ search: next, state: { inspectorApproval: binding, inspectorView: true }, replace: false, resetScroll: false }) },
     }} />}</StudioShell>
   },
 })

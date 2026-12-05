@@ -60,11 +60,9 @@ export function Outline({ catalog, highlights, open, traceHighlight, onFocusGrap
   const milestonesByArc = byLink(bound, r => r.arcs)
   const eventsByArc = byLink(events, r => r.arcs)
   const contentByEvent = byLink(content, r => r.events)
-  const eventOrder = new Map(events.map((r, index) => [r.id, index]))
-  const eventById = new Map(events.map(r => [r.id, r]))
   const shown = new Set<string>()
   // Iterate native catalog order, never metadata link order or title order.
-  const row = (r: StoryRecord, children?: React.ReactNode) => {
+  const row = (r: StoryRecord, children?: React.ReactNode, milestoneLinks?: StoryRecord[]) => {
     shown.add(r.id)
     const highlight = highlights[r.id]
     const traced = traceHighlight && (traceHighlight.paths.includes(r.path) || traceHighlight.milestoneId === r.id)
@@ -79,22 +77,54 @@ export function Outline({ catalog, highlights, open, traceHighlight, onFocusGrap
         {typeof r.chronologyLayer === 'number' && <span className="text-muted-foreground text-[12px] shrink-0" title={'Chronology layer ' + r.chronologyLayer}>L{r.chronologyLayer}</span>}
         {onFocusGraph && <Button size="icon-sm" variant="ghost" aria-label={'Focus in Graph: ' + r.title} title="Focus in Graph" onClick={() => onFocusGraph(r.id)}><Network /></Button>}
       </div>
+      {!!milestoneLinks?.length && <p className="pl-[5px] text-muted-foreground text-[12px] wrap-anywhere">Milestones: {milestoneLinks.map(m => m.title).join(' · ')}</p>}
       {children && <ul className="ml-2.5 pl-1.5 border-l border-border empty:hidden">{children}</ul>}
     </li>
   }
-  const eventRow = (event: StoryRecord) => row(event, (contentByEvent.get(event.id) ?? []).map(c => row(c)))
-  const milestoneRow = (milestone: StoryRecord) => {
-    const ids = [...new Set(milestone.fulfillment?.any_of.flat() ?? [])]
-      .filter(id => eventById.has(id)).sort((a, b) => eventOrder.get(a)! - eventOrder.get(b)!)
-    return row(milestone, ids.map(id => eventRow(eventById.get(id)!)))
+  const eventRow = (event: StoryRecord, milestoneLinks?: StoryRecord[]) =>
+    row(event, (contentByEvent.get(event.id) ?? []).map(c => row(c)), milestoneLinks)
+  // The native Event sequence is the spine. Nest a Milestone's Events only
+  // when they form an exclusive contiguous run; otherwise keep them in
+  // sequence and show their explicit Milestone links. No causal inference.
+  const progressionRows = (members: StoryRecord[], ownEvents: StoryRecord[]) => {
+    const links = byLink(members, m => m.fulfillment?.any_of.flat())
+    const ownIds = new Set(ownEvents.map(e => e.id))
+    const sequence = events.filter(e => ownIds.has(e.id) || links.has(e.id))
+    const positions = new Map(sequence.map((e, i) => [e.id, i]))
+    const anchors = members.map(m => {
+      const indices = [...new Set(m.fulfillment?.any_of.flat() ?? [])]
+        .flatMap(id => positions.has(id) ? [positions.get(id)!] : []).sort((a, b) => a - b)
+      return { milestone: m, indices, start: indices[0] ?? sequence.length }
+    })
+    // Concurrent/overlapping Milestones can have different native tie-breaks
+    // from Events. Keep their headers in native Milestone order as well.
+    for (let i = anchors.length - 2; i >= 0; i--)
+      anchors[i]!.start = Math.min(anchors[i]!.start, anchors[i + 1]!.start)
+    const at = new Map<number, typeof anchors>()
+    for (const anchor of anchors) {
+      const list = at.get(anchor.start) ?? []
+      list.push(anchor)
+      at.set(anchor.start, list)
+    }
+    const rows: React.ReactNode[] = []
+    for (let i = 0; i <= sequence.length; i++) {
+      const headings = at.get(i) ?? []
+      const single = headings.length === 1 ? headings[0] : undefined
+      const run = single?.indices ?? []
+      if (single && run.length && run.every((index, offset) =>
+        index === i + offset && links.get(sequence[index]!.id)?.length === 1 && (!offset || !at.has(index)))) {
+        rows.push(row(single.milestone, run.map(index => eventRow(sequence[index]!))))
+        i += run.length - 1
+        continue
+      }
+      rows.push(...headings.map(({ milestone }) => row(milestone)))
+      const event = sequence[i]
+      if (event) rows.push(eventRow(event, links.get(event.id)))
+    }
+    return rows
   }
-  const arcRows = arcs.map(arc => {
-    const members = milestonesByArc.get(arc.id) ?? []
-    const linkedEvents = new Set(members.flatMap(m => m.fulfillment?.any_of.flat() ?? []))
-    return row(arc, [...members.map(milestoneRow), ...(eventsByArc.get(arc.id) ?? []).filter(e => !linkedEvents.has(e.id)).map(eventRow)])
-  })
-  const otherBound = bound.filter(m => !shown.has(m.id)).map(milestoneRow)
-  const otherEvents = events.filter(e => !shown.has(e.id)).map(eventRow)
+  const arcRows = arcs.map(arc => row(arc, progressionRows(milestonesByArc.get(arc.id) ?? [], eventsByArc.get(arc.id) ?? [])))
+  const otherProgression = progressionRows(bound.filter(m => !shown.has(m.id)), events.filter(e => !shown.has(e.id)))
   const otherContent = content.filter(c => !shown.has(c.id)).map(c => row(c))
   const referenceTypes = [...new Set([...Object.keys(groups), ...records.map(r => r.type)])]
     .filter(type => !['arc', 'milestone', 'event', 'authored-content'].includes(type))
@@ -110,7 +140,7 @@ export function Outline({ catalog, highlights, open, traceHighlight, onFocusGrap
     </details>
     <section aria-label="Chronological Progression">
       <h3>Chronological Progression</h3>
-      <ul>{arcRows}{otherBound}{otherEvents}</ul>
+      <ul>{arcRows}{otherProgression}</ul>
       {!arcs.length && !bound.length && !events.length && <p className="p-1.5 text-muted-foreground text-[12px]">No native chronological progression yet.</p>}
     </section>
     {planned.length > 0 && <section aria-label="Unbound / Planned"><h3>Unbound / Planned</h3><ul>{planned.map(r => row(r))}</ul></section>}
@@ -275,10 +305,12 @@ function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readO
   const [approvalStatus, setApprovalStatus] = useState<ThreadView | null>()
   const openTab = (next: InspectorTab) => {
     if (next === tab) return
-    // Files and Graph can carry the same record and immutable revision into
-    // one another. Other tabs start a new view; Back restores the previous one.
+    // Preserve immutable revision pins when moving between revision-aware
+    // views, but never carry a checkpoint approval binding into another tab.
     const carryRecord = (tab === 'graph' || tab === 'explorer') && (next === 'graph' || next === 'explorer')
-    push({ tab: searchTab(next), ...(carryRecord ? { record: search.record, rev: search.rev } : {}) })
+    const revisionTabs: InspectorTab[] = ['read', 'diff', 'graph', 'explorer']
+    const carryRevision = revisionTabs.includes(tab) && revisionTabs.includes(next)
+    push({ tab: searchTab(next), ...(carryRecord ? { record: search.record } : {}), ...(carryRevision ? { rev: search.rev } : {}) })
   }
   const openFile = (path: string, recordId?: string, rev?: string) => push({ tab: 'files', file: path, record: recordId, rev })
   const openGraph = (recordId: string) => push({ tab: 'graph', record: recordId })
@@ -436,7 +468,7 @@ function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readO
     {!!navigation.invalid.length && <Alert variant="destructive">Invalid Inspector parameters: {navigation.invalid.join(', ')}. Showing the available Story view.</Alert>}
     {error && <p className="text-destructive p-3 wrap-anywhere" role="alert">{tab === 'diff' && diff.error && revision && !approval ? 'This Story diff or revision is unavailable.' : error instanceof Error ? error.message : 'Unable to load Story information.'}</p>}
     {tab === 'timeline' ? timeline.data ? <CheckpointTimeline view={timeline.data} readOnly={readOnly}
-      openDiff={openDiff}
+      openDiff={openDiff} openRead={rev => push({ tab: 'read', rev })}
       fork={async (checkpointId, title) => {
         const result = await postFork(threadId, checkpointId, title)
         if (onForked) await onForked(result.threadId)

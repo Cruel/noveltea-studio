@@ -46,10 +46,11 @@ function SplitHandle({ label, controls, value, bounds, setValue, pointerValue }:
 }
 type InspectorMode = 'split' | 'collapsed' | 'maximized'
 type Navigation = (compact: boolean) => ReactNode
+export type InspectorLocation = { key: string; pathname: string; explicit: boolean; requested?: boolean }
 
-export function WorkspaceLayout({ sidebar, navigation, chatHeader, chat, inspector, inspectorRequest }: {
+export function WorkspaceLayout({ sidebar, navigation, chatHeader, chat, inspector, inspectorRequest, inspectorLocation }: {
   sidebar: (close: () => void) => ReactNode; navigation?: Navigation; chatHeader?: ReactNode
-  chat: ReactNode; inspector: (controls: ReactNode) => ReactNode; inspectorRequest?: InspectorSelection
+  chat: ReactNode; inspector: (controls: ReactNode) => ReactNode; inspectorRequest?: InspectorSelection; inspectorLocation?: InspectorLocation
 }) {
   const [collapsed, setCollapsed] = usePreference('studio.sidebarCollapsed', false, raw => raw === 'true')
   const [width, setWidth] = usePreference('studio.sidebarWidth', 240, raw => numericPreference(raw, 240, sidebarBounds))
@@ -62,7 +63,28 @@ export function WorkspaceLayout({ sidebar, navigation, chatHeader, chat, inspect
   const split = useRef<HTMLDivElement>(null)
   const inspectorCollapsed = mode === 'collapsed'
   const inspectorMaximized = mode === 'maximized'
-  // Explicit navigation from Chat must reveal the requested Inspector view.
+  // Reveal a deep link or an Inspector history transition once per location,
+  // not on every render. Manual pane switching remains a layout preference.
+  const previousLocation = useRef<InspectorLocation | undefined>(undefined)
+  const locationKey = inspectorLocation?.key
+  const locationPath = inspectorLocation?.pathname
+  const explicitLocation = inspectorLocation?.explicit
+  const requestedLocation = inspectorLocation?.requested
+  useEffect(() => {
+    const previous = previousLocation.current
+    previousLocation.current = locationKey && locationPath
+      ? { key: locationKey, pathname: locationPath, explicit: Boolean(explicitLocation) } : undefined
+    // Initial entry/reload honors the URL. An Inspector history entry also
+    // reveals its pane, including when returning from another Thread. A
+    // normal cross-Thread rail click instead retains the author's pane.
+    const reveal = requestedLocation || (!previous && explicitLocation) ||
+      (previous && previous.pathname === locationPath && previous.key !== locationKey)
+    if (locationKey && reveal) {
+      setTab('inspector')
+      if (!window.matchMedia(narrowQuery).matches) setMode(current => current === 'collapsed' ? 'split' : current)
+    }
+  }, [locationKey, locationPath, explicitLocation, requestedLocation, setMode])
+  // Explicit navigation from Chat must also reveal the same URL twice.
   useEffect(() => {
     if (inspectorRequest) {
       setTab('inspector')

@@ -12,6 +12,8 @@ import { IconButton } from './ui/icon-button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './ui/dropdown-menu'
 import { usePreference } from './workspace-layout'
 
+type RailNavigation = Pick<InspectorNavigation, 'search' | 'approval'>
+
 type Catalog = Awaited<ReturnType<typeof getWorkspace>>
 type Story = Catalog['stories'][number]
 type Thread = Catalog['threads'][number]
@@ -60,15 +62,15 @@ function RowMenu({ target, actions, busy, onAction, description }: {
   </DropdownMenu>
 }
 
-function StoryRow({ story, selected, busy, close, status, onAction }: {
-  story: Story; selected: boolean; busy: boolean; close: () => void; status?: StoryStatus; onAction: OnAction
+function StoryRow({ story, selected, busy, close, status, onAction, inspectorNavigation }: {
+  story: Story; selected: boolean; busy: boolean; close: () => void; status?: StoryStatus; onAction: OnAction; inspectorNavigation?: RailNavigation
 }) {
   const trigger = useRef<HTMLButtonElement>(null)
   const source = story.sourceKind === 'managed' ? 'Studio-managed repository' : story.sourceKind === 'local' ? 'Connected local repository'
     : 'Connected ' + (story.sourceKind === 'github' ? 'GitHub' : 'GitLab') + ' repository'
   const actions: ('archive' | 'restore' | 'delete')[] = story.archivedAt ? ['restore', 'delete'] : ['archive', 'delete']
   return <div className="rail-row group/row flex flex-1 items-center min-w-0 rounded-[5px] pr-0.5 hover:bg-[var(--sidebar-selection)] focus-within:bg-[var(--sidebar-selection)] has-[:is([aria-current=true],[aria-current=page])]:bg-[var(--sidebar-selection)]">
-    <Link to="/stories/$storyId" params={{ storyId: story.id }} preload={false} className="rail-row-link flex flex-1 min-w-0 items-center gap-[5px] px-[5px] py-1 text-[length:var(--chrome-size)] min-h-[var(--row-height)] leading-tight rounded [&>svg]:shrink-0 [&:is([aria-current=true],[aria-current=page])]:text-primary focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-2 no-underline"
+    <Link to="/stories/$storyId" params={{ storyId: story.id }} search={threadSwitchSearch(inspectorNavigation?.search)} preload={false} className="rail-row-link flex flex-1 min-w-0 items-center gap-[5px] px-[5px] py-1 text-[length:var(--chrome-size)] min-h-[var(--row-height)] leading-tight rounded [&>svg]:shrink-0 [&:is([aria-current=true],[aria-current=page])]:text-primary focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-2 no-underline"
       aria-label={story.title} aria-description={[source, story.effectivelyArchived && 'Archived', status && storyActivityLabel(status)].filter(Boolean).join(' · ')}
       aria-current={selected ? 'true' : undefined} aria-disabled={busy || undefined} onClick={event => { if (busy) event.preventDefault(); else close() }}>
       <span className="shrink-0" title={source} aria-hidden="true">{story.sourceKind === 'github' || story.sourceKind === 'gitlab' ? <GitProviderIcon provider={story.sourceKind} /> : story.sourceKind === 'local' ? <FolderGit2 size={15} /> : <Folder size={15} />}</span>
@@ -81,12 +83,12 @@ function StoryRow({ story, selected, busy, close, status, onAction }: {
 }
 
 function ThreadRow({ thread, story, active, selected, status, busy, close, onAction, inspectorNavigation }: {
-  thread: Thread; story: Story; active: boolean; selected: boolean; inspectorNavigation?: InspectorNavigation; status?: ActivityStatus; busy: boolean; close: () => void; onAction: OnAction
+  thread: Thread; story: Story; active: boolean; selected: boolean; inspectorNavigation?: RailNavigation; status?: ActivityStatus; busy: boolean; close: () => void; onAction: OnAction
 }) {
   const actions: ('rename' | 'archive' | 'restore' | 'delete')[] = active ? ['rename', 'archive', 'delete'] :
     thread.archivedAt ? ['restore', 'delete'] : ['archive', 'delete']
   return <div className="rail-row group/row flex flex-1 items-center min-w-0 rounded-[5px] pr-0.5 hover:bg-[var(--sidebar-selection)] focus-within:bg-[var(--sidebar-selection)] has-[:is([aria-current=true],[aria-current=page])]:bg-[var(--sidebar-selection)]">
-    <Link to="/stories/$storyId/$threadId" params={{ storyId: thread.storyId, threadId: thread.id }} search={selected ? inspectorNavigation?.search ?? {} : threadSwitchSearch(inspectorNavigation?.search)} state={{ inspectorApproval: selected ? inspectorNavigation?.approval : undefined }} preload={false} className="rail-row-link flex flex-1 min-w-0 items-center gap-[5px] px-[5px] py-1 text-[length:var(--chrome-size)] min-h-[var(--row-height)] leading-tight rounded [&>svg]:shrink-0 [&:is([aria-current=true],[aria-current=page])]:text-primary focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-2 no-underline"
+    <Link to="/stories/$storyId/$threadId" params={{ storyId: thread.storyId, threadId: thread.id }} search={selected ? inspectorNavigation?.search ?? {} : threadSwitchSearch(inspectorNavigation?.search)} state={{ inspectorApproval: selected ? inspectorNavigation?.approval : undefined, inspectorView: undefined }} preload={false} className="rail-row-link flex flex-1 min-w-0 items-center gap-[5px] px-[5px] py-1 text-[length:var(--chrome-size)] min-h-[var(--row-height)] leading-tight rounded [&>svg]:shrink-0 [&:is([aria-current=true],[aria-current=page])]:text-primary focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-2 no-underline"
       aria-label={thread.title} aria-description={[story.title, thread.parentThreadId && 'Forked Thread', status && activityLabels[status],
         !active && (thread.archivedAt ? 'Independently archived' : 'Archived by parent')].filter(Boolean).join(' · ')}
       aria-current={selected ? 'true' : undefined} aria-disabled={busy || undefined} onClick={event => { if (busy) event.preventDefault(); else close() }}>
@@ -101,7 +103,7 @@ function ThreadRow({ thread, story, active, selected, status, busy, close, onAct
 }
 
 function ArchivedStory({ story, threads, storyId, threadId, busy, close, onAction, inspectorNavigation }: {
-  story: Story; threads: Thread[]; inspectorNavigation?: InspectorNavigation; storyId?: string; threadId?: string; busy: boolean; close: () => void; onAction: OnAction
+  story: Story; threads: Thread[]; inspectorNavigation?: RailNavigation; storyId?: string; threadId?: string; busy: boolean; close: () => void; onAction: OnAction
 }) {
   const [expanded, setExpanded] = useState(true)
   const id = useId()
@@ -110,7 +112,7 @@ function ArchivedStory({ story, threads, storyId, threadId, busy, close, onActio
       {threads.length > 0 && <button type="button" className="py-[5px] pl-[3px] shrink-0 text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-2" aria-label={'Archived Threads for ' + story.title} aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(value => !value)}>
         {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
       </button>}
-      {story.effectivelyArchived ? <StoryRow story={story} selected={story.id === storyId && !threadId} busy={busy} close={close} onAction={onAction} /> :
+      {story.effectivelyArchived ? <StoryRow inspectorNavigation={inspectorNavigation} story={story} selected={story.id === storyId && !threadId} busy={busy} close={close} onAction={onAction} /> :
         <span className="rail-row-link flex flex-1 min-w-0 items-center gap-[5px] px-[5px] py-1 text-[length:var(--chrome-size)] min-h-[var(--row-height)] leading-tight rounded [&>svg]:shrink-0 [&:is([aria-current=true],[aria-current=page])]:text-primary focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-2"><span className="truncate" title={story.title}>{story.title}</span></span>}
     </div>
     {story.repositoryArchivedAt && <Link className="text-muted-foreground text-[11px] leading-[1.35] block px-2 underline" to="/repos/$repositoryId" params={{ repositoryId: story.repositoryId }} onClick={close}>Manage archived Repository</Link>}
@@ -121,7 +123,7 @@ function ArchivedStory({ story, threads, storyId, threadId, busy, close, onActio
 }
 
 export function WorkspaceRail({ catalog, storyId, threadId, busy, close, onNewStory, onAction, inspectorNavigation }: {
-  catalog?: Catalog; inspectorNavigation?: InspectorNavigation; storyId?: string; threadId?: string; busy: boolean; close: () => void; onNewStory: () => void; onAction: OnAction
+  catalog?: Catalog; inspectorNavigation?: RailNavigation; storyId?: string; threadId?: string; busy: boolean; close: () => void; onNewStory: () => void; onAction: OnAction
 }) {
   const activity = useOwnerActivity()
   const [activeExpanded, setActiveExpanded] = usePreference('studio.railActiveExpanded', true, raw => raw !== 'false')
@@ -153,7 +155,7 @@ export function WorkspaceRail({ catalog, storyId, threadId, busy, close, onNewSt
       {catalog && !active.length && <p className="text-muted-foreground text-xs px-2 py-1">No active Threads.</p>}
     </RailSection>
     <RailSection title="Stories" expanded={storiesExpanded} toggle={() => setStoriesExpanded(value => !value)} action={<IconButton label="New Story" size="icon-xs" disabled={busy} onClick={onNewStory}><Plus /></IconButton>}>
-      {catalog?.stories.map(story => <StoryRow key={story.id} story={story} selected={story.id === storyId} status={statuses.get(story.id)} busy={busy} close={close} onAction={onAction} />)}
+      {catalog?.stories.map(story => <StoryRow inspectorNavigation={inspectorNavigation} key={story.id} story={story} selected={story.id === storyId} status={statuses.get(story.id)} busy={busy} close={close} onAction={onAction} />)}
       {catalog && !catalog.stories.length && <p className="text-muted-foreground text-xs px-2 py-1">Create or connect a Story to begin.</p>}
     </RailSection>
     <RailSection title="Archived" expanded={archiveExpanded} toggle={() => setArchiveExpanded(value => !value)}>
