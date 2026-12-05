@@ -1,6 +1,7 @@
 import { useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { Link } from '@tanstack/react-router'
 import { Archive, ArchiveRestore, ChevronDown, ChevronRight, Folder, FolderGit2, GitBranch, GitFork, MoreHorizontal, Pencil, Plus, Trash2 } from 'lucide-react'
+import { threadSwitchSearch, type InspectorNavigation } from '../lib/inspector-navigation'
 import type { getWorkspace } from '../lib/studio.functions'
 import { storyActivity, type ActivityStatus } from '../lib/thread-activity'
 import { useOwnerActivity } from './owner-activity'
@@ -79,13 +80,13 @@ function StoryRow({ story, selected, busy, close, status, onAction }: {
   </div>
 }
 
-function ThreadRow({ thread, story, active, selected, status, busy, close, onAction }: {
-  thread: Thread; story: Story; active: boolean; selected: boolean; status?: ActivityStatus; busy: boolean; close: () => void; onAction: OnAction
+function ThreadRow({ thread, story, active, selected, status, busy, close, onAction, inspectorNavigation }: {
+  thread: Thread; story: Story; active: boolean; selected: boolean; inspectorNavigation?: InspectorNavigation; status?: ActivityStatus; busy: boolean; close: () => void; onAction: OnAction
 }) {
   const actions: ('rename' | 'archive' | 'restore' | 'delete')[] = active ? ['rename', 'archive', 'delete'] :
     thread.archivedAt ? ['restore', 'delete'] : ['archive', 'delete']
   return <div className="rail-row">
-    <Link to="/stories/$storyId/$threadId" params={{ storyId: thread.storyId, threadId: thread.id }} preload={false} className="rail-row-link no-underline"
+    <Link to="/stories/$storyId/$threadId" params={{ storyId: thread.storyId, threadId: thread.id }} search={selected ? inspectorNavigation?.search ?? {} : threadSwitchSearch(inspectorNavigation?.search)} state={{ inspectorApproval: selected ? inspectorNavigation?.approval : undefined }} preload={false} className="rail-row-link no-underline"
       aria-label={thread.title} aria-description={[story.title, thread.parentThreadId && 'Forked Thread', status && activityLabels[status],
         !active && (thread.archivedAt ? 'Independently archived' : 'Archived by parent')].filter(Boolean).join(' · ')}
       aria-current={selected ? 'true' : undefined} aria-disabled={busy || undefined} onClick={event => { if (busy) event.preventDefault(); else close() }}>
@@ -99,8 +100,8 @@ function ThreadRow({ thread, story, active, selected, status, busy, close, onAct
   </div>
 }
 
-function ArchivedStory({ story, threads, storyId, threadId, busy, close, onAction }: {
-  story: Story; threads: Thread[]; storyId?: string; threadId?: string; busy: boolean; close: () => void; onAction: OnAction
+function ArchivedStory({ story, threads, storyId, threadId, busy, close, onAction, inspectorNavigation }: {
+  story: Story; threads: Thread[]; inspectorNavigation?: InspectorNavigation; storyId?: string; threadId?: string; busy: boolean; close: () => void; onAction: OnAction
 }) {
   const [expanded, setExpanded] = useState(true)
   const id = useId()
@@ -114,13 +115,13 @@ function ArchivedStory({ story, threads, storyId, threadId, busy, close, onActio
     </div>
     {story.repositoryArchivedAt && <Link className="rail-story-context block px-2 underline" to="/repos/$repositoryId" params={{ repositoryId: story.repositoryId }} onClick={close}>Manage archived Repository</Link>}
     {threads.length > 0 && <div id={id} hidden={!expanded} className="rail-archive-children">
-      {expanded && threads.map(thread => <ThreadRow key={thread.id} thread={thread} story={story} active={false} selected={thread.id === threadId} busy={busy} close={close} onAction={onAction} />)}
+      {expanded && threads.map(thread => <ThreadRow inspectorNavigation={inspectorNavigation} key={thread.id} thread={thread} story={story} active={false} selected={thread.id === threadId} busy={busy} close={close} onAction={onAction} />)}
     </div>}
   </div>
 }
 
-export function WorkspaceRail({ catalog, storyId, threadId, busy, close, onNewStory, onAction }: {
-  catalog?: Catalog; storyId?: string; threadId?: string; busy: boolean; close: () => void; onNewStory: () => void; onAction: OnAction
+export function WorkspaceRail({ catalog, storyId, threadId, busy, close, onNewStory, onAction, inspectorNavigation }: {
+  catalog?: Catalog; inspectorNavigation?: InspectorNavigation; storyId?: string; threadId?: string; busy: boolean; close: () => void; onNewStory: () => void; onAction: OnAction
 }) {
   const activity = useOwnerActivity()
   const [activeExpanded, setActiveExpanded] = usePreference('studio.railActiveExpanded', true, raw => raw !== 'false')
@@ -148,7 +149,7 @@ export function WorkspaceRail({ catalog, storyId, threadId, busy, close, onNewSt
   return <>
     {activity.connection === 'reconnecting' && <p role="status" className="px-2 text-xs text-muted-foreground">Reconnecting activity…</p>}
     <RailSection title="Active Threads" expanded={activeExpanded} toggle={() => setActiveExpanded(value => !value)}>
-      {active.map(({ thread, story, status }) => <ThreadRow key={thread.id} thread={thread} story={story} active selected={thread.id === threadId} status={status} busy={busy} close={close} onAction={onAction} />)}
+      {active.map(({ thread, story, status }) => <ThreadRow inspectorNavigation={inspectorNavigation} key={thread.id} thread={thread} story={story} active selected={thread.id === threadId} status={status} busy={busy} close={close} onAction={onAction} />)}
       {catalog && !active.length && <p className="rail-empty">No active Threads.</p>}
     </RailSection>
     <RailSection title="Stories" expanded={storiesExpanded} toggle={() => setStoriesExpanded(value => !value)} action={<IconButton label="New Story" size="icon-xs" disabled={busy} onClick={onNewStory}><Plus /></IconButton>}>
@@ -156,7 +157,7 @@ export function WorkspaceRail({ catalog, storyId, threadId, busy, close, onNewSt
       {catalog && !catalog.stories.length && <p className="rail-empty">Create or connect a Story to begin.</p>}
     </RailSection>
     <RailSection title="Archived" expanded={archiveExpanded} toggle={() => setArchiveExpanded(value => !value)}>
-      {archived.map(group => <ArchivedStory key={group.story.id} {...group} storyId={storyId} threadId={threadId} busy={busy} close={close} onAction={onAction} />)}
+      {archived.map(group => <ArchivedStory inspectorNavigation={inspectorNavigation} key={group.story.id} {...group} storyId={storyId} threadId={threadId} busy={busy} close={close} onAction={onAction} />)}
       {catalog && !archived.length && <p className="rail-empty">Nothing archived.</p>}
     </RailSection>
   </>

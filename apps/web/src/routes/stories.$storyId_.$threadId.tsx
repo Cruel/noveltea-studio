@@ -1,16 +1,19 @@
-import { createFileRoute, notFound, redirect } from '@tanstack/react-router'
+import { createFileRoute, notFound, redirect, useLocation, stripSearchParams } from '@tanstack/react-router'
 import { z } from 'zod'
 import { getAuthStatus } from '../lib/auth.functions'
 import { enterThread, resolveWorkspace } from '../lib/workspace-navigation.functions'
 import { StudioShell } from '../components/studio-shell'
 import { StudioWorkspace } from '../components/studio-workspace'
+import { validateInspectorSearch, validateThreadSearch, invalidInspectorParameters, shouldReloadThread } from '../lib/inspector-navigation'
 import { workspaceQuery } from '../lib/workspace-query'
 
 export const Route = createFileRoute('/stories/$storyId_/$threadId')({
   // Navigation writes must never be donated by a hover preload or background
   // stale reload. Read and authorize again at the actual route boundary.
   preload: false,
-  shouldReload: true,
+  validateSearch: validateThreadSearch,
+  search: { middlewares: [stripSearchParams({ tab: 'outline' })] },
+  shouldReload: shouldReloadThread,
   beforeLoad: async ({ location }) => {
     const status = await getAuthStatus()
     if (!status.user) throw redirect({ to: '/login', search: { returnTo: location.pathname } })
@@ -36,6 +39,14 @@ export const Route = createFileRoute('/stories/$storyId_/$threadId')({
   component: () => {
     const { identity, authMode } = Route.useRouteContext()
     const selected = Route.useLoaderData()
-    return <StudioShell user={identity} authMode={authMode} workspace>{navigation => <StudioWorkspace selection={selected} navigation={navigation} />}</StudioShell>
+    const rawSearch = Route.useSearch()
+    const search = validateInspectorSearch(rawSearch)
+    const navigate = Route.useNavigate()
+    const location = useLocation()
+    const approval = location.state.inspectorApproval
+    return <StudioShell user={identity} authMode={authMode} workspace>{navigation => <StudioWorkspace selection={selected} navigation={navigation} inspectorNavigation={{
+      search, invalid: invalidInspectorParameters(rawSearch), approval,
+      push: (next, binding) => { void navigate({ search: next, state: { inspectorApproval: binding }, replace: false, resetScroll: false }) },
+    }} />}</StudioShell>
   },
 })

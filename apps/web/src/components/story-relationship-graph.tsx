@@ -191,6 +191,7 @@ export type StoryRelationshipGraphProps = {
   onFocusHandled?: (token: number) => void
   onFocusChange?: (recordId: string) => void
   onOpenInExplorer: (record: StoryRecord) => void
+  navigation?: { recordId?: string; scope: GraphScope; onScopeChange: (scope: GraphScope) => void }
   fetchGraph?: FetchStoryGraph
 }
 
@@ -209,6 +210,7 @@ function ConnectedStoryRelationshipGraph({
   onFocusHandled,
   onFocusChange,
   onOpenInExplorer,
+  navigation,
   fetchGraph = defaultFetchStoryGraph,
 }: StoryRelationshipGraphProps) {
   const [canvasEl, setCanvasEl] = useState<HTMLDivElement | null>(null)
@@ -217,6 +219,11 @@ function ConnectedStoryRelationshipGraph({
 
   const [ready, setReady] = useState(false)
   const [prefs, setPrefs] = useState<StoryGraphPreferences>(defaultStoryGraphPreferences)
+  const scope = navigation?.scope ?? prefs.scope
+  const setScope = (next: GraphScope) => {
+    if (navigation) navigation.onScopeChange(next)
+    else setPrefs(p => ({ ...p, scope: next }))
+  }
   const [savedViewport, setSavedViewport] = useState<StoryGraphViewport | null>(null)
   const [focusedId, setFocusedId] = useState<string | null>(() => {
     if (focusRequest) return focusRequest.recordId
@@ -240,14 +247,14 @@ function ConnectedStoryRelationshipGraph({
   useEffect(() => {
     if (!ready) return
     saveStoryGraphPreferences(storyId, threadId, {
-      scope: prefs.scope,
+      ...(!navigation ? { scope: prefs.scope } : {}),
       type: prefs.type,
       limit: prefs.limit,
       connectedOnly: prefs.connectedOnly,
       collapseOuter: prefs.collapseOuter,
       followActivity: prefs.followActivity,
     })
-  }, [ready, storyId, threadId, prefs.scope, prefs.type, prefs.limit, prefs.connectedOnly, prefs.collapseOuter, prefs.followActivity])
+  }, [ready, storyId, threadId, Boolean(navigation), prefs.scope, prefs.type, prefs.limit, prefs.connectedOnly, prefs.collapseOuter, prefs.followActivity])
 
   // Apply explicit external focus requests (Outline "Focus in Graph" or Trace navigation).
   useEffect(() => {
@@ -267,16 +274,26 @@ function ConnectedStoryRelationshipGraph({
     if (next !== focusedId) setFocusedId(next)
   }, [focusedId, focusRequest, catalogById, catalog.records, catalog.milestoneIds, highlights])
 
-  const intendedFocusId = focusRequest && focusRequest.token !== lastFocusTokenRef.current ? focusRequest.recordId : focusedId
+  // URL focus is authoritative, including Back to an entry without a record.
+  const [defaultFocusId, setDefaultFocusId] = useState(() => selectDefaultGraphFocus(catalog.records, [...catalog.milestoneIds, ...Object.entries(highlights).filter(([, state]) => state === 'working').map(([id]) => id)]))
+  useEffect(() => {
+    if (defaultFocusId && catalogById.has(defaultFocusId)) return
+    setDefaultFocusId(selectDefaultGraphFocus(catalog.records, [...catalog.milestoneIds, ...Object.entries(highlights).filter(([, state]) => state === 'working').map(([id]) => id)]))
+  }, [defaultFocusId, catalogById, catalog.records, catalog.milestoneIds, highlights])
+  useEffect(() => {
+    if (navigation && !navigation.recordId) setInspectedNodeId(null)
+  }, [Boolean(navigation), navigation?.recordId])
+  const intendedFocusId = navigation ? navigation.recordId ?? defaultFocusId :
+    focusRequest && focusRequest.token !== lastFocusTokenRef.current ? focusRequest.recordId : focusedId
   const missingRequestedId = focusRequest && intendedFocusId === focusRequest.recordId && !catalogById.has(focusRequest.recordId)
     ? focusRequest.recordId : null
   const activeFocusId = intendedFocusId && catalogById.has(intendedFocusId) ? intendedFocusId : null
 
   const graphQuery = useQuery({
-    queryKey: ['story-graph', threadId, catalog.revision, activeFocusId, prefs.scope] as const,
+    queryKey: ['story-graph', threadId, catalog.revision, activeFocusId, scope] as const,
     queryFn: async ({ signal }) => {
       const requestedId = activeFocusId!
-      const requestedScope = prefs.scope
+      const requestedScope = scope
       const requestedRevision = catalog.revision
       const graph = await fetchGraph({
         threadId,
@@ -300,15 +317,15 @@ function ConnectedStoryRelationshipGraph({
       data.threadId !== threadId ||
       data.revision !== catalog.revision ||
       data.id !== activeFocusId ||
-      data.scope !== prefs.scope ||
+      data.scope !== scope ||
       data.graph.revision !== catalog.revision ||
       data.graph.selectedId !== activeFocusId ||
-      data.graph.scope !== prefs.scope
+      data.graph.scope !== scope
     ) {
       return null
     }
     return data.graph
-  }, [graphQuery.data, threadId, catalog.revision, activeFocusId, prefs.scope])
+  }, [graphQuery.data, threadId, catalog.revision, activeFocusId, scope])
 
   // Pure native topology projection (kept strictly separate from live SSE/Trace overlays).
   const projected = useMemo(() => {
@@ -468,7 +485,7 @@ function ConnectedStoryRelationshipGraph({
           <ChevronRight className="size-3.5 shrink-0 group-data-[panel-open]:rotate-90" />
           <SlidersHorizontal className="size-3.5 shrink-0" />
           <span>Graph controls</span>
-          <Badge variant="outline" className="ml-auto">{prefs.scope === 'related' ? 'Related' : 'Focused'}</Badge>
+          <Badge variant="outline" className="ml-auto">{scope === 'related' ? 'Related' : 'Focused'}</Badge>
           {prefs.followActivity && <Badge variant="secondary">Following activity</Badge>}
         </Collapsible.Trigger>
         <Collapsible.Panel className="mt-2 grid gap-2 pt-1">
@@ -477,9 +494,9 @@ function ConnectedStoryRelationshipGraph({
               <span className="text-xs text-muted-foreground">Scope</span>
               <Select
                 items={[{ value: 'focused', label: 'Focused' }, { value: 'related', label: 'Related' }]}
-                value={prefs.scope}
+                value={scope}
                 onValueChange={value => {
-                  if (value === 'focused' || value === 'related') setPrefs(p => ({ ...p, scope: value }))
+                  if (value === 'focused' || value === 'related') setScope(value)
                 }}
               >
                 <SelectTrigger aria-label="Graph scope" className="w-full"><SelectValue /></SelectTrigger>
@@ -541,8 +558,8 @@ function ConnectedStoryRelationshipGraph({
           <CardContent className="grid gap-3 pt-3">
             <Alert variant="destructive">{missingRequestedId ? 'Requested record ' + missingRequestedId + ' is not available in this revision.' : graphError?.message}</Alert>
             {!missingRequestedId && <div className="flex flex-wrap items-center gap-2">
-              {prefs.scope === 'related' && (
-                <Button type="button" size="sm" onClick={() => setPrefs(p => ({ ...p, scope: 'focused' }))}>
+              {scope === 'related' && (
+                <Button type="button" size="sm" onClick={() => setScope('focused')}>
                   Switch to Focused scope
                 </Button>
               )}

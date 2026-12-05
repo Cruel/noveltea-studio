@@ -8,6 +8,7 @@ import { ThreadChat } from './thread-chat'
 import { Button } from './ui/button'
 import { SettingsOverlay } from './settings-panel'
 import { Inspector, type InspectorSelection } from './story-inspector'
+import { selectionSearch, selectionApproval, threadSwitchSearch, type InspectorNavigation } from '../lib/inspector-navigation'
 import type { InspectorRevision, TraceHighlight } from '../lib/story-inspector'
 import { changeCatalogLifecycle, createStory, createThread, getWorkspace, renameThread } from '../lib/studio.functions'
 
@@ -24,7 +25,7 @@ import { WorkspaceRail, type RailTarget } from './workspace-rail'
 type Selection = NonNullable<Awaited<ReturnType<typeof resolveWorkspace>>>
 type Action = () => Promise<void | 'navigated'>
 
-export function StudioWorkspace({ selection, navigation }: { selection?: Selection; navigation?: (compact: boolean) => ReactNode } = {}) {
+export function StudioWorkspace({ selection, navigation, inspectorNavigation }: { selection?: Selection; navigation?: (compact: boolean) => ReactNode; inspectorNavigation?: InspectorNavigation } = {}) {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const router = useRouter()
@@ -48,7 +49,15 @@ export function StudioWorkspace({ selection, navigation }: { selection?: Selecti
     title: catalogThread?.title ?? selectedThread.title, defaultMode: catalogThread?.defaultMode ?? selectedThread.defaultMode }
   const archived = !!thread?.effectivelyArchived || !!story?.effectivelyArchived
   const goStory = (storyId: string) => navigate({ to: '/stories/$storyId', params: { storyId } })
-  const goThread = (storyId: string, threadId: string) => navigate({ to: '/stories/$storyId/$threadId', params: { storyId, threadId } })
+  const threadSearch = threadSwitchSearch(inspectorNavigation?.search)
+  const goThread = (storyId: string, threadId: string) => navigate({ to: '/stories/$storyId/$threadId', params: { storyId, threadId }, search: threadSearch, state: { inspectorApproval: undefined } })
+  const openInspector = (intent: InspectorSelection) => {
+    if (intent.threadId !== thread?.id) return
+    const approval = selectionApproval(intent)
+    if (approval) void queryClient.invalidateQueries({ queryKey: ['story-diff', intent.threadId, approval.draftSha, approval.checkpointId, approval.commitSha] })
+    inspectorNavigation?.push(selectionSearch(intent), approval)
+    setInspectorSelection(previous => ({ ...intent, focusToken: (previous?.focusToken ?? 0) + 1 }))
+  }
   useEffect(() => {
     setTraceHighlight(null)
     setThreadSettingsId(null)
@@ -120,7 +129,7 @@ export function StudioWorkspace({ selection, navigation }: { selection?: Selecti
   }
 
   return <main className="workspace">
-    <WorkspaceLayout navigation={navigation} inspectorRequest={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} sidebar={close => <WorkspaceRail catalog={data} storyId={story?.id} threadId={thread?.id} busy={busy} close={close}
+    <WorkspaceLayout navigation={navigation} inspectorRequest={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} sidebar={close => <WorkspaceRail catalog={data} storyId={story?.id} threadId={thread?.id} inspectorNavigation={inspectorNavigation} busy={busy} close={close}
           onNewStory={() => { close(); openForm('story') }}
           onAction={(action, target, trigger) => {
             if (action === 'new-thread' || action === 'rename') { close(); openForm(action === 'rename' ? 'rename' : 'thread', target, trigger) }
@@ -142,10 +151,10 @@ export function StudioWorkspace({ selection, navigation }: { selection?: Selecti
             settingsTrigger={<Button type="button" ref={threadSettingsTrigger} variant="ghost" size="icon-sm" aria-label="Thread settings" title="Thread settings"
               onClick={() => setThreadSettingsId(v => v === thread.id ? null : thread.id)}><Settings /></Button>}
             onHighlight={setTraceHighlight}
-            onNavigate={selection => setInspectorSelection(previous => ({ ...selection, focusToken: (previous?.focusToken ?? 0) + 1 }))} openDiff={(revision: InspectorRevision) => setInspectorSelection(previous => ({ threadId: thread.id, tab: 'diff', revision, focusToken: (previous?.focusToken ?? 0) + 1 }))} /> :
+            onNavigate={openInspector} openDiff={(revision: InspectorRevision) => openInspector({ threadId: thread.id, tab: 'diff', revision })} /> :
             <div className="transcript"><div className="empty"><MessageSquare size={26} /><strong>{story ? 'No active Thread' : 'Select or create a Story'}</strong>
               <p>Each Thread evolves its own Story revision.</p>{story && !archived && <Button disabled={busy} onClick={() => openForm('thread', { kind: 'story', id: story.id, storyId: story.id, title: story.title })}>Create a Thread</Button>}</div></div>}
-        </>} inspector={<Inspector key={thread?.id} storyId={story?.id} threadId={thread?.id} readOnly={archived} traceHighlight={traceHighlight?.threadId === thread?.id ? traceHighlight ?? undefined : undefined} selection={inspectorSelection?.threadId === thread?.id ? inspectorSelection : undefined} onFocusGraph={recordId => thread && setInspectorSelection(previous => ({ threadId: thread.id, tab: 'graph', recordId, focusToken: (previous?.focusToken ?? 0) + 1 }))} onForked={async id => { await queryClient.invalidateQueries({ queryKey: ['workspace'] }); if (story) await goThread(story.id, id) }} />} />
+        </>} inspector={<Inspector key={thread?.id} storyId={story?.id} threadId={thread?.id} readOnly={archived} traceHighlight={traceHighlight?.threadId === thread?.id ? traceHighlight ?? undefined : undefined} navigation={inspectorNavigation} onForked={async id => { await queryClient.invalidateQueries({ queryKey: ['workspace'] }); if (story) await goThread(story.id, id) }} />} />
     <Dialog open={!!form} onOpenChange={open => { if (!open && !busy) setForm(null) }}>
       <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg" showCloseButton={!busy} finalFocus={actionTrigger}>
         <DialogTitle>{form === 'story' ? 'New Story' : form === 'thread' ? 'New Thread' : 'Rename Thread'}</DialogTitle>

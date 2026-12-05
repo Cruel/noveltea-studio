@@ -1,5 +1,5 @@
 import { PanelSkeleton } from './ui/panel-skeleton'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { SafeMarkdown } from './safe-markdown'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BookOpen, FileText, GitCompare, History, ChevronRight, Network } from 'lucide-react'
@@ -12,11 +12,12 @@ import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '.
 import { CheckpointTimeline } from './checkpoint-timeline'
 import { StoryRelationshipGraph } from './story-relationship-graph'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
+import { inspectorTab, searchTab, type InspectorNavigation } from '../lib/inspector-navigation'
 import type { ThreadView } from '../lib/turn-service'
 import { getStagedDiff, getThreadView, postFork, postResume } from '../lib/turn-client'
 import { getStoryCatalog, getStoryDiff, getStoryFile, getStoryCheckpoints, getStoryHistory } from '../lib/studio.functions'
 import { subscribeThreadEvents, threadEventRefreshesView } from '../lib/thread-events'
-import { applyInspectorEvent, inspectorEventRefreshesCatalog, recordHighlights, snapshotActivity, type Activity, type Catalog, type DurationRange, type InspectorRevision, type InspectorSelection, type InspectorTab, type TraceHighlight, type Highlight, type StoryDiff, type StoryFile } from '../lib/story-inspector'
+import { applyInspectorEvent, inspectorEventRefreshesCatalog, recordHighlights, snapshotActivity, type Activity, type Catalog, type DurationRange, type InspectorTab, type TraceHighlight, type Highlight, type StoryDiff, type StoryFile } from '../lib/story-inspector'
 
 const groups: Record<string, string> = {
   'creative-direction': 'Creative Direction', arc: 'Arcs', milestone: 'Milestones', character: 'Characters',
@@ -137,6 +138,14 @@ function SplitPatch({ patch }: { patch: string }) {
 }
 export function Diff({ diff }: { diff: StoryDiff }) {
   const [layout, setLayout] = useState<'unified' | 'split'>('unified')
+  const [layoutReady, setLayoutReady] = useState(false)
+  useEffect(() => {
+    try { if (localStorage.getItem('studio.diffLayout') === 'split') setLayout('split') } catch {}
+    setLayoutReady(true)
+  }, [])
+  useEffect(() => {
+    if (layoutReady) try { localStorage.setItem('studio.diffLayout', layout) } catch {}
+  }, [layoutReady, layout])
   return <div className="story-inspector-body">
     <div className="actions"><p className="muted">{diff.base?.slice(0, 8) ?? 'Initial tree'} → {diff.revision.slice(0, 8)}</p>
       <Select items={[{ value: 'unified', label: 'Unified' }, { value: 'split', label: 'Split' }]} value={layout} onValueChange={value => setLayout(value === 'split' ? 'split' : 'unified')}>
@@ -149,16 +158,38 @@ export function Diff({ diff }: { diff: StoryDiff }) {
   </div>
 }
 
+/** Route selection seam for the full Story Reader (#74). The catalog is
+ * the authority for witnessed routes; never invent a route from an ID. */
+export function ReadingRoutes({ catalog, routeId, onRouteChange }: {
+  catalog?: Catalog; routeId?: string; onRouteChange: (route: string) => void
+}) {
+  if (!catalog) return <PanelSkeleton label="Loading Story routes…" />
+  const route = catalog.routes.find(candidate => candidate.id === routeId) ?? catalog.routes[0]
+  const options = catalog.routes.map((candidate, i) => ({ value: candidate.id, label: 'Route ' + (i + 1) }))
+  return <div className="story-inspector-body">
+    {routeId && !catalog.routes.some(candidate => candidate.id === routeId) &&
+      <Alert variant="destructive">This reading route is no longer available. Showing the available Story routes.</Alert>}
+    {!route ? <p className="hint">No witnessed Story routes yet.</p> : <>
+      <Select items={options} value={route.id} onValueChange={value => { if (value) onRouteChange(value) }}>
+        <SelectTrigger aria-label="Reading route"><SelectValue /></SelectTrigger>
+        <SelectContent>{options.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
+      </Select>
+      <p>{route.wordCount ?? 'Unknown'} authored words · {formatDuration(route.totalMinutes)} min</p>
+    </>}
+  </div>
+}
+
 const tabs = [
+  { id: 'read', name: 'Read', Icon: BookOpen },
   { id: 'outline', name: 'Outline', Icon: BookOpen },
   { id: 'explorer', name: 'Explorer', Icon: FileText },
   { id: 'graph', name: 'Graph', Icon: Network },
   { id: 'diff', name: 'Diff', Icon: GitCompare },
   { id: 'timeline', name: 'Timeline', Icon: History },
 ] as const
-type InspectorProps = { readOnly?: boolean; storyId?: string; threadId?: string; selection?: InspectorSelection; traceHighlight?: TraceHighlight; onFocusGraph?: (recordId: string) => void; onForked?: (id: string) => Promise<void> }
-export function Inspector({ storyId, threadId, selection, traceHighlight, onFocusGraph, onForked, readOnly }: InspectorProps = {}) {
-  return threadId ? <ConnectedInspector key={threadId} storyId={storyId} threadId={threadId} selection={selection?.threadId === threadId ? selection : undefined} traceHighlight={traceHighlight?.threadId === threadId ? traceHighlight : undefined} onFocusGraph={onFocusGraph} onForked={onForked} readOnly={readOnly} /> :
+type InspectorProps = { navigation?: InspectorNavigation; readOnly?: boolean; storyId?: string; threadId?: string; traceHighlight?: TraceHighlight; onForked?: (id: string) => Promise<void> }
+export function Inspector({ storyId, threadId, traceHighlight, onForked, readOnly, navigation }: InspectorProps = {}) {
+  return threadId && navigation ? <ConnectedInspector key={threadId} navigation={navigation} storyId={storyId} threadId={threadId} traceHighlight={traceHighlight?.threadId === threadId ? traceHighlight : undefined} onForked={onForked} readOnly={readOnly} /> :
     <InspectorTabs tab="outline" setTab={() => {}}><div className="empty">Select a Thread to inspect its Story.</div></InspectorTabs>
 }
 function InspectorTabs({ tab, setTab, children }: { tab: InspectorTab; setTab: (tab: InspectorTab) => void; children: React.ReactNode }) {
@@ -170,17 +201,31 @@ function InspectorTabs({ tab, setTab, children }: { tab: InspectorTab; setTab: (
 }
 
 /** One catalog query and transient activity overlay, independent of tab presentation. */
-function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFocusGraph, onForked, readOnly }: InspectorProps & { threadId: string }) {
+function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readOnly, navigation }: InspectorProps & { threadId: string; navigation: InspectorNavigation }) {
   const client = useQueryClient()
-  const [tab, setTab] = useState<InspectorTab>('outline')
-  const [selected, select] = useState<string>()
-  const [fileRecordId, setFileRecordId] = useState<string>()
-  const [selectedRecord, setSelectedRecord] = useState<string>()
-  const [graphFocusRequest, setGraphFocusRequest] = useState<{ recordId: string; token: number } | null>(null)
-  const localFocusToken = useRef(0)
-  const [fileRevision, setFileRevision] = useState<string>()
-  const [graphRevision, setGraphRevision] = useState<string>()
-  const [selectionRevision, setRevision] = useState<InspectorRevision>()
+  const { search, approval: binding, push } = navigation
+  const tab = inspectorTab(search)
+  const selected = search.file
+  const fileRecordId = search.record
+  const fileRevision = tab === 'explorer' ? search.rev : undefined
+  const graphRevision = tab === 'graph' ? search.rev : undefined
+  const selectionRevision = tab === 'diff' && binding?.threadId === threadId && binding.draftSha === search.rev
+    ? binding : search.rev
+  const requestedGraphRecord = tab === 'graph' ? search.record : undefined
+  const focusToken = useRef(0)
+  const graphFocusRequest = useMemo(() => requestedGraphRecord
+    ? { recordId: requestedGraphRecord, token: ++focusToken.current } : null, [requestedGraphRecord])
+  const [approvalStatus, setApprovalStatus] = useState<ThreadView | null>()
+  const openTab = (next: InspectorTab) => {
+    if (next === tab) return
+    // Files and Graph can carry the same record and immutable revision into
+    // one another. Other tabs start a new view; Back restores the previous one.
+    const carryRecord = (tab === 'graph' || tab === 'explorer') && (next === 'graph' || next === 'explorer')
+    push({ tab: searchTab(next), ...(carryRecord ? { record: search.record, rev: search.rev } : {}) })
+  }
+  const openFile = (path: string, recordId?: string, rev?: string) => push({ tab: 'files', file: path, record: recordId, rev })
+  const openGraph = (recordId: string) => push({ tab: 'graph', record: recordId })
+  const openDiff = (rev?: string) => push({ tab: 'diff', rev })
   const approval = typeof selectionRevision === 'object' ? selectionRevision : undefined
   const revision = typeof selectionRevision === 'string' ? selectionRevision : approval?.draftSha
   const [activity, setActivity] = useState<Activity>()
@@ -190,8 +235,9 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
   // A revision pin is an explicit navigation intent, not a comparison with
   // the live HEAD. Both tabs share the same authorized revision-catalog cache.
   const historicalGraph = Boolean(graphRevision)
+  const readerRevision = tab === 'read' ? search?.rev : undefined
   const pinnedFile = Boolean(fileRevision)
-  const pinnedRevision = tab === 'graph' ? graphRevision : tab === 'explorer' ? fileRevision : undefined
+  const pinnedRevision = tab === 'graph' ? graphRevision : tab === 'explorer' ? fileRevision : readerRevision
   const pinnedCatalogQuery = useQuery({
     queryKey: ['story-catalog-revision', threadId, pinnedRevision],
     queryFn: () => getStoryCatalog({ data: { threadId, revision: pinnedRevision! } }),
@@ -226,34 +272,18 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
       historical.set(checkpoint.commitSha, 'Checkpoint commit')
   }
   const diffRevision = revision ?? catalog?.revision
+  const approvalUnavailable = Boolean(tab === 'diff' && binding && !approval) || Boolean(approval && approvalStatus !== undefined &&
+    (!approvalStatus || approvalStatus.busy || approvalStatus.inspection?.checkpointId !== approval.checkpointId ||
+      approvalStatus.inspection?.commitSha !== approval.commitSha || approvalStatus.inspection?.draftSha !== approval.draftSha ||
+      !approvalStatus.inspection?.pendingAuthorPrompt))
   const diff = useQuery({ queryKey: ['story-diff', threadId, diffRevision, approval?.checkpointId, approval?.commitSha],
     queryFn: async () => {
       if (!approval) return getStoryDiff({ data: { threadId, revision: diffRevision } })
       const result = await getStagedDiff(threadId, approval.checkpointId)
       if (result.revision !== approval.draftSha || result.base !== approval.commitSha) throw new Error('Staged revision changed; reload before inspecting')
       return result
-    }, enabled: tab === 'diff' && Boolean(diffRevision), retry: false, staleTime: approval ? Infinity : undefined,
+    }, enabled: tab === 'diff' && Boolean(diffRevision) && !approvalUnavailable, retry: false, staleTime: approval ? 0 : undefined,
     refetchOnWindowFocus: false, refetchOnReconnect: false })
-  useEffect(() => {
-    if (selection) {
-      setTab(selection.tab)
-      if (selection.tab === 'diff') setRevision(selection.revision)
-      if (selection.tab === 'graph') {
-        setGraphRevision(typeof selection.revision === 'string' ? selection.revision : selection.revision?.draftSha)
-        if (!selection.recordId) setGraphFocusRequest(null)
-      }
-      if (selection.tab === 'graph' && selection.recordId) {
-        setGraphFocusRequest({ recordId: selection.recordId, token: selection.focusToken ?? ++localFocusToken.current })
-      }
-      setSelectedRecord(selection.recordId)
-      if (selection.tab === 'explorer') {
-        select(selection.path)
-        setFileRecordId(selection.recordId)
-        setFileRevision(typeof selection.revision === 'string' ? selection.revision : selection.revision?.draftSha)
-      }
-      if (typeof selection.revision === 'object') void client.invalidateQueries({ queryKey: ['story-diff', threadId] })
-    }
-  }, [selection, client, threadId])
   const lastSnapshot = useRef<ThreadView | undefined>(undefined)
   const requestedRevision = useRef<string | undefined>(undefined)
   const revisionKey = (value: { commitSha: string; draftSha: string | null }) => JSON.stringify([value.commitSha, value.draftSha])
@@ -275,14 +305,11 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
     return subscribeThreadEvents(threadId, {
       onSnapshot: view => {
         setActivity(snapshotActivity(view))
+        setApprovalStatus(view)
         const previous = lastSnapshot.current
         lastSnapshot.current = view
         const current = client.getQueryData<Catalog>(['story-catalog', threadId])
         const inspection = view.inspection
-        setRevision(previous => typeof previous === 'object' &&
-          (view.busy || inspection?.checkpointId !== previous.checkpointId ||
-            inspection?.draftSha !== previous.draftSha || !inspection.pendingAuthorPrompt)
-          ? undefined : previous)
         const revision = inspection && revisionKey(inspection)
         if (revision && (!current || revisionKey(current) !== revision) && requestedRevision.current !== revision) {
           requestedRevision.current = revision
@@ -293,7 +320,10 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
       onProgress: data => {
         // An approval diff is scoped to a paused checkpoint. Once execution
         // resumes, do not refetch that now-invalid endpoint on durable events.
-        if (data.type === 'turn_started') setRevision(previous => typeof previous === 'object' ? undefined : previous)
+        if (data.type === 'turn_started') {
+          setApprovalStatus(null)
+          void client.invalidateQueries({ queryKey: ['story-diff', threadId], refetchType: 'none' })
+        }
         setActivity(previous => applyInspectorEvent(previous ?? { milestoneIds: [] }, data))
         if (inspectorEventRefreshesCatalog(data)) {
           if (data.type === 'draft_snapshotted') {
@@ -325,11 +355,12 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
     ...[...historical].filter(([sha]) => !commits.some(c => c.sha === sha)).map(([sha, label]) => ({ value: sha, label: sha.slice(0, 8) + ' · ' + label })),
   ]
   if (revision && !revisionOptions.some(option => option.value === revision)) revisionOptions.push({ value: revision, label: revision.slice(0, 8) + ' · Selected checkpoint' })
-  const error = tab === 'timeline' ? timeline.error : (tab === 'graph' && historicalGraph) || (tab === 'explorer' && pinnedFile) ? null : query.error ?? (tab === 'diff' ? diff.error : null)
-  return <InspectorTabs tab={tab} setTab={setTab}>
-    {error && <p className="error" role="alert">{error instanceof Error ? error.message : 'Unable to load Story information.'}</p>}
+  const error = tab === 'timeline' ? timeline.error : (tab === 'graph' && historicalGraph) || (tab === 'explorer' && pinnedFile) || readerRevision ? null : tab === 'diff' && revision ? diff.error : query.error ?? (tab === 'diff' ? diff.error : null)
+  return <InspectorTabs tab={tab} setTab={openTab}>
+    {!!navigation.invalid.length && <Alert variant="destructive">Invalid Inspector parameters: {navigation.invalid.join(', ')}. Showing the available Story view.</Alert>}
+    {error && <p className="error" role="alert">{tab === 'diff' && diff.error && revision && !approval ? 'This Story diff or revision is unavailable.' : error instanceof Error ? error.message : 'Unable to load Story information.'}</p>}
     {tab === 'timeline' ? timeline.data ? <CheckpointTimeline view={timeline.data} readOnly={readOnly}
-      openDiff={sha => { setRevision(sha); setTab('diff') }}
+      openDiff={openDiff}
       fork={async (checkpointId, title) => {
         const result = await postFork(threadId, checkpointId, title)
         if (onForked) await onForked(result.threadId)
@@ -340,7 +371,7 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
           client.invalidateQueries({ queryKey: ['checkpoint-timeline', threadId] })])
       }} /> : <PanelSkeleton label="Loading checkpoints…" /> : tab === 'graph' ? <>
       {graphCatalog || historicalGraph ? <div className="story-revision muted">{historicalGraph ? 'Selected revision · ' + graphRevision?.slice(0, 8) : (graphCatalog!.draftSha ? 'Staged draft' : 'Committed revision') + ' · ' + graphCatalog!.revision.slice(0, 8)}</div> : null}
-      {historicalGraph && <div className="actions"><Button variant="outline" size="sm" onClick={() => { setGraphRevision(undefined); setGraphFocusRequest(null); setSelectedRecord(undefined) }}>Return to current revision</Button></div>}
+      {historicalGraph && <div className="actions"><Button variant="outline" size="sm" onClick={() => push({ tab: 'graph', scope: search.scope })}>Return to current revision</Button></div>}
       {historicalGraph && pinnedCatalogQuery.error && <Alert variant="destructive">This Story revision is unavailable.</Alert>}
       {!graphCatalog && !(historicalGraph ? pinnedCatalogQuery.error : query.error) && <PanelSkeleton label="Loading Story revision…" />}
       {graphCatalog && !(historicalGraph && pinnedCatalogQuery.error) && <StoryRelationshipGraph
@@ -349,21 +380,17 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
         catalog={graphCatalog}
         highlights={historicalGraph ? {} : recordHighlights(graphCatalog, activity)}
         traceHighlight={traceHighlight}
-        selectedRecordId={selectedRecord}
+        selectedRecordId={search.record}
         focusRequest={graphFocusRequest}
-        onFocusHandled={token => setGraphFocusRequest(current => current?.token === token ? null : current)}
-        onFocusChange={setSelectedRecord}
-        onOpenInExplorer={record => {
-          select(record.path)
-          setFileRecordId(record.id)
-          setSelectedRecord(record.id)
-          setFileRevision(graphRevision)
-          setTab('explorer')
+        navigation={{ recordId: search.record, scope: search.scope ?? 'focused',
+          onScopeChange: scope => push({ ...search, tab: 'graph', scope }),
         }}
+        onFocusChange={recordId => push({ ...search, tab: 'graph', record: recordId })}
+        onOpenInExplorer={record => openFile(record.path, record.id, graphRevision)}
       />}
     </> : tab === 'explorer' ? <>
       {explorerCatalog || pinnedFile ? <div className="story-revision muted">{pinnedFile ? 'Selected revision · ' + fileRevision?.slice(0, 8) : (explorerCatalog!.draftSha ? 'Staged draft' : 'Committed revision') + ' · ' + explorerCatalog!.revision.slice(0, 8)}</div> : null}
-      {pinnedFile && <div className="actions"><Button variant="outline" size="sm" onClick={() => setFileRevision(undefined)}>Return to current revision</Button></div>}
+      {pinnedFile && <div className="actions"><Button variant="outline" size="sm" onClick={() => push({ ...search, tab: 'files', rev: undefined })}>Return to current revision</Button></div>}
       {pinnedFile && pinnedCatalogQuery.error ? <Alert variant="destructive">This Story file or revision is unavailable.</Alert> :
         !explorerCatalog ? (!query.error || pinnedFile) && <PanelSkeleton label="Loading Story revision…" /> : <>
           {(selected || fileRecordId) && !explorerPath && (pinnedFile ?
@@ -375,25 +402,26 @@ function ConnectedInspector({ storyId, threadId, selection, traceHighlight, onFo
           </Alert>}
           <Explorer files={explorerCatalog.files} selected={file.error ? undefined : explorerPath} select={path => {
             const recordId = explorerCatalog.records.find(r => r.path === path)?.id
-            select(path); setFileRecordId(recordId); setSelectedRecord(recordId)
+            openFile(path, recordId, fileRevision)
           }} markdown={file.data?.markdown} />
         </>}
-    </> : !catalog ? <PanelSkeleton label="Loading Story…" /> : <>
-      <div className="story-revision muted">{(catalog.draftSha ? 'Staged draft' : 'Committed revision') + ' · ' + catalog.revision.slice(0, 8)}</div>
-      {tab === 'outline' && <Outline catalog={catalog} highlights={recordHighlights(catalog, activity)} traceHighlight={traceHighlight} onFocusGraph={recordId => {
-        if (onFocusGraph) { onFocusGraph(recordId); return }
-        setGraphRevision(undefined)
-        setSelectedRecord(recordId)
-        setGraphFocusRequest({ recordId, token: ++localFocusToken.current })
-        setTab('graph')
-      }} open={path => { const recordId = catalog.records.find(r => r.path === path)?.id; select(path); setFileRecordId(recordId); setSelectedRecord(recordId); setFileRevision(undefined); setTab('explorer') }} />}
-      {tab === 'diff' && <div className="story-inspector-body"><Select items={revisionOptions} value={revision ?? ''} onValueChange={value => setRevision(value || undefined)}>
+    </> : tab === 'read' ? <>
+      {readerRevision && pinnedCatalogQuery.error ? <>
+        <Alert variant="destructive">This Story revision is unavailable.</Alert>
+        <Button variant="outline" size="sm" onClick={() => push({ tab: 'read', route: search.route })}>Return to current revision</Button>
+      </> : !readerRevision && query.error ? null : <ReadingRoutes catalog={readerRevision ? pinnedCatalogQuery.data : catalog}
+        routeId={search.route}
+        onRouteChange={route => push({ ...search, tab: 'read', route })} />}
+    </> : !catalog && !(tab === 'diff' && revision) ? <PanelSkeleton label="Loading Story…" /> : <>
+      {catalog && <div className="story-revision muted">{(catalog.draftSha ? 'Staged draft' : 'Committed revision') + ' · ' + catalog.revision.slice(0, 8)}</div>}
+      {tab === 'outline' && catalog && <Outline catalog={catalog} highlights={recordHighlights(catalog, activity)} traceHighlight={traceHighlight} onFocusGraph={openGraph} open={path => openFile(path, catalog.records.find(r => r.path === path)?.id)} />}
+      {tab === 'diff' && <div className="story-inspector-body"><Select items={revisionOptions} value={revision ?? ''} onValueChange={value => openDiff(value || undefined)}>
         <SelectTrigger className="w-full min-w-0" aria-label="Diff revision"><SelectValue /></SelectTrigger>
         <SelectContent>{revisionOptions.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
       </Select>
         {commitsQuery.hasNextPage && <Button type="button" variant="outline" disabled={commitsQuery.isFetchingNextPage} onClick={() => void commitsQuery.fetchNextPage()}>{commitsQuery.isFetchingNextPage ? 'Loading older commits…' : 'Load older commits'}</Button>}
         {commitsQuery.error && <div><p className="error" role="alert">{commitsQuery.error.message}</p>
-          <Button type="button" variant="outline" onClick={() => { void query.refetch(); void commitsQuery.refetch() }}>Refresh history</Button></div>}{history.error && <p className="error" role="alert">{history.error.message}</p>}{diff.error ? <Button variant="outline" onClick={() => { setRevision(undefined); void query.refetch() }}>Return to current revision</Button> : diff.data && !(approval && diff.isFetching) ? <Diff diff={diff.data} /> : <PanelSkeleton label="Loading diff…" />}</div>}
+          <Button type="button" variant="outline" onClick={() => { void query.refetch(); void commitsQuery.refetch() }}>Refresh history</Button></div>}{history.error && <p className="error" role="alert">{history.error.message}</p>}{approvalUnavailable && <Alert variant="destructive">This approval checkpoint is no longer active. Return to the current revision.</Alert>}{diff.error || approvalUnavailable ? <Button variant="outline" onClick={() => { openDiff(); void query.refetch() }}>Return to current revision</Button> : diff.data && !(approval && diff.isFetching) ? <Diff diff={diff.data} /> : <PanelSkeleton label="Loading diff…" />}</div>}
     </>}
   </InspectorTabs>
 }

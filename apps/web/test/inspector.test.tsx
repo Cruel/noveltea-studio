@@ -13,12 +13,31 @@ Object.assign(globalThis, { window: dom.window, document: dom.window.document, l
   DOMMatrix: DOMMatrixStub, DOMMatrixReadOnly: DOMMatrixStub,
   getComputedStyle: dom.window.getComputedStyle.bind(dom.window), requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
   cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window) })
-const { Inspector, Outline, Explorer, Diff } = await import('../src/components/story-inspector')
+const { Inspector: ConnectedInspector, Outline, Explorer, Diff } = await import('../src/components/story-inspector')
+const { useEffect, useState } = await import('react')
+const { selectionSearch, selectionApproval, validateInspectorSearch } = await import('../src/lib/inspector-navigation')
+import type { InspectorApproval, InspectorSearch } from '../src/lib/inspector-navigation'
+import type { InspectorSelection, TraceHighlight } from '../src/lib/story-inspector'
 const { QueryClient, QueryClientProvider } = await import('@tanstack/react-query')
 const { render, cleanup, screen, waitFor, act } = await import('@testing-library/react')
 const { default: userEvent } = await import('@testing-library/user-event')
 afterEach(cleanup)
 after(() => dom.window.close())
+
+// Unit tests drive the same controlled Inspector interface as the Thread
+// route; external selections represent history navigation, not hidden tab state.
+function Inspector({ threadId, selection, traceHighlight }: {
+  threadId?: string; selection?: InspectorSelection; traceHighlight?: TraceHighlight
+} = {}) {
+  const initial = () => selection && selection.threadId === threadId
+    ? { search: validateInspectorSearch(selectionSearch(selection)), approval: selectionApproval(selection) }
+    : { search: validateInspectorSearch({}), approval: undefined }
+  const [entry, setEntry] = useState(initial)
+  useEffect(() => { if (selection?.threadId === threadId && selection) setEntry(initial()) }, [selection, threadId])
+  return <ConnectedInspector threadId={threadId} traceHighlight={traceHighlight} navigation={{
+    ...entry, invalid: [], push: (search: InspectorSearch, approval?: InspectorApproval) => setEntry({ search: validateInspectorSearch(search), approval }),
+  }} />
+}
 
 const catalog: Catalog = {
   revision: 'draft', commitSha: 'base', draftSha: 'draft', valid: true,
@@ -31,9 +50,9 @@ const catalog: Catalog = {
     { id: 'unknown', wordCount: null, totalMinutes: null },
   ].map(route => ({ ...route, completedEvents: [], chosenBranches: [], milestones: [], authoredContentIds: [], choiceOutcomes: [] })), stagedPaths: [], verifiedPaths: [], milestoneIds: [],
 }
-test('Story inspector has five tabs and Outline groups native records and activity', () => {
+test('Story inspector has six tabs and Outline groups native records and activity', () => {
   const html = renderToStaticMarkup(<Inspector />)
-  for (const tab of ['Outline', 'Explorer', 'Graph', 'Diff', 'Timeline']) assert.match(html, new RegExp(tab))
+  for (const tab of ['Read', 'Outline', 'Explorer', 'Graph', 'Diff', 'Timeline']) assert.match(html, new RegExp(tab))
   const activity = applyInspectorEvent({ milestoneIds: ['milestone.one'] }, {
     type: 'draft_snapshotted', ownerId: 'owner', threadId: 'thread', draftSha: 'draft', changedPaths: ['authored-content/text.md'],
   })
@@ -266,11 +285,11 @@ test('direct pinned Explorer navigation uses only its own catalog even when the 
     const view = render(ui({ threadId: 'thread', tab: 'explorer', revision: pinned.revision, recordId: first.id, focusToken: 1 }))
     await screen.findByRole('heading', { name: 'Direct pinned file' })
     assert.equal(screen.queryByText('Unable to load Story information.'), null)
-    // Unrelated navigation must not overwrite the pinned Explorer record.
+    // Restoring the previous URL restores its pinned Explorer record.
     view.rerender(ui({ threadId: 'thread', tab: 'graph', revision: pinned.revision, recordId: second.id, focusToken: 2 }))
     await screen.findByRole('tab', { name: 'Graph', selected: true })
     const user = userEvent.setup()
-    await user.click(screen.getByRole('tab', { name: 'Explorer' }))
+    view.rerender(ui({ threadId: 'thread', tab: 'explorer', revision: pinned.revision, recordId: first.id, focusToken: 3 }))
     await screen.findByRole('heading', { name: 'Direct pinned file' })
     await user.click(screen.getByRole('button', { name: /text\.md/ }))
     await screen.findByRole('heading', { name: 'Another pinned file' })
@@ -280,4 +299,31 @@ test('direct pinned Explorer navigation uses only its own catalog even when the 
     await user.click(screen.getByRole('button', { name: 'Return to current revision' }))
     await screen.findByText('Unable to load Story information.')
   } finally { cleanup(); client.clear(); globalThis.fetch = original }
+})
+
+test('Read route selection is URL-controlled and stale witnessed routes fall back visibly', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, gcTime: Infinity, retry: false } } })
+  const current: Catalog = { ...catalog, routes: catalog.routes.map((route, index) => ({ ...route, id: 'xxh3-128:' + String(index + 1).repeat(32) })) }
+  client.setQueryData(['story-catalog', 'thread'], current)
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response(null, { status: 401 })
+  const entries: InspectorSearch[] = []
+  const ui = (search: InspectorSearch) => <QueryClientProvider client={client}><ConnectedInspector threadId="thread" navigation={{
+    search, invalid: [], push: next => entries.push(next),
+  }} /></QueryClientProvider>
+  try {
+    const view = render(ui({ tab: 'read' }))
+    await screen.findByText('42 authored words · 3.5–8 min')
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('combobox', { name: 'Reading route' }))
+    await user.click(await screen.findByRole('option', { name: 'Route 2' }))
+    assert.deepEqual(entries, [{ tab: 'read', route: current.routes[1]!.id }])
+    view.rerender(ui(entries[0]!))
+    await screen.findByText('42 authored words · 5 min')
+    view.rerender(ui({ tab: 'read' }))
+    await screen.findByText('42 authored words · 3.5–8 min')
+    view.rerender(ui({ tab: 'read', route: 'xxh3-128:' + 'f'.repeat(32) }))
+    await screen.findByText(/This reading route is no longer available/)
+    await screen.findByText('42 authored words · 3.5–8 min')
+  } finally { cleanup(); client.clear(); globalThis.fetch = originalFetch }
 })
