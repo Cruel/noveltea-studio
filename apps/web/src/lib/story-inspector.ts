@@ -1,6 +1,28 @@
 import type { ServiceEvent, ThreadView } from './turn-service'
 
-export type StoryRecord = { id: string; type: string; title: string; status: string; path: string; wordCount?: number }
+export type StoryRecord = {
+  id: string; type: string; title: string; status: string; path: string; wordCount?: number
+  chronologyLayer?: number | null
+  arcs?: string[]; events?: string[]; fulfillment?: { any_of: string[][] }
+  participants?: string[]; consequences?: string[]
+}
+export const MAX_STORY_FILES = 10000
+// Fit both embedded and remote calls inside the worker's 1 MiB request
+// envelope, reserving space for the bounded owner/revision/operation fields.
+const MAX_SCENE_PATH_BYTES = 1024 * 1024 - 4096
+export function sceneRequestLimit(paths: readonly string[]): string | null {
+  if (paths.length > MAX_STORY_FILES) return 'Story exceeds the inspector file limit'
+  if (new TextEncoder().encode(JSON.stringify(paths)).length > MAX_SCENE_PATH_BYTES)
+    return 'Story scene request exceeds the inspector request limit'
+  return null
+}
+export type StoryScenes = { revision: string; scenes: { path: string; markdown: string }[] }
+export type StoryRoute = {
+  id: string; wordCount: number | null; totalMinutes: DurationRange | null
+  completedEvents: string[]; chosenBranches: string[]; authoredContentIds: string[]
+  milestones: { milestoneId: string; alternative: number; events: string[] }[]
+  choiceOutcomes: { choicePointId: string; title: string; outcome: string; summary: string }[]
+}
 export type StoryFile = { path: string; size: number; wordCount?: number }
 export type StoryCommit = { sha: string; subject: string }
 export type StoryHistoryPage = { commits: StoryCommit[]; nextOffset: number | null }
@@ -10,7 +32,7 @@ export type Catalog = {
   revision: string; commitSha: string; draftSha: string | null
   records: StoryRecord[]; files: StoryFile[]; diagnostics: { code: string; message: string; path?: string }[]
   valid: boolean; readiness: Record<string, string>; approvedReadiness: Record<string, string>
-  totalWordCount: number | null; routes: { id: string; wordCount: number | null; totalMinutes: DurationRange | null }[]
+  totalWordCount: number | null; routes: StoryRoute[]
   stagedPaths: string[]; verifiedPaths: string[]; milestoneIds: string[]
 }
 export type StoryDiff = { revision: string; base: string | null; files: { path: string; patch: string }[] }

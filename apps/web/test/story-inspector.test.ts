@@ -6,6 +6,7 @@ import { mkdtemp, mkdir, rm, writeFile, symlink, readFile, cp } from 'node:fs/pr
 import { tmpdir, homedir } from 'node:os'
 import { join } from 'node:path'
 import { openCurrentTestDatabase as openMigratedDatabase } from './current-schema-fixture'
+import { addUnboundMilestone, assertNativeChronology, makePrerequisitesOnly } from './chronology-fixture'
 import { StudioStore } from '../src/db/studio-store'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
 import { StoryInspectorService, validateStoryGraphManifest } from '../src/lib/story-inspector.server'
@@ -49,6 +50,7 @@ test('owner-scoped inspector reads immutable draft and committed Story trees, ne
       await writeFile(join(root, 'characters/ada.md'), record('Ada'))
       if (subdir) await writeFile(join(repo, 'sibling.md'), 'Private sibling')
       await symlink('/etc/passwd', join(root, 'characters/secret.md'))
+      await writeFile(join(root, 'characters/ignored.txt'), 'Not Markdown')
       const base = await commit(repo, 'Base')
       const story = await repos.createStory(owner.id, { title: 'Story', sourceKind: 'local', repoPath: repo, storySubdir: subdir })
       const [thread] = await store.listThreads(owner.id, story.id)
@@ -57,6 +59,15 @@ test('owner-scoped inspector reads immutable draft and committed Story trees, ne
       let inspection: ThreadInspection | null = null
       const inspector = new StoryInspectorService(repos, async () => inspection)
       assert.equal((await inspector.file(key, 'characters/ada.md')).markdown, record('Ada'))
+      const batch = await inspector.scenes(key, ['characters/ada.md'], base)
+      assert.deepEqual(batch, { revision: base, scenes: [{ path: 'characters/ada.md', markdown: record('Ada') }] })
+      for (const path of ['characters/secret.md', '../sibling.md', 'characters/ignored.txt', 'characters/./ada.md', '/characters/ada.md']) {
+        await assert.rejects(inspector.scenes(key, ['characters/ada.md', path]), { status: 404 })
+      }
+      await assert.rejects(inspector.scenes(key, Array(10001).fill('characters/ada.md')), { status: 413 })
+      await assert.rejects(inspector.scenes(key, Array(2000).fill('a'.repeat(600) + '.md')), { status: 413 })
+      await assert.rejects(inspector.scenes({ ...key, ownerId: other.id }, ['characters/ada.md']))
+      if (subdir) await assert.rejects(inspector.scenes(key, ['sibling.md']), { status: 404 })
       await assert.rejects(inspector.file(key, 'characters/secret.md'))
       await assert.rejects(inspector.file(key, '../sibling.md'))
       await assert.rejects(inspector.file({ ...key, ownerId: other.id }, 'characters/ada.md'))
@@ -77,12 +88,14 @@ test('owner-scoped inspector reads immutable draft and committed Story trees, ne
       assert.match((await inspector.diff(key, base)).files[0]!.patch, /\+schema:/)
       inspection = null
       await assert.rejects(inspector.diff(key, draft), /not in this Thread history/)
+      await assert.rejects(inspector.scenes(key, ['characters/ada.md'], draft), { status: 404 })
       inspection = { commitSha: base, draftSha: null, status: 'completed', activeUnits: [],
         checkpoints: [{ checkpointId: 'saved', draftSha: draft, commitSha: base, createdAt: null }] } as unknown as ThreadInspection
       assert.deepEqual(await inspector.checkpoints(key), [{ checkpointId: 'saved', draftSha: draft, commitSha: base, createdAt: null }])
       await assert.rejects(inspector.checkpoints({ ...key, ownerId: other.id }))
       assert.equal((await inspector.diff(key, draft)).base, base)
       assert.equal((await inspector.file(key, 'characters/ada.md', draft)).markdown, record('Staged Ada'))
+      assert.equal((await inspector.scenes(key, ['characters/ada.md'], draft)).scenes[0]?.markdown, record('Staged Ada'))
       inspection = null
       await assert.rejects(inspector.file(key, 'characters/ada.md', 'HEAD'))
       assert.equal((await inspector.file(key, 'characters/ada.md')).markdown, record('Ada'))
@@ -127,17 +140,78 @@ test('inspector exposes native authored-content and route metrics and related co
     const [thread] = await store.listThreads(owner.id, story.id)
     const key = { ownerId: owner.id, threadId: thread!.id }
     const inspector = new StoryInspectorService(repos, async () => null)
-    const catalog = await inspector.catalog(key)
+    const nativeBinary = (await promisify(execFile)('which', ['noveltea'])).stdout.trim()
+    const wrapperDir = join(dir, 'bin')
+    const nativeLog = join(dir, 'native-invocations')
+    await mkdir(wrapperDir)
+    await writeFile(join(wrapperDir, 'noveltea'), '#!/bin/sh\nprintf "%s\\n" "$4" >> "$INSPECTOR_TEST_NATIVE_LOG"\nexec "$INSPECTOR_TEST_NATIVE_BINARY" "$@"\n', { mode: 0o755 })
+    const previousPath = process.env.PATH
+    process.env.PATH = wrapperDir + ':' + previousPath
+    process.env.INSPECTOR_TEST_NATIVE_BINARY = nativeBinary
+    process.env.INSPECTOR_TEST_NATIVE_LOG = nativeLog
+    const catalog = await inspector.catalog(key).finally(() => {
+      if (previousPath === undefined) delete process.env.PATH
+      else process.env.PATH = previousPath
+      delete process.env.INSPECTOR_TEST_NATIVE_BINARY
+      delete process.env.INSPECTOR_TEST_NATIVE_LOG
+    })
+    assert.deepEqual((await readFile(nativeLog, 'utf8')).trim().split('\n').sort(), ['metrics', 'validate'])
     assert.ok(catalog.totalWordCount !== null && catalog.totalWordCount > 0)
     assert.equal(catalog.records.find(r => r.id === 'authored-content.note-text')?.wordCount, catalog.totalWordCount)
     assert.equal(catalog.files.find(f => f.path === 'authored-content/note-text.md')?.wordCount, catalog.totalWordCount)
+    assert.deepEqual(catalog.records.filter(r => r.type === 'event').map(r => [r.id, r.chronologyLayer]), [
+      ['event.find-note', 0], ['event.share-note', 1],
+    ])
+    assert.deepEqual(catalog.records.find(r => r.id === 'milestone.note-decided')?.fulfillment, { any_of: [['event.share-note']] })
+    assert.deepEqual(catalog.records.find(r => r.id === 'event.share-note')?.arcs, ['arc.warn-harbor'])
+    assert.deepEqual(catalog.records.find(r => r.id === 'authored-content.note-text')?.events, ['event.find-note', 'event.share-note'])
+    assert.equal(catalog.records.find(r => r.id === 'authored-content.note-text')?.chronologyLayer, 0)
     assert.ok(catalog.routes.length >= 2)
     assert.ok(catalog.routes.every(r => r.wordCount !== null && r.wordCount > 0))
     for (const route of catalog.routes) assert.deepEqual(route.totalMinutes, { min_minutes: 3.5, max_minutes: 8 })
+    for (const route of catalog.routes) {
+      assert.deepEqual(route.completedEvents, ['event.find-note', 'event.share-note'])
+      assert.equal(route.chosenBranches[0], 'event.find-note#compare/recognize')
+      assert.deepEqual(route.milestones.map(m => m.milestoneId), ['milestone.note-decided'])
+      assert.deepEqual(route.authoredContentIds, ['authored-content.note-text'])
+      assert.equal(route.choiceOutcomes[0]?.title, 'Show the Note?')
+      assert.ok(['hide', 'share'].includes(route.choiceOutcomes[0]!.outcome))
+    }
+    const paths = ['events/share-note.md', 'authored-content/note-text.md', 'events/find-note.md']
+    const tracePath = join(dir, 'git-trace.jsonl')
+    const previousTrace = process.env.GIT_TRACE2_EVENT
+    process.env.GIT_TRACE2_EVENT = tracePath
+    const scenes = await inspector.scenes(key, paths, catalog.revision).finally(() => {
+      if (previousTrace === undefined) delete process.env.GIT_TRACE2_EVENT
+      else process.env.GIT_TRACE2_EVENT = previousTrace
+    })
+    const commands = (await readFile(tracePath, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+      .filter(event => event.event === 'start').map(event => event.argv as string[])
+    assert.equal(commands.filter(args => args.includes('ls-tree')).length, 1)
+    assert.equal(commands.filter(args => args.includes('cat-file')).length, 1)
+    assert.ok(commands.some(args => args.includes('cat-file') && args.includes('--batch')))
+    assert.equal(scenes.revision, catalog.revision)
+    assert.deepEqual(scenes.scenes.map(s => s.path), paths)
+    for (const scene of scenes.scenes) assert.equal(scene.markdown, await readFile(join(repo, 'story', scene.path), 'utf8'))
     const context = await inspector.context(key, 'milestone.note-decided')
     assert.equal(context.success, true)
     assert.ok(context.manifest?.files.some(f => f.id === 'milestone.note-decided'))
     await assert.rejects(inspector.context(key, 'missing.record'), /Story record not found/)
+    const worktree = join(thread!.worktreePath, 'story')
+    await makePrerequisitesOnly(worktree)
+    const prerequisitesRevision = await commit(thread!.worktreePath, 'Prerequisites-only chronology')
+    assertNativeChronology(await inspector.catalog(key, prerequisitesRevision))
+    await addUnboundMilestone(worktree)
+    const partialRevision = await commit(thread!.worktreePath, 'Partial milestone')
+    assertNativeChronology(await inspector.catalog(key, partialRevision), true)
+
+    await writeFile(join(worktree, 'authored-content/large.md'), 'x'.repeat(512 * 1024 + 1))
+    await writeFile(join(worktree, 'authored-content/limit.md'), 'é'.repeat(256 * 1024))
+    const largeRevision = await commit(thread!.worktreePath, 'Scene limits')
+    await assert.rejects(inspector.scenes(key, ['authored-content/large.md'], largeRevision), { status: 413 })
+    await assert.rejects(inspector.scenes(key, Array(65).fill('authored-content/limit.md'), largeRevision), { status: 413 })
+    assert.equal((await inspector.scenes(key, ['authored-content/limit.md'], largeRevision)).scenes[0]?.markdown.length, 256 * 1024)
+
   } finally {
     await connection.shared.close()
     await rm(dir, { recursive: true, force: true })

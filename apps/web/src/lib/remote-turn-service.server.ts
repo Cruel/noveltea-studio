@@ -5,7 +5,7 @@ import type { TurnService, StartRequest, ResumeRequest, ForkRequest, ServiceEven
 import type { StudioStore } from '../db/studio-store'
 import { resolveRemoteAccess, type GitHosting } from './git-hosting.server'
 import type { CreateStory } from './story-repo.server'
-import type { StoryGraphRequest } from './story-inspector'
+import { sceneRequestLimit, type StoryGraphRequest } from './story-inspector'
 import type { PublishRequest } from './publication'
 import { authError, StudioClientError } from './session.server'
 
@@ -161,6 +161,11 @@ export function remoteWorkerClients(rpc: AgentRpcClient, store: StudioStore, hos
       catalog: (key: ThreadKey, revision?: string) => revision ? rpc.call('catalog', key.ownerId, key.threadId, revision) : rpc.call('catalog', key.ownerId, key.threadId),
       history: (key: ThreadKey, sha: string, offset: number) => rpc.call('history', key.ownerId, key.threadId, sha, offset),
       file: (key: ThreadKey, path: string, revision?: string) => rpc.call('file', key.ownerId, key.threadId, path, revision ?? null),
+      async scenes(key: ThreadKey, paths: string[], revision?: string) {
+        const limit = sceneRequestLimit(paths)
+        if (limit) throw authError(413, limit)
+        return rpc.call('scenes', key.ownerId, key.threadId, paths, revision ?? null)
+      },
       diff: (key: ThreadKey, revision?: string) => rpc.call('diff', key.ownerId, key.threadId, revision ?? null),
       context: (key: ThreadKey, record: string, revision?: string) => rpc.call('context', key.ownerId, key.threadId, record, revision ?? null),
       graph: (key: ThreadKey, input: StoryGraphRequest, signal?: AbortSignal) => rpc.callWithSignal(

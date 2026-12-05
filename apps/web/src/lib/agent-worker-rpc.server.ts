@@ -70,6 +70,7 @@ function operations(s: WorkerServices, ownerId: string, providerFor = defaultGit
     catalog: op(z.tuple([thread, revision]), ([id, rev]) => s.inspector.catalog(key(ownerId, id), rev)),
     history: op(z.tuple([thread, commitShaSchema, z.int().nonnegative()]), ([id, sha, offset]) => s.inspector.history(key(ownerId, id), sha, offset)),
     file: op(z.tuple([thread, z.string().min(1).max(1024), revision.nullable()]), ([id, path, rev]) => s.inspector.file(key(ownerId, id), path, rev ?? undefined)),
+    scenes: op(z.tuple([thread, z.array(z.string().min(1).max(1024)), revision.nullable()]), ([id, paths, rev]) => s.inspector.scenes(key(ownerId, id), paths, rev ?? undefined)),
     diff: op(z.tuple([thread, revision.nullable()]), ([id, rev]) => s.inspector.diff(key(ownerId, id), rev ?? undefined)),
     context: op(z.tuple([thread, z.string().min(1).max(256), revision.nullable()]), ([id, record, rev]) => s.inspector.context(key(ownerId, id), record, rev ?? undefined)),
     graph: op(z.tuple([thread, z.strictObject({ id: z.string().min(1).max(256), scope: z.enum(['focused', 'related']).optional(), revision })]), ([id, input]) => s.inspector.graph(key(ownerId, id), input, signal)),

@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { createHmac } from 'node:crypto'
 import { test } from 'node:test'
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -21,6 +21,7 @@ import { PublicationService } from '../src/lib/publication.server'
 import { PiVault } from '../src/lib/pi-credentials.server'
 import { StudioClientError } from '../src/lib/session.server'
 import { AgentRpcClient } from '../src/lib/remote-turn-service.server'
+import { addUnboundMilestone, assertNativeChronology, makePrerequisitesOnly } from './chronology-fixture'
 import { workerFixture } from './worker-fixture'
 
 const exec = promisify(execFile)
@@ -301,6 +302,28 @@ test('getStoryGraph maintains embedded and agent-worker RPC parity for scopes, h
   const historicCatalog = await worker.inspector.catalog({ ownerId: alice.id, threadId: workerThread.id }, baseSha)
   assert.equal(historicCatalog.revision, baseSha)
   assert.equal(historicCatalog.records.find(r => r.id === 'character.ada')?.title, 'Ada')
+  assert.deepEqual(historicCatalog.records.filter(r => r.type === 'event').map(r => [r.id, r.chronologyLayer]), [
+    ['event.find-note', 0], ['event.share-note', 1],
+  ])
+  assert.ok(historicCatalog.routes.every(route => route.choiceOutcomes.length === 1 && route.authoredContentIds.length === 1))
+  const scenePaths = ['events/share-note.md', 'characters/ada.md', 'authored-content/note-text.md']
+  const workerKey = { ownerId: alice.id, threadId: workerThread.id }
+  const localKey = { ownerId: 'local-admin', threadId: localThread.id }
+  assert.deepEqual(await worker.inspector.scenes(workerKey, scenePaths, baseSha),
+    await services.inspector.scenes(localKey, scenePaths, baseSha))
+  assert.match((await worker.inspector.scenes(workerKey, ['characters/ada.md'])).scenes[0]!.markdown, /Captain Ada/)
+  for (const [paths, rev, status] of [
+    [['../story/characters/ada.md'], baseSha, 404],
+    [['characters/ada.md'], 'f'.repeat(40), 404],
+    [Array(10001).fill('characters/ada.md'), baseSha, 413],
+    [Array(2000).fill('a'.repeat(600) + '.md'), baseSha, 413],
+  ] as const) {
+    await assert.rejects(worker.inspector.scenes(workerKey, [...paths], rev),
+      (error: unknown) => error instanceof Response && error.status === status)
+  }
+  await assert.rejects(worker.inspector.scenes({ ...workerKey, ownerId: bob.id }, scenePaths, baseSha),
+    (error: unknown) => error instanceof Response && error.status === 404)
+
   assert.equal((await worker.inspector.catalog({ ownerId: alice.id, threadId: workerThread.id })).revision, workerHeadSha)
   await assert.rejects(worker.inspector.catalog({ ownerId: bob.id, threadId: workerThread.id }, baseSha),
     (error: unknown) => error instanceof Response && error.status === 404)
@@ -445,4 +468,32 @@ test('getStoryGraph maintains embedded and agent-worker RPC parity for scopes, h
   const rpc413 = await runRpcProbe('error')
   assert.deepEqual(rpc413, emb413)
   forcedError = null
+
+  // The same native chronology contract applies on the authenticated worker
+  // even when names reverse the execution order and after is empty.
+  const workerRoot = join(workerThread.worktreePath, 'story')
+  await makePrerequisitesOnly(workerRoot)
+  const prerequisiteRevision = await commit(workerThread.worktreePath, 'Prerequisites-only chronology')
+  assertNativeChronology(await worker.inspector.catalog(workerKey, prerequisiteRevision))
+  await addUnboundMilestone(workerRoot)
+  const partialRevision = await commit(workerThread.worktreePath, 'Partial milestone')
+  assertNativeChronology(await worker.inspector.catalog(workerKey, partialRevision), true)
+  await writeFile(join(workerRoot, 'authored-content/large.md'), 'x'.repeat(512 * 1024 + 1))
+  await writeFile(join(workerRoot, 'authored-content/limit.md'), 'é'.repeat(256 * 1024))
+  await writeFile(join(workerRoot, 'authored-content/not-markdown.txt'), 'not a scene')
+  await symlink('/etc/passwd', join(workerRoot, 'authored-content/symlink.md'))
+  const limitsRevision = await commit(workerThread.worktreePath, 'Scene limits')
+  // Bypass the remote client guard: the worker independently enforces the cap.
+  await assert.rejects(worker.rpc.call('scenes', alice.id, workerThread.id,
+    Array(10001).fill('characters/ada.md'), limitsRevision),
+    (error: unknown) => error instanceof Response && error.status === 413)
+  for (const [paths, status] of [
+    [['authored-content/large.md'], 413],
+    [Array(65).fill('authored-content/limit.md'), 413],
+    [['authored-content/not-markdown.txt'], 404],
+    [['authored-content/symlink.md'], 404],
+  ] as const) {
+    await assert.rejects(worker.inspector.scenes(workerKey, [...paths], limitsRevision),
+      (error: unknown) => error instanceof Response && error.status === status)
+  }
 })

@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { runNovelteaNarrative, type ThreadKey, type ThreadInspection } from '@noveltea/engine'
 import type { StoryRepoManager } from './story-repo.server'
-import type { Catalog, GraphScope, StoryDiff, StoryGraph, StoryGraphEdge, StoryGraphRequest, StoryRecord, StoryContext, StoryCheckpoint, StoryHistoryPage } from './story-inspector'
+import { MAX_STORY_FILES, sceneRequestLimit } from './story-inspector'
+import type { StoryScenes, StoryRoute, Catalog, GraphScope, StoryDiff, StoryGraph, StoryGraphEdge, StoryGraphRequest, StoryRecord, StoryContext, StoryCheckpoint, StoryHistoryPage } from './story-inspector'
 import { StudioClientError } from './session.server'
 
 const exec = promisify(execFile)
@@ -108,13 +109,21 @@ export function validateStoryGraphManifest(
 }
 
 type Entry = { path: string; size: number; oid: string }
-type NativeRecord = { path: string; metadata: { id?: string; type?: string; title?: string; status?: string } }
+type NativeRecord = { path: string; metadata: Partial<Pick<StoryRecord,
+  'id' | 'type' | 'title' | 'status' | 'arcs' | 'events' | 'fulfillment' | 'participants' | 'consequences'>> }
+type NativeChronology = { id: string; path: string; chronologyLayer: number | null }
+type NativeRoute = Omit<StoryRoute, 'choiceOutcomes'> & {
+  state: { predicate: { kind: string; choice_point?: string }; value: unknown }[]
+}
 type NativeValidation = {
-  success: boolean; catalog?: { contractRevision?: string; records: NativeRecord[] }
+  success: boolean; catalog?: { contractRevision?: string; records: NativeRecord[]; coverage?: { eventProgress?: NativeChronology[] } }
   diagnostics: Catalog['diagnostics']
   readiness?: { design?: { stages?: Record<string, { minimum: string }> }; approved?: { stages?: Record<string, { minimum: string }> } }
 }
-type NativeMetrics = { metrics?: { contentFootprint?: { totalWordCount: number; authoredContent: { id: string; path: string; wordCount: number }[] }; routes?: Catalog['routes'] } }
+type NativeMetrics = { metrics?: {
+  contentFootprint?: { totalWordCount: number; authoredContent: (NativeChronology & { path: string; wordCount: number; events: string[] })[] }
+  milestones?: NativeChronology[]; routes?: NativeRoute[]
+} }
 
 function gitEnv() {
   const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1' }
@@ -149,9 +158,43 @@ class RevisionReader {
     if (entry.size > MAX_BLOB) throw new StudioClientError(413, 'Story file exceeds the inspector size limit')
     return this.gitWithSignal(signal, 'cat-file', 'blob', entry.oid)
   }
+  async scenes(revision: string, paths: string[]): Promise<StoryScenes> {
+    const indexed = new Map((await this.entries(revision)).map(entry => [entry.path, entry]))
+    const entries = paths.map(path => {
+      const entry = indexed.get(path)
+      if (!entry) throw new StudioClientError(404, 'Story file not found')
+      if (entry.size > MAX_BLOB) throw new StudioClientError(413, 'Story file exceeds the inspector size limit')
+      return entry
+    })
+    const bytes = entries.reduce((sum, entry) => sum + entry.size, 0)
+    if (bytes > MAX_SNAPSHOT) throw new StudioClientError(413, 'Story exceeds the inspector snapshot limit')
+    if (!entries.length) return { revision, scenes: [] }
+    // Only verified object IDs enter the batch protocol. Git's byte-counted
+    // framing handles arbitrary Markdown (including newlines and NULs).
+    const output = await new Promise<Buffer>((resolve, reject) => {
+      const child = execFile('git', ['cat-file', '--batch'], {
+        cwd: this.cwd, env: gitEnv(), encoding: 'buffer', timeout: 30_000,
+        maxBuffer: bytes + entries.length * 128,
+      }, (error, stdout) => error ? reject(error) : resolve(stdout))
+      child.stdin!.on('error', reject)
+      child.stdin!.end(entries.map(entry => entry.oid).join('\n') + '\n')
+    })
+    let offset = 0
+    const scenes = entries.map(entry => {
+      const end = output.indexOf(10, offset)
+      if (end < 0 || output.toString('ascii', offset, end) !== entry.oid + ' blob ' + entry.size ||
+          output[end + 1 + entry.size] !== 10)
+        throw new StudioClientError(409, 'Invalid Story blob response')
+      const markdown = output.toString('utf8', end + 1, end + 1 + entry.size)
+      offset = end + 2 + entry.size
+      return { path: entry.path, markdown }
+    })
+    if (offset !== output.length) throw new StudioClientError(409, 'Invalid Story blob response')
+    return { revision, scenes }
+  }
   async withSnapshot<T>(revision: string, fn: (root: string, entries: Entry[]) => Promise<T>, signal?: AbortSignal) {
     const entries = await this.entries(revision, signal)
-    if (entries.length > 10000 || entries.reduce((sum, e) => sum + e.size, 0) > MAX_SNAPSHOT)
+    if (entries.length > MAX_STORY_FILES || entries.reduce((sum, e) => sum + e.size, 0) > MAX_SNAPSHOT)
       throw new StudioClientError(413, 'Story exceeds the inspector snapshot limit')
     const root = await mkdtemp(join(tmpdir(), 'studio-inspector-'))
     try {
@@ -216,11 +259,56 @@ async function native<T>(root: string, subcommand: 'validate' | 'metrics' | 'con
 }
 const stages = (view?: { stages?: Record<string, { minimum: string }> }) =>
   Object.fromEntries(Object.entries(view?.stages ?? {}).map(([key, stage]) => [key, stage.minimum]))
+const stringArray = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === 'string')
+const fulfillmentLinks = (value: unknown): value is { any_of: string[][] } =>
+  isPlainObject(value) && Array.isArray(value.any_of) && value.any_of.every(stringArray)
 const canonicalRecords = (records: readonly NativeRecord[], indexed: ReadonlySet<string>, wordCounts?: ReadonlyMap<string, number>): StoryRecord[] =>
   records.flatMap(({ path, metadata }) =>
     indexed.has(path) && metadata?.id && metadata.type
-      ? [{ id: metadata.id, type: metadata.type, title: metadata.title ?? metadata.id, status: metadata.status ?? 'unknown', path, ...(wordCounts ? { wordCount: wordCounts.get(path) } : {}) }]
+      ? [{ id: metadata.id, type: metadata.type, title: metadata.title ?? metadata.id, status: metadata.status ?? 'unknown', path,
+        ...(stringArray(metadata.arcs) ? { arcs: metadata.arcs } : {}),
+        ...(stringArray(metadata.events) ? { events: metadata.events } : {}),
+        ...(fulfillmentLinks(metadata.fulfillment) ? { fulfillment: { any_of: metadata.fulfillment.any_of } } : {}),
+        ...(stringArray(metadata.participants) ? { participants: metadata.participants } : {}),
+        ...(stringArray(metadata.consequences) ? { consequences: metadata.consequences } : {}),
+        ...(wordCounts ? { wordCount: wordCounts.get(path) } : {}) }]
       : [])
+
+// Reorder only the slots occupied by each native chronological record type.
+// Other record types keep their existing catalog order; no progression is
+// inferred from metadata or from layers in Studio.
+function chronologicalRecords(records: StoryRecord[], validation: NativeValidation, metrics: NativeMetrics): StoryRecord[] {
+  const sequences = [
+    ['event', validation.catalog?.coverage?.eventProgress],
+    ['milestone', metrics.metrics?.milestones],
+    ['authored-content', metrics.metrics?.contentFootprint?.authoredContent],
+  ] as const
+  for (const [type, sequence] of sequences) {
+    const nativeOrder = new Map((sequence ?? []).map((item, index) => [item.path, { item, index }]))
+    const ordered = records.filter(record => record.type === type).map(record => {
+      const native = nativeOrder.get(record.path)
+      return native?.item.id === record.id
+        ? { record: { ...record, chronologyLayer: native.item.chronologyLayer }, index: native.index }
+        : { record, index: Infinity }
+    }).sort((a, b) => a.index - b.index)
+    let index = 0
+    records = records.map(record => record.type === type ? ordered[index++]!.record : record)
+  }
+  return records
+}
+
+function projectRoutes(routes: NativeRoute[], records: StoryRecord[]): StoryRoute[] {
+  const titles = new Map(records.filter(record => record.type === 'choice-point').map(record => [record.id, record.title]))
+  return routes.map(({ id, wordCount, totalMinutes, completedEvents, chosenBranches, milestones, authoredContentIds, state }) => ({
+    id, wordCount, totalMinutes, completedEvents, chosenBranches, authoredContentIds,
+    milestones: milestones.map(({ milestoneId, alternative, events }) => ({ milestoneId, alternative, events })),
+    choiceOutcomes: state.flatMap(({ predicate, value }) => {
+      if (predicate.kind !== 'outcome' || !predicate.choice_point || typeof value !== 'string') return []
+      const title = titles.get(predicate.choice_point) ?? predicate.choice_point
+      return [{ choicePointId: predicate.choice_point, title, outcome: value, summary: title + ': ' + value.replace(/[-_]+/g, ' ') }]
+    }),
+  }))
+}
 
 type GraphCacheEntry = { promise: Promise<StoryGraph>; controller: AbortController; waiters: number; settled: boolean }
 
@@ -292,12 +380,12 @@ export class StoryInspectorService {
       if (!validation.catalog || !Array.isArray(validation.catalog.records)) throw new Error('Native CLI did not return a Story catalog')
       const indexed = new Set(entries.map(e => e.path))
       const content = new Map(metrics.metrics?.contentFootprint?.authoredContent.map(e => [e.path, e.wordCount]) ?? [])
-      const records = canonicalRecords(validation.catalog.records, indexed, content)
+      const records = chronologicalRecords(canonicalRecords(validation.catalog.records, indexed, content), validation, metrics)
       return { revision, commitSha, draftSha, records, files: entries.map(({ path, size }) => ({ path, size, wordCount: content.get(path) })),
         diagnostics: validation.diagnostics.map(({ code, message, path }) => ({ code, message, ...(path && indexed.has(path) ? { path } : {}) })),
         valid: validation.success, readiness: stages(validation.readiness?.design), approvedReadiness: stages(validation.readiness?.approved),
         totalWordCount: metrics.metrics?.contentFootprint?.totalWordCount ?? null,
-        routes: (metrics.metrics?.routes ?? []).map(({ id, wordCount, totalMinutes }) => ({ id, wordCount, totalMinutes })),
+        routes: projectRoutes(metrics.metrics?.routes ?? [], records),
         stagedPaths, verifiedPaths }
     })
   }
@@ -307,6 +395,19 @@ export class StoryInspectorService {
     const entry = (await source.reader.entries(selected)).find(e => e.path === path)
     if (!entry) throw new StudioClientError(404, 'Story file not found')
     return { revision: selected, path, markdown: await source.reader.blob(entry) }
+  }
+  async scenes(key: ThreadKey, paths: string[], revision?: string): Promise<StoryScenes> {
+    const limit = sceneRequestLimit(paths)
+    if (limit) throw new StudioClientError(413, limit)
+    if (paths.some(path => !path.length || path.length > 1024)) throw new StudioClientError(400, 'Invalid Story file path')
+    const source = await this.source(key)
+    const { revision: selected } = await this.select(source, revision)
+    if (paths.some(path => !markdownPath(path))) throw new StudioClientError(404, 'Story file not found')
+    try { return await source.reader.scenes(selected, paths) }
+    catch (error) {
+      if (error instanceof StudioClientError) throw error
+      throw new StudioClientError(409, 'Story scenes could not be read from this revision.')
+    }
   }
   async checkpoints(key: ThreadKey): Promise<StoryCheckpoint[]> {
     await this.repos.resolveThread(key.ownerId, key.threadId)

@@ -29,7 +29,7 @@ const catalog: Catalog = {
     { id: 'range', wordCount: 42, totalMinutes: { min_minutes: 3.5, max_minutes: 8 } },
     { id: 'exact', wordCount: 42, totalMinutes: { min_minutes: 5, max_minutes: 5 } },
     { id: 'unknown', wordCount: null, totalMinutes: null },
-  ], stagedPaths: [], verifiedPaths: [], milestoneIds: [],
+  ].map(route => ({ ...route, completedEvents: [], chosenBranches: [], milestones: [], authoredContentIds: [], choiceOutcomes: [] })), stagedPaths: [], verifiedPaths: [], milestoneIds: [],
 }
 test('Story inspector has five tabs and Outline groups native records and activity', () => {
   const html = renderToStaticMarkup(<Inspector />)

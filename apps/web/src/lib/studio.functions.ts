@@ -241,6 +241,12 @@ export const getStoryFile = createServerFn({ method: 'GET' }).middleware([ownerB
   const { user, inspector } = await studioContext()
   return inspector.file({ ownerId: user.id, threadId: data.threadId }, data.path, data.revision)
 })
+export const getStoryScenes = createServerFn({ method: 'POST' }).middleware([ownerBoundary]).validator(z.object({
+  threadId: id, paths: z.array(z.string().min(1).max(1024)), revision: inspectorRevision,
+})).handler(async ({ data }) => {
+  const { user, inspector } = await studioContext()
+  return inspector.scenes({ ownerId: user.id, threadId: data.threadId }, data.paths, data.revision)
+})
 export const getStoryDiff = createServerFn({ method: 'GET' }).middleware([ownerBoundary]).validator(z.object({
   threadId: id, revision: inspectorRevision,
 })).handler(async ({ data }) => {
