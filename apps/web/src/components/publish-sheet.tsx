@@ -46,7 +46,7 @@ export function PublishSheet({ threadId, provider, disabled, loadPreview = getPu
     if (mutation.isPending) return
     setConfirmed(null); mutation.reset(); setOpen(next)
   }}>
-    <SheetTrigger render={<Button variant="ghost" size="sm" disabled={disabled} />}><GitPullRequest />Publish</SheetTrigger>
+    <SheetTrigger render={<Button variant="ghost" size="sm" aria-label="Publish" disabled={disabled} />}><GitPullRequest /><span className="chat-publish-label">Publish</span></SheetTrigger>
     <SheetContent side="right" closeLabel="Close Publish Sheet" className="w-[min(30rem,95vw)] gap-3">
       <SheetTitle>Publish Sheet</SheetTitle>
       <p className="text-sm text-muted-foreground">Publish a verified Story revision as a Draft {label}. Studio never merges or marks it ready.</p>

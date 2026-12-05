@@ -27,6 +27,6 @@ export const Route = createFileRoute('/stories/$storyId')({
   component: () => {
     const { identity, authMode } = Route.useRouteContext()
     const selected = Route.useLoaderData()
-    return <StudioShell user={identity} authMode={authMode}><StudioWorkspace selection={selected} /></StudioShell>
+    return <StudioShell user={identity} authMode={authMode} workspace>{navigation => <StudioWorkspace selection={selected} navigation={navigation} />}</StudioShell>
   },
 })

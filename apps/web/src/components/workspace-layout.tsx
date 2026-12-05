@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { PanelLeft, PanelLeftClose } from 'lucide-react'
+import { Maximize2, Minimize2, PanelLeft, PanelLeftClose, PanelRight, PanelRightClose } from 'lucide-react'
 import { IconButton } from './ui/icon-button'
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from './ui/sheet'
 import { Tabs, TabsList, TabsTrigger } from './ui/tabs'
 import type { InspectorSelection } from './story-inspector'
 
 const narrowQuery = '(width < 900px)'
-const clamp = (value: number) => Math.max(30, Math.min(70, value))
-function usePreference<T>(key: string, initial: T, parse: (raw: string) => T) {
+const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value))
+const sidebarBounds = { min: 180, max: 360, step: 10 }
+const ratioBounds = { min: 30, max: 70, step: 2 }
+function usePreference<T extends string | number | boolean>(key: string, initial: T, parse: (raw: string) => T) {
   const [value, setValue] = useState(initial)
   const [ready, setReady] = useState(false)
   useEffect(() => {
@@ -19,50 +21,122 @@ function usePreference<T>(key: string, initial: T, parse: (raw: string) => T) {
   }, [key, ready, value])
   return [value, setValue] as const
 }
+function numericPreference(raw: string, fallback: number, { min, max }: { min: number; max: number }) {
+  return raw.trim() && Number.isFinite(Number(raw)) ? clamp(Math.round(Number(raw)), min, max) : fallback
+}
 
-export function WorkspaceLayout({ sidebar, chat, inspector, inspectorRequest }: {
-  sidebar: (close: () => void) => ReactNode; chat: ReactNode; inspector: ReactNode; inspectorRequest?: InspectorSelection
+function SplitHandle({ label, controls, value, bounds, setValue, pointerValue }: {
+  label: string; controls: string; value: number; bounds: { min: number; max: number; step: number }
+  setValue: (value: number) => void; pointerValue: (x: number) => number | undefined
+}) {
+  const { min, max, step } = bounds
+  return <div role="separator" aria-label={label} aria-orientation="vertical" aria-valuemin={min} aria-valuemax={max}
+    aria-valuenow={value} aria-controls={controls} tabIndex={0} className="split-handle"
+    onKeyDown={event => {
+      const next = event.key === 'ArrowLeft' ? value - step : event.key === 'ArrowRight' ? value + step : event.key === 'Home' ? min : event.key === 'End' ? max : undefined
+      if (next !== undefined) { event.preventDefault(); setValue(clamp(next, min, max)) }
+    }}
+    onPointerDown={event => { if (event.button === 0) { event.currentTarget.focus(); event.currentTarget.setPointerCapture(event.pointerId) } }}
+    onPointerMove={event => {
+      if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
+      const next = pointerValue(event.clientX)
+      if (next !== undefined) setValue(clamp(Math.round(next), min, max))
+    }}
+    onPointerUp={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId) }} />
+}
+type InspectorMode = 'split' | 'collapsed' | 'maximized'
+type Navigation = (compact: boolean) => ReactNode
+
+export function WorkspaceLayout({ sidebar, navigation, chatHeader, chat, inspector, inspectorRequest }: {
+  sidebar: (close: () => void) => ReactNode; navigation?: Navigation; chatHeader?: ReactNode
+  chat: ReactNode; inspector: ReactNode; inspectorRequest?: InspectorSelection
 }) {
   const [collapsed, setCollapsed] = usePreference('studio.sidebarCollapsed', false, raw => raw === 'true')
-  const [ratio, setRatio] = usePreference('studio.chatRatio', 55, raw => Number.isFinite(Number(raw)) ? clamp(Number(raw)) : 55)
+  const [width, setWidth] = usePreference('studio.sidebarWidth', 240, raw => numericPreference(raw, 240, sidebarBounds))
+  const [ratio, setRatio] = usePreference('studio.chatRatio', 55, raw => numericPreference(raw, 55, ratioBounds))
+  const [mode, setMode] = usePreference<InspectorMode>('studio.inspectorMode', 'split', raw => raw === 'collapsed' || raw === 'maximized' ? raw : 'split')
   const [narrow, setNarrow] = useState(false)
   const [drawer, setDrawer] = useState(false)
   const [tab, setTab] = useState<'chat' | 'inspector'>('chat')
+  const panes = useRef<HTMLDivElement>(null)
   const split = useRef<HTMLDivElement>(null)
-  // Explicit navigation from Chat must reveal the requested Inspector view on mobile.
-  useEffect(() => { if (inspectorRequest) setTab('inspector') }, [inspectorRequest])
+  const inspectorCollapsed = mode === 'collapsed'
+  const inspectorMaximized = mode === 'maximized'
+  // Explicit navigation from Chat must reveal the requested Inspector view.
+  useEffect(() => {
+    if (inspectorRequest) {
+      setTab('inspector')
+      if (!window.matchMedia(narrowQuery).matches) setMode(current => current === 'collapsed' ? 'split' : current)
+    }
+  }, [inspectorRequest, setMode])
   useEffect(() => {
     const media = window.matchMedia(narrowQuery)
     const sync = () => { setNarrow(media.matches); if (!media.matches) setDrawer(false) }
     sync(); media.addEventListener('change', sync)
     return () => media.removeEventListener('change', sync)
   }, [])
+  useEffect(() => {
+    function shortcut(event: KeyboardEvent) {
+      if (narrow || event.defaultPrevented || event.repeat || event.isComposing || event.shiftKey ||
+        !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'b') return
+      // Leave native editing shortcuts and modal interactions alone.
+      if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="dialog"], [role="alertdialog"]')) return
+      event.preventDefault()
+      if (event.altKey) setMode(current => current === 'collapsed' ? 'split' : 'collapsed')
+      else setCollapsed(current => !current)
+    }
+    window.addEventListener('keydown', shortcut)
+    return () => window.removeEventListener('keydown', shortcut)
+  }, [narrow, setCollapsed, setMode])
+  const toggleSidebar = () => setCollapsed(current => !current)
+  const chatHidden = narrow ? tab !== 'chat' : inspectorMaximized
+  const inspectorHidden = narrow ? tab !== 'inspector' : false
+  const inspectorBodyHidden = !narrow && inspectorCollapsed
+
   return <Sheet open={narrow && drawer} onOpenChange={setDrawer}><div className="workspace-body">
-    <div className="workspace-navigation">
-      {narrow ? <SheetTrigger render={<IconButton label="Open Stories and Threads"><PanelLeft /></IconButton>} /> :
-        <IconButton label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} aria-expanded={!collapsed} onClick={() => setCollapsed(v => !v)}>
-          {collapsed ? <PanelLeft /> : <PanelLeftClose />}
-        </IconButton>}
-      {narrow && <Tabs value={tab} onValueChange={value => { if (value === 'chat' || value === 'inspector') setTab(value) }}>
+    {narrow && <div className="workspace-navigation pane-header">
+      <SheetTrigger render={<IconButton label="Open Stories and Threads"><PanelLeft /></IconButton>} />
+      <Tabs value={tab} onValueChange={value => { if (value === 'chat' || value === 'inspector') setTab(value) }}>
         <TabsList><TabsTrigger value="chat" id="workspace-chat-tab" aria-controls="workspace-chat">Chat</TabsTrigger><TabsTrigger value="inspector" id="workspace-inspector-tab" aria-controls="workspace-inspector">Inspector</TabsTrigger></TabsList>
-      </Tabs>}
-    </div>
-    <div className="workspace-panes">
-      {!narrow && !collapsed && <aside className="sidebar" aria-label="Stories and Threads">{sidebar(() => {})}</aside>}
-        <SheetContent><SheetTitle>Stories and Threads</SheetTitle><div className="min-h-0 flex-1 overflow-auto pt-3">{sidebar(() => setDrawer(false))}</div></SheetContent>
-      <div ref={split} className="workspace-split" style={{ gridTemplateColumns: narrow ? 'minmax(0, 1fr)' : `minmax(0, ${ratio}fr) 8px minmax(0, ${100 - ratio}fr)` }}>
-        <section id="workspace-chat" className="chat" role={narrow ? 'tabpanel' : undefined} aria-labelledby={narrow ? 'workspace-chat-tab' : undefined} aria-label={narrow ? undefined : 'Chat'} hidden={narrow && tab !== 'chat'}>{chat}</section>
-        {!narrow && <div role="separator" aria-label="Resize Chat and Inspector" aria-orientation="vertical" aria-valuemin={30} aria-valuemax={70} aria-valuenow={ratio} aria-controls="workspace-chat workspace-inspector" tabIndex={0}
-          className="split-handle" onKeyDown={event => {
-            const next = event.key === 'ArrowLeft' ? ratio - 2 : event.key === 'ArrowRight' ? ratio + 2 : event.key === 'Home' ? 30 : event.key === 'End' ? 70 : undefined
-            if (next !== undefined) { event.preventDefault(); setRatio(clamp(next)) }
-          }} onPointerDown={event => { if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId) }}
-          onPointerMove={event => {
-            if (!event.currentTarget.hasPointerCapture(event.pointerId) || !split.current) return
-            const bounds = split.current.getBoundingClientRect()
-            if (bounds.width > 8) setRatio(clamp(Math.round(100 * (event.clientX - bounds.left - 4) / (bounds.width - 8))))
-          }} onPointerUp={event => { if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId) }} />}
-        <section id="workspace-inspector" className="inspector" role={narrow ? 'tabpanel' : undefined} aria-labelledby={narrow ? 'workspace-inspector-tab' : undefined} aria-label={narrow ? undefined : 'Story inspector'} hidden={narrow && tab !== 'inspector'}>{inspector}</section>
+      </Tabs>
+    </div>}
+    <div ref={panes} className="workspace-panes">
+      {!narrow && <>
+        <div className="sidebar workspace-sidebar" data-collapsed={collapsed} style={{ width: collapsed ? 40 : width }}>
+          <div className="pane-header sidebar-header">
+            <IconButton label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} aria-expanded={!collapsed} aria-controls="workspace-sidebar"
+              aria-keyshortcuts="Control+B Meta+B" onClick={toggleSidebar}>{collapsed ? <PanelLeft /> : <PanelLeftClose />}</IconButton>
+            {!collapsed && <strong>NovelTea Studio</strong>}
+          </div>
+          <aside id="workspace-sidebar" className="sidebar-content" aria-label="Stories and Threads" hidden={collapsed}>{!collapsed && sidebar(() => {})}</aside>
+          {navigation?.(collapsed)}
+        </div>
+        {!collapsed && <SplitHandle label="Resize sidebar" controls="workspace-sidebar" value={width} bounds={sidebarBounds} setValue={setWidth}
+          pointerValue={x => panes.current ? x - panes.current.getBoundingClientRect().left - 2 : undefined} />}
+      </>}
+      <SheetContent className="workspace-drawer"><SheetTitle>Stories and Threads</SheetTitle><div className="sidebar-content pt-3">{sidebar(() => setDrawer(false))}</div>{navigation?.(false)}</SheetContent>
+      <div ref={split} className="workspace-split" style={{ gridTemplateColumns: narrow || inspectorMaximized ? 'minmax(0, 1fr)' :
+        inspectorCollapsed ? 'minmax(0, 1fr) 40px' : `minmax(0, ${ratio}fr) 4px minmax(0, ${100 - ratio}fr)` }}>
+        <section id="workspace-chat" className="chat" role={narrow ? 'tabpanel' : undefined} aria-labelledby={narrow ? 'workspace-chat-tab' : undefined}
+          aria-label={narrow ? undefined : 'Chat'} hidden={chatHidden}>
+          {chatHeader && <div className="pane-header chat-header">{chatHeader}</div>}{chat}
+        </section>
+        {!narrow && mode === 'split' && <SplitHandle label="Resize Chat and Inspector" controls="workspace-chat workspace-inspector"
+          value={ratio} bounds={ratioBounds} setValue={setRatio} pointerValue={x => {
+            const bounds = split.current?.getBoundingClientRect()
+            return bounds && bounds.width > 4 ? 100 * (x - bounds.left - 2) / (bounds.width - 4) : undefined
+          }} />}
+        <section id="workspace-inspector" className="inspector" role={narrow ? 'tabpanel' : undefined} aria-labelledby={narrow ? 'workspace-inspector-tab' : undefined}
+          aria-label={narrow ? undefined : 'Story inspector'} hidden={inspectorHidden} data-collapsed={inspectorBodyHidden}>
+          {!narrow && <div className="pane-header inspector-header">
+            {!inspectorCollapsed && <><strong className="min-w-0 flex-1 truncate">Story Inspector</strong>
+              <IconButton label={inspectorMaximized ? 'Restore Inspector' : 'Maximize Inspector'} aria-pressed={inspectorMaximized}
+                onClick={() => setMode(current => current === 'maximized' ? 'split' : 'maximized')}>{inspectorMaximized ? <Minimize2 /> : <Maximize2 />}</IconButton></>}
+            <IconButton label={inspectorCollapsed ? 'Expand Inspector' : 'Collapse Inspector'} aria-expanded={!inspectorCollapsed} aria-controls="workspace-inspector-content"
+              aria-keyshortcuts="Control+Alt+B Meta+Alt+B" onClick={() => setMode(current => current === 'collapsed' ? 'split' : 'collapsed')}>{inspectorCollapsed ? <PanelRight /> : <PanelRightClose />}</IconButton>
+          </div>}
+          <div id="workspace-inspector-content" className="inspector-pane-content" hidden={inspectorBodyHidden}>{inspector}</div>
+        </section>
       </div>
     </div>
   </div></Sheet>

@@ -27,7 +27,7 @@ import { workerFixture } from './worker-fixture'
 import { gitHostFixture } from './git-host-fixture'
 import { localModelFixture } from './local-model-fixture'
 
-import { openGeneralSettings } from './shell-fixture'
+import { openGeneralSettings, openWorkspaceNavigation } from './shell-fixture'
 
 const artifacts = resolve('../../.local/ui-qa')
 const record = (type: string, name: string, fields: string, body: string) =>
@@ -360,6 +360,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await page.keyboard.press('Escape')
     await page.getByRole('menu').waitFor({ state: 'hidden' })
     const remoteRequestsBeforeCatalog = host.requests.length
+    await openWorkspaceNavigation(page)
     await page.getByRole('link', { name: 'Repositories', exact: true }).click()
     await page.getByText('No registered repositories.', { exact: false }).waitFor()
     assert.equal(host.requests.length, remoteRequestsBeforeCatalog, 'Registered catalog must not enumerate providers')
@@ -648,7 +649,7 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     }
     // Managed Story: real discovery, selective Foundation protection and historical rewind/fork.
     async function navigation(name: string) {
-      if (mobile) await page.getByRole('button', { name: 'Open Stories and Threads' }).click()
+      await openWorkspaceNavigation(page)
       await page.getByRole(name === 'New Story' || name === 'New Thread' ? 'button' : 'link', { name, exact: true }).click()
     }
     await navigation('New Story')
@@ -726,7 +727,8 @@ test('offline production split Web (' + device + ', ' + provider + '): real work
     await pauseCheckpoint.getByRole('button', { name: 'Rewind', exact: true }).click()
     const rewind = page.getByRole('dialog', { name: 'Rewind Thread' })
     await rewind.getByRole('checkbox', { name: 'Quiet tension.' }).check()
-    steps.push(pass, finish)
+    // Foundation clearance is already present at the rewound approval checkpoint.
+    steps.push(finish)
     await rewind.getByRole('button', { name: 'Approve selected decisions' }).click()
     await rewind.waitFor({ state: 'hidden' })
     await chatTab()
@@ -992,7 +994,7 @@ for (const mobile of [false, true]) {
         await page.emulateMedia({ colorScheme: 'dark' })
       }
       async function nav(name: string) {
-        if (mobile && await page.getByRole('button', { name: 'Open Stories and Threads' }).count()) await page.getByRole('button', { name: 'Open Stories and Threads' }).click()
+        await openWorkspaceNavigation(page)
         await page.getByRole(name === 'New Story' || name === 'New Thread' ? 'button' : 'link', { name, exact: true }).click()
       }
       const header = page.locator('.chat-header')
@@ -1039,9 +1041,12 @@ for (const mobile of [false, true]) {
       await page.getByRole('alertdialog').getByRole('button', { name: 'Delete Thread' }).click()
       await header.getByText('No Thread selected', { exact: true }).waitFor()
       const managedStoryUrl = page.url()
+      await openWorkspaceNavigation(page)
       await page.getByRole('button', { name: 'Archive Story', exact: true }).click()
+      await openWorkspaceNavigation(page)
       await page.getByRole('button', { name: 'Restore Story', exact: true }).waitFor()
-      await page.getByRole('link', { name: 'NovelTea Studio home' }).click()
+      await openWorkspaceNavigation(page)
+      await page.getByRole('link', { name: /^(Dashboard|NovelTea Studio home)$/ }).click()
       const dashboardStories = page.getByRole('region', { name: 'Stories', exact: true })
       await dashboardStories.getByRole('link', { name: 'View all' }).waitFor()
       assert.equal(await dashboardStories.getByRole('link', { name: /Managed Story/ }).count(), 0)
@@ -1051,9 +1056,13 @@ for (const mobile of [false, true]) {
       assert.equal(await page.getByRole('link', { name: /Managed Story/ }).count(), 0)
       await page.getByRole('button', { name: 'Show archives' }).click()
       await page.getByRole('link', { name: /Managed Story.*Archived/ }).click()
+      await header.getByText('Managed Story', { exact: true }).waitFor()
+      await openWorkspaceNavigation(page)
       await page.getByRole('button', { name: 'Restore Story', exact: true }).click()
+      await openWorkspaceNavigation(page)
       await page.getByRole('button', { name: 'Archive Story', exact: true }).waitFor()
       assert.equal(page.url(), managedStoryUrl)
+      await openWorkspaceNavigation(page)
       await page.getByRole('link', { name: 'Repositories', exact: true }).click()
       await page.getByRole('link', { name: 'Add repository', exact: true }).click()
       await page.getByLabel('Absolute Git repository path').fill(source)
@@ -1068,7 +1077,8 @@ for (const mobile of [false, true]) {
       assert.equal(page.url(), localRepoUrl)
       await page.getByRole('button', { name: 'Restore Repository', exact: true }).click()
       await page.getByRole('button', { name: 'Archive Repository', exact: true }).waitFor()
-      await page.getByRole('link', { name: 'NovelTea Studio home' }).click()
+      await openWorkspaceNavigation(page)
+      await page.getByRole('link', { name: /^(Dashboard|NovelTea Studio home)$/ }).click()
       await nav('New Story')
       await page.getByLabel('Title', { exact: true }).fill('Connected Story')
       await page.getByRole('combobox', { name: 'Repository' }).click()
@@ -1294,7 +1304,8 @@ for (const mobile of [false, true]) {
       await pausedCheckpoint.getByRole('button', { name: 'Rewind', exact: true }).click()
       const rewind = page.getByRole('dialog', { name: 'Rewind Thread' })
       await rewind.getByRole('checkbox', { name: 'Quiet tension.' }).check()
-      model.actions.push(reviewPass, done)
+      // Foundation clearance is already present at the rewound approval checkpoint.
+      model.actions.push(done)
       await rewind.getByRole('button', { name: 'Approve selected decisions' }).click()
       await rewind.waitFor({ state: 'hidden' })
       await chat()
@@ -1315,12 +1326,15 @@ for (const mobile of [false, true]) {
       // above may still be awaiting an Author response and must not be deleted.
       await nav('Managed Story')
       await header.getByText('Managed Story', { exact: true }).waitFor()
+      await openWorkspaceNavigation(page)
       await page.getByRole('button', { name: 'Delete Story', exact: true }).click()
       const deleteStory = page.getByRole('alertdialog')
       await deleteStory.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await openWorkspaceNavigation(page)
       await page.getByRole('button', { name: 'Delete Story', exact: true }).click()
       await deleteStory.getByRole('button', { name: 'Delete Story', exact: true }).click()
       await page.getByRole('heading', { name: 'Dashboard', exact: true }).waitFor()
+      await openWorkspaceNavigation(page)
       await page.getByRole('link', { name: 'Repositories', exact: true }).click()
       const managedRepo = page.getByRole('link', { name: /Studio-managed/ }).first()
       const removedRepo = await managedRepo.getAttribute('href')

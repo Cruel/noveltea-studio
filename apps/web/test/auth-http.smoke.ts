@@ -244,7 +244,8 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
     await page.getByRole('button', { name: 'Cancel', exact: true }).click()
     // Account navigation must keep the document alive (client-side routing).
     await page.evaluate(() => { document.documentElement.dataset.accountNavigation = 'same-document' })
-    await page.getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('navigation', { name: 'Studio navigation' }).getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('menuitem', { name: 'Sign out', exact: true }).waitFor()
     await page.getByRole('menuitem', { name: 'Settings' }).click()
     await page.waitForURL(url => url.pathname === '/settings' && url.searchParams.get('returnTo')?.startsWith(storyPath + '/') === true)
     assert.equal(await page.locator('html').getAttribute('data-account-navigation'), 'same-document')

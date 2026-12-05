@@ -3,7 +3,7 @@ import { Link, useLocation } from '@tanstack/react-router'
 import { useQueryClient } from '@tanstack/react-query'
 import { Avatar } from '@base-ui/react/avatar'
 import { Menu } from '@base-ui/react/menu'
-import { BookOpen, LogOut, Settings } from 'lucide-react'
+import { BookOpen, FolderGit2, House, LogOut, Settings } from 'lucide-react'
 import { workspaceReturnPath } from '../lib/workspace-path'
 import { createAuthClient } from 'better-auth/react'
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from './ui/dropdown-menu'
@@ -13,9 +13,13 @@ import { OwnerActivity } from './owner-activity'
 const auth = createAuthClient()
 type Identity = { id: string; name: string; email: string; image?: string | null }
 
-export function StudioShell({ user, authMode, children }: {
-  user: Identity; authMode: 'local' | 'oauth'; children: ReactNode
-}) {
+type ShellProps = { user: Identity; authMode: 'local' | 'oauth' } & (
+  { workspace?: false; children: ReactNode } |
+  { workspace: true; children: (navigation: (compact: boolean) => ReactNode) => ReactNode }
+)
+
+export function StudioShell(props: ShellProps) {
+  const { user, authMode } = props
   const queryClient = useQueryClient()
   const returnTo = useLocation({ select: location => workspaceReturnPath(location.pathname) })
   const [signingOut, setSigningOut] = useState(false)
@@ -41,21 +45,16 @@ export function StudioShell({ user, authMode, children }: {
       setSigningOut(false)
     }
   }
-  return <div className="studio-shell">
-    <header className="studio-header">
-      <Link to="/" className="flex min-w-0 items-center gap-2 rounded-sm font-semibold no-underline text-foreground" aria-label="NovelTea Studio home">
-        <BookOpen className="size-5 shrink-0" aria-hidden="true" /><span className="truncate">NovelTea Studio</span>
-      </Link>
-      <Link to="/repos" className="ml-auto text-sm text-muted-foreground hover:text-foreground">Repositories</Link>
-      <DropdownMenu>
+  function account(workspace = false, compact = false) {
+    return <DropdownMenu>
         <DropdownMenuTrigger aria-label="Account" disabled={signingOut}
           className="shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background">
-          <Avatar.Root className="relative flex size-8 overflow-hidden rounded-full bg-muted text-muted-foreground">
+          <Avatar.Root className="relative flex size-7 overflow-hidden rounded-full bg-muted text-muted-foreground">
             {authMode === 'oauth' && user.image && <Avatar.Image src={user.image} alt="" referrerPolicy="no-referrer" className="size-full object-cover" />}
             <Avatar.Fallback className="flex size-full items-center justify-center text-xs font-semibold" delay={0}>{initials}</Avatar.Fallback>
           </Avatar.Root>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-64 max-w-[calc(100vw-1rem)] motion-reduce:animate-none motion-reduce:transition-none">
+        <DropdownMenuContent side={workspace ? (compact ? 'right' : 'top') : 'bottom'} align={workspace ? 'start' : 'end'} className="w-64 max-w-[calc(100vw-1rem)] motion-reduce:animate-none motion-reduce:transition-none">
           <div className="min-w-0 px-2 py-1.5">
             <p className="truncate font-medium" title={user.name}>{user.name || (authMode === 'local' ? 'Local workspace' : user.email)}</p>
             <p className="truncate text-xs text-muted-foreground" title={authMode === 'oauth' ? user.email : undefined}>{authMode === 'local' ? 'Local workspace' : user.email}</p>
@@ -68,8 +67,23 @@ export function StudioShell({ user, authMode, children }: {
           </>}
         </DropdownMenuContent>
       </DropdownMenu>
-    </header>
+  }
+  function navigation(compact: boolean) {
+    return <nav aria-label="Studio navigation" className="sidebar-rail" data-compact={compact}>
+      <Link to="/" className="rail-link" aria-label="Dashboard" title="Dashboard"><House />{!compact && <span>Dashboard</span>}</Link>
+      <Link to="/repos" className="rail-link" aria-label="Repositories" title="Repositories"><FolderGit2 />{!compact && <span>Repositories</span>}</Link>
+      <div className="rail-account">{account(true, compact)}{!compact && <span className="truncate text-muted-foreground">{user.name || (authMode === 'local' ? 'Local workspace' : user.email)}</span>}</div>
+    </nav>
+  }
+  return <div className="studio-shell">
+    {!props.workspace && <header className="studio-header">
+      <Link to="/" className="flex min-w-0 items-center gap-2 rounded-sm font-semibold no-underline text-foreground" aria-label="NovelTea Studio home">
+        <BookOpen className="size-4 shrink-0" aria-hidden="true" /><span className="truncate">NovelTea Studio</span>
+      </Link>
+      <Link to="/repos" className="ml-auto text-muted-foreground hover:text-foreground">Repositories</Link>
+      {account()}
+    </header>}
     {error && <p role="alert" className="shrink-0 px-4 py-2 text-destructive">{error}</p>}
-    <OwnerActivity ownerId={user.id}>{children}</OwnerActivity>
+    <OwnerActivity ownerId={user.id}>{props.workspace ? props.children(navigation) : props.children}</OwnerActivity>
   </div>
 }
