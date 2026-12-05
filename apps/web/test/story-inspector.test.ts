@@ -164,6 +164,8 @@ test('inspector exposes native authored-content and route metrics and related co
     ])
     assert.deepEqual(catalog.records.find(r => r.id === 'milestone.note-decided')?.fulfillment, { any_of: [['event.share-note']] })
     assert.deepEqual(catalog.records.find(r => r.id === 'event.share-note')?.arcs, ['arc.warn-harbor'])
+    assert.equal(catalog.records.find(r => r.id === 'event.share-note')?.hasBranchAlternatives, true)
+    assert.equal(catalog.records.find(r => r.id === 'event.find-note')?.hasBranchAlternatives, false)
     assert.deepEqual(catalog.records.find(r => r.id === 'authored-content.note-text')?.events, ['event.find-note', 'event.share-note'])
     assert.equal(catalog.records.find(r => r.id === 'authored-content.note-text')?.chronologyLayer, 0)
     assert.ok(catalog.routes.length >= 2)

@@ -282,3 +282,22 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .rail-archive-children { margin-left: 10px; padding-left: 4px; border-left: 1px solid var(--border); }
 .rail-empty { color: var(--muted-foreground); font-size: 12px; padding: 4px 8px; }
 @media (hover: none), (pointer: coarse) { .rail-row-action { opacity: 1; } }
+
+/* Continuous Story manuscript; the controls remain visible while reading. */
+.story-manuscript { min-width: 0; }
+.reader-toolbar { position: sticky; top: 0; z-index: 1; background: var(--background); border-bottom: 1px solid var(--border); padding: 8px; display: grid; gap: 5px; font-size: 12px; }
+.reader-route-option > span:first-child { min-width: 0; flex-shrink: 1; white-space: normal; }
+.reader-manuscript-body { max-width: 76ch; margin-inline: auto; padding: 16px clamp(12px, 3vw, 32px) 32px; display: grid; gap: 22px; }
+.reader-chapter { display: grid; gap: 16px; min-width: 0; }
+.reader-chapter > h2 { font-size: 19px; font-weight: 650; overflow-wrap: anywhere; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+.reader-entry-header { display: flex; align-items: center; gap: 4px; justify-content: space-between; }
+.reader-entry-header h3 { min-width: 0; font-size: 13px; color: var(--muted-foreground); font-weight: 600; overflow-wrap: anywhere; }
+.reader-actions { display: flex; flex: none; }
+.reader-scene .markdown-source { font-size: 15px; line-height: 1.8; }
+.reader-scene .markdown-source p { margin-block: 0.8em; }
+.reader-branches { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; font-size: 12px; margin-block: 4px; }
+.reader-branches [data-slot=badge] { max-width: 100%; white-space: normal; height: auto; overflow-wrap: anywhere; }
+.reader-beat { display: grid; gap: 6px; padding: 9px 11px; background: var(--muted); border-radius: 6px; overflow-wrap: anywhere; font-size: 13px; }
+.reader-beat dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; }
+.reader-beat dt { color: var(--muted-foreground); }
+.reader-beat ul { list-style: disc; padding-left: 16px; }

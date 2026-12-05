@@ -110,7 +110,7 @@ export function validateStoryGraphManifest(
 
 type Entry = { path: string; size: number; oid: string }
 type NativeRecord = { path: string; metadata: Partial<Pick<StoryRecord,
-  'id' | 'type' | 'title' | 'status' | 'arcs' | 'events' | 'fulfillment' | 'participants' | 'consequences'>> }
+  'id' | 'type' | 'title' | 'status' | 'arcs' | 'events' | 'fulfillment' | 'participants' | 'consequences'>> & { steps?: unknown } }
 type NativeChronology = { id: string; path: string; chronologyLayer: number | null }
 type NativeRoute = Omit<StoryRoute, 'choiceOutcomes'> & {
   state: { predicate: { kind: string; choice_point?: string }; value: unknown }[]
@@ -271,6 +271,8 @@ const canonicalRecords = (records: readonly NativeRecord[], indexed: ReadonlySet
         ...(fulfillmentLinks(metadata.fulfillment) ? { fulfillment: { any_of: metadata.fulfillment.any_of } } : {}),
         ...(stringArray(metadata.participants) ? { participants: metadata.participants } : {}),
         ...(stringArray(metadata.consequences) ? { consequences: metadata.consequences } : {}),
+        ...(metadata.type === 'event' && Array.isArray(metadata.steps) ? { hasBranchAlternatives: metadata.steps.some(step =>
+          isPlainObject(step) && Array.isArray(step.branches) && step.branches.length > 1) } : {}),
         ...(wordCounts ? { wordCount: wordCounts.get(path) } : {}) }]
       : [])
 

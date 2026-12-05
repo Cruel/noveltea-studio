@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { InspectorRevision, InspectorSelection, InspectorTab } from './story-inspector'
+import { FULL_READING_SEQUENCE, type InspectorRevision, type InspectorSelection, type InspectorTab } from './story-inspector'
 
 const tabs = z.enum(['read', 'outline', 'files', 'graph', 'diff', 'history'])
 const schemas = {
@@ -7,7 +7,7 @@ const schemas = {
   file: z.string().min(1).max(1024).refine(path =>
     !/[\x00-\x1f\x7f\uFFFD\\]/.test(path) && path.split('/').every(part => part && !part.startsWith('.')) && path.endsWith('.md')),
   record: z.string().max(256).regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*\.[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/),
-  route: z.string().regex(/^xxh3-128:[a-f0-9]{32}$/),
+  route: z.union([z.literal(FULL_READING_SEQUENCE), z.string().regex(/^xxh3-128:[a-f0-9]{32}$/)]),
   rev: z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/),
   scope: z.enum(['focused', 'related']),
 }

@@ -4,8 +4,9 @@ export type StoryRecord = {
   id: string; type: string; title: string; status: string; path: string; wordCount?: number
   chronologyLayer?: number | null
   arcs?: string[]; events?: string[]; fulfillment?: { any_of: string[][] }
-  participants?: string[]; consequences?: string[]
+  participants?: string[]; consequences?: string[]; hasBranchAlternatives?: boolean
 }
+export const FULL_READING_SEQUENCE = 'full'
 export const MAX_STORY_FILES = 10000
 // Fit both embedded and remote calls inside the worker's 1 MiB request
 // envelope, reserving space for the bounded owner/revision/operation fields.

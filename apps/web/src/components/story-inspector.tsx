@@ -1,6 +1,7 @@
 import { PanelSkeleton } from './ui/panel-skeleton'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { SafeMarkdown } from './safe-markdown'
+import { SafeMarkdown, splitMarkdownFrontmatter } from './safe-markdown'
+import { StoryReader, formatDuration } from './story-reader'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronRight, Network, FolderTree, RotateCcw } from 'lucide-react'
 import { Collapsible } from '@base-ui/react/collapsible'
@@ -16,7 +17,7 @@ import type { ThreadView } from '../lib/turn-service'
 import { getStagedDiff, getThreadView, postFork, postResume } from '../lib/turn-client'
 import { getStoryCatalog, getStoryDiff, getStoryFile, getStoryCheckpoints, getStoryHistory } from '../lib/studio.functions'
 import { subscribeThreadEvents, threadEventRefreshesView } from '../lib/thread-events'
-import { applyInspectorEvent, inspectorEventRefreshesCatalog, recordHighlights, snapshotActivity, type Activity, type Catalog, type DurationRange, type InspectorTab, type TraceHighlight, type Highlight, type StoryDiff, type StoryFile, type StoryRecord } from '../lib/story-inspector'
+import { applyInspectorEvent, inspectorEventRefreshesCatalog, recordHighlights, snapshotActivity, type Activity, type Catalog, type InspectorTab, type TraceHighlight, type Highlight, type StoryDiff, type StoryFile, type StoryRecord } from '../lib/story-inspector'
 
 const groups: Record<string, string> = {
   'creative-direction': 'Creative Direction', arc: 'Arcs', milestone: 'Milestones', character: 'Characters',
@@ -34,11 +35,6 @@ function Disclosure({ title, children, defaultOpen = false }: { title: React.Rea
   </Collapsible.Root>
 }
 const highlightClasses = { working: 'bg-working-bg text-working', staged: 'bg-staged-bg text-staged', verified: 'bg-verified-bg text-verified' }
-
-function formatDuration(range: DurationRange | null): string {
-  if (!range || !Number.isFinite(range.min_minutes) || !Number.isFinite(range.max_minutes)) return 'Unknown'
-  return range.min_minutes === range.max_minutes ? String(range.min_minutes) : `${range.min_minutes}–${range.max_minutes}`
-}
 
 export function Outline({ catalog, highlights, open, traceHighlight, onFocusGraph }: {
   catalog: Catalog; highlights: Record<string, Highlight>; open: (path: string) => void
@@ -153,7 +149,7 @@ function FileTree({ tree, selected, select }: { tree: Tree; selected?: string; s
   </ul>
 }
 export function Explorer({ files, selected, select, markdown }: { files: StoryFile[]; selected?: string; select: (path: string) => void; markdown?: string }) {
-  const match = markdown?.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)
+  const document = markdown === undefined ? undefined : splitMarkdownFrontmatter(markdown)
   const [treeOpen, setTreeOpen] = useState(true)
   const tree = useMemo(() => fileTree(files), [files])
   return <div className="story-files">
@@ -166,8 +162,8 @@ export function Explorer({ files, selected, select, markdown }: { files: StoryFi
         {!files.length && <p className="hint">No Story Markdown files.</p>}</aside>}
       <article key={selected} className="story-reader">
         {!selected ? <p className="hint">Select a Story file to read.</p> : markdown === undefined ? <PanelSkeleton label="Loading file…" /> : <>
-          {match && <Disclosure title="YAML frontmatter"><pre>{match[1]}</pre></Disclosure>}
-          <SafeMarkdown>{match ? markdown.slice(match[0].length) : markdown}</SafeMarkdown>
+          {document?.frontmatter !== undefined && <Disclosure title="YAML frontmatter"><pre>{document.frontmatter}</pre></Disclosure>}
+          <SafeMarkdown>{document!.body}</SafeMarkdown>
         </>}
       </article>
     </div>
@@ -214,27 +210,6 @@ export function Diff({ diff }: { diff: StoryDiff }) {
     {diff.files.map(file => <Disclosure key={file.path} title={file.path} defaultOpen>{layout === 'split' ? <SplitPatch patch={file.patch} /> : <pre className="story-patch">{file.patch.split('\n').map((line, i) =>
       <span key={i} className={line.startsWith('+') ? 'diff-added' : line.startsWith('-') ? 'diff-removed' : line.startsWith('@@') ? 'diff-hunk' : undefined}>{line}{'\n'}</span>)}</pre>}</Disclosure>)}
     {!diff.files.length && <p className="hint">No Story changes in this revision.</p>}
-  </div>
-}
-
-/** Route selection seam for the full Story Reader (#74). The catalog is
- * the authority for witnessed routes; never invent a route from an ID. */
-export function ReadingRoutes({ catalog, routeId, onRouteChange }: {
-  catalog?: Catalog; routeId?: string; onRouteChange: (route: string) => void
-}) {
-  if (!catalog) return <PanelSkeleton label="Loading Story routes…" />
-  const route = catalog.routes.find(candidate => candidate.id === routeId) ?? catalog.routes[0]
-  const options = catalog.routes.map((candidate, i) => ({ value: candidate.id, label: 'Route ' + (i + 1) }))
-  return <div className="story-inspector-body">
-    {routeId && !catalog.routes.some(candidate => candidate.id === routeId) &&
-      <Alert variant="destructive">This reading route is no longer available. Showing the available Story routes.</Alert>}
-    {!route ? <p className="hint">No witnessed Story routes yet.</p> : <>
-      <Select items={options} value={route.id} onValueChange={value => { if (value) onRouteChange(value) }}>
-        <SelectTrigger aria-label="Reading route"><SelectValue /></SelectTrigger>
-        <SelectContent>{options.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
-      </Select>
-      <p>{route.wordCount ?? 'Unknown'} authored words · {formatDuration(route.totalMinutes)} min</p>
-    </>}
   </div>
 }
 
@@ -501,9 +476,11 @@ function ConnectedInspector({ storyId, threadId, traceHighlight, onForked, readO
     </> : tab === 'read' ? <>
       {readerRevision && pinnedCatalogQuery.error ? <>
         <Alert variant="destructive">This Story revision is unavailable.</Alert>
-      </> : !readerRevision && query.error ? null : <ReadingRoutes catalog={readerRevision ? pinnedCatalogQuery.data : catalog}
+      </> : !readerRevision && query.error ? null : <StoryReader threadId={threadId} catalog={readerRevision ? pinnedCatalogQuery.data : catalog}
         routeId={search.route}
-        onRouteChange={route => push({ ...search, tab: 'read', route })} />}
+        onRouteChange={route => push({ ...search, tab: 'read', route })}
+        onOpenFile={record => openFile(record.path, record.id, readerRevision)}
+        onFocusGraph={record => push({ tab: 'graph', record: record.id, rev: readerRevision })} />}
     </> : !catalog && !(tab === 'diff' && revision) ? <PanelSkeleton label="Loading Story…" /> : <>
       {tab === 'outline' && catalog && <Outline catalog={catalog} highlights={recordHighlights(catalog, activity)} traceHighlight={traceHighlight} onFocusGraph={openGraph} open={path => openFile(path, catalog.records.find(r => r.path === path)?.id)} />}
       {tab === 'diff' && <div className="story-inspector-body"><Select items={revisionOptions} value={revision ?? ''} onValueChange={value => openDiff(value || undefined)}>

@@ -14,10 +14,11 @@ Object.assign(globalThis, { window: dom.window, document: dom.window.document, l
   getComputedStyle: dom.window.getComputedStyle.bind(dom.window), requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
   cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window) })
 const { Inspector: ConnectedInspector, Outline, Explorer, Diff } = await import('../src/components/story-inspector')
+const { StoryReader } = await import('../src/components/story-reader')
 const { useEffect, useState } = await import('react')
 const { selectionSearch, selectionApproval, validateInspectorSearch } = await import('../src/lib/inspector-navigation')
 import type { InspectorApproval, InspectorSearch } from '../src/lib/inspector-navigation'
-import type { InspectorSelection, TraceHighlight } from '../src/lib/story-inspector'
+import type { InspectorSelection, StoryRecord, StoryScenes, TraceHighlight } from '../src/lib/story-inspector'
 const { QueryClient, QueryClientProvider } = await import('@tanstack/react-query')
 const { render, cleanup, screen, waitFor, act } = await import('@testing-library/react')
 const { default: userEvent } = await import('@testing-library/user-event')
@@ -303,7 +304,7 @@ test('direct pinned Explorer navigation uses only its own catalog even when the 
 
 test('Read route selection is URL-controlled and stale witnessed routes fall back visibly', async () => {
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, gcTime: Infinity, retry: false } } })
-  const current: Catalog = { ...catalog, routes: catalog.routes.map((route, index) => ({ ...route, id: 'xxh3-128:' + String(index + 1).repeat(32) })) }
+  const current: Catalog = { ...catalog, routes: catalog.routes.map((route, index) => ({ ...route, id: 'xxh3-128:' + String(index + 1).repeat(32), choiceOutcomes: [{ choicePointId: 'choice-point.note', title: 'Share the note?', outcome: ['hide', 'share', 'wait'][index]!, summary: 'Share the note?: ' + ['hide', 'share', 'wait'][index] }] })) }
   client.setQueryData(['story-catalog', 'thread'], current)
   const originalFetch = globalThis.fetch
   globalThis.fetch = async () => new Response(null, { status: 401 })
@@ -316,7 +317,7 @@ test('Read route selection is URL-controlled and stale witnessed routes fall bac
     await screen.findByText('42 authored words · 3.5–8 min')
     const user = userEvent.setup()
     await user.click(screen.getByRole('combobox', { name: 'Reading route' }))
-    await user.click(await screen.findByRole('option', { name: 'Route 2' }))
+    await user.click(await screen.findByRole('option', { name: /Share the note\?: share/ }))
     assert.deepEqual(entries, [{ tab: 'read', route: current.routes[1]!.id }])
     view.rerender(ui(entries[0]!))
     await screen.findByText('42 authored words · 5 min')
@@ -325,6 +326,193 @@ test('Read route selection is URL-controlled and stale witnessed routes fall bac
     view.rerender(ui({ tab: 'read', route: 'xxh3-128:' + 'f'.repeat(32) }))
     await screen.findByText(/This reading route is no longer available/)
     await screen.findByText('42 authored words · 3.5–8 min')
+  } finally { cleanup(); client.clear(); globalThis.fetch = originalFetch }
+})
+
+const readerRecord = (type: string, id: string, title: string, fields: Partial<StoryRecord> = {}): StoryRecord =>
+  ({ id: type + '.' + id, type, title, path: type + '/' + id + '.md', status: 'draft', ...fields })
+const opening = readerRecord('event', 'z-opening', 'Opening', { chronologyLayer: 0 })
+const decision = readerRecord('event', 'a-decision', 'Decision', { chronologyLayer: 1, hasBranchAlternatives: true })
+const optionalBeat = readerRecord('event', 'optional', 'Optional encounter', { chronologyLayer: 1, participants: ['character.ada'], consequences: ['Ada learns the truth.'] })
+const ending = readerRecord('event', 'ending', 'Ending', { chronologyLayer: 2 })
+const sharedScene = readerRecord('authored-content', 'z-shared', 'Shared scene', { chronologyLayer: 0, events: [decision.id, opening.id] })
+const endingScene = readerRecord('authored-content', 'a-end', 'Ending scene', { chronologyLayer: 2, events: [ending.id] })
+const unusedScene = readerRecord('authored-content', 'unused', 'Unplaced scene', { chronologyLayer: null, events: [] })
+const readerRoutes = [
+  { id: 'xxh3-128:' + 'a'.repeat(32), wordCount: 42, totalMinutes: { min_minutes: 3.5, max_minutes: 8 },
+    completedEvents: [opening.id, decision.id, optionalBeat.id, ending.id], chosenBranches: [opening.id + '#start/only', decision.id + '#choose/share'],
+    authoredContentIds: [sharedScene.id, endingScene.id], milestones: [
+      { milestoneId: 'milestone.z-first', alternative: 0, events: [decision.id, opening.id] },
+      { milestoneId: 'milestone.a-last', alternative: 0, events: [ending.id] }],
+    choiceOutcomes: [{ choicePointId: 'choice-point.note', title: 'Share the note?', outcome: 'share', summary: 'Share the note?: share' }] },
+  { id: 'xxh3-128:' + 'b'.repeat(32), wordCount: 42, totalMinutes: { min_minutes: 5, max_minutes: 5 },
+    completedEvents: [opening.id, decision.id, ending.id], chosenBranches: [opening.id + '#start/only', decision.id + '#choose/hide'],
+    authoredContentIds: [sharedScene.id, endingScene.id], milestones: [
+      { milestoneId: 'milestone.z-first', alternative: 0, events: [decision.id, opening.id] },
+      { milestoneId: 'milestone.a-last', alternative: 0, events: [ending.id] }],
+    choiceOutcomes: [{ choicePointId: 'choice-point.note', title: 'Share the note?', outcome: 'hide', summary: 'Share the note?: hide' }] },
+]
+const readerCatalog: Catalog = {
+  ...catalog, revision: 'c'.repeat(40), commitSha: 'd'.repeat(40), draftSha: 'c'.repeat(40),
+  records: [readerRecord('milestone', 'z-first', 'First chapter', { chronologyLayer: 0, fulfillment: { any_of: [[decision.id, opening.id]] } }),
+    readerRecord('milestone', 'a-last', 'Last chapter', { chronologyLayer: 2, fulfillment: { any_of: [[ending.id]] } }),
+    readerRecord('character', 'ada', 'Ada'), opening, decision, optionalBeat, ending, sharedScene, endingScene, unusedScene],
+  routes: readerRoutes,
+  files: [sharedScene, endingScene, unusedScene, opening, decision, optionalBeat, ending].map(record => ({ path: record.path, size: 200 })),
+}
+const sceneText = {
+  [sharedScene.path]: '---\nschema: "0.1"\n---\n## Share variant\n\nShare prose.\n\n## Hide variant\n\nHide prose.\n\n<script>unsafe()</script>',
+  [endingScene.path]: 'Ending prose.',
+  [unusedScene.path]: 'Unplaced prose.',
+}
+function readerResponse(revision: string, paths: string[]): StoryScenes {
+  return { revision, scenes: paths.map(path => ({ path, markdown: sceneText[path]! })) }
+}
+
+test('Read batches native route scenes in execution order, preserves all variants and inserts unwritten beats once', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  const requests: { threadId: string; revision: string; paths: string[] }[] = []
+  const navigation: string[] = []
+  const opened: string[] = [], focused: string[] = []
+  const ui = (routeId?: string) => <QueryClientProvider client={client}><StoryReader threadId="thread" catalog={readerCatalog} routeId={routeId}
+    onRouteChange={id => navigation.push(id)} onOpenFile={record => opened.push(record.id)} onFocusGraph={record => focused.push(record.id)}
+    loadScenes={async request => { requests.push(request); return readerResponse(request.revision, request.paths) }} /></QueryClientProvider>
+  try {
+    const view = render(ui())
+    await screen.findByText('Ending prose.')
+    assert.deepEqual(requests, [{ threadId: 'thread', revision: readerCatalog.revision, paths: [sharedScene.path, endingScene.path] }])
+    assert.deepEqual(screen.getAllByRole('heading', { level: 2 }).map(h => h.textContent), ['First chapter', 'Share variant', 'Hide variant', 'Last chapter'])
+    assert.deepEqual(screen.getAllByRole('heading', { level: 3 }).map(h => h.textContent), ['Shared scene', 'Optional encounter', 'Ending scene'])
+    assert.equal(screen.getAllByText('Share prose.').length, 1)
+    assert.ok(screen.getByText('Hide prose.'))
+    assert.ok(screen.getByText('Decision: choose/share'))
+    assert.equal(screen.queryByText(/start\/only/), null)
+    assert.equal(screen.queryByText(/schema:/), null)
+    assert.equal(screen.queryByText(/unsafe/), null)
+    assert.ok(screen.getByText('Ada'))
+    assert.ok(screen.getByText('Ada learns the truth.'))
+    assert.ok(screen.getByText('Unwritten Event'))
+    assert.ok(screen.getByText('draft'))
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Open in Files: Shared scene' }))
+    await user.click(screen.getByRole('button', { name: 'Focus in Graph: Optional encounter' }))
+    assert.deepEqual(opened, [sharedScene.id])
+    assert.deepEqual(focused, [optionalBeat.id])
+    await user.click(screen.getByRole('combobox', { name: 'Reading route' }))
+    assert.ok(await screen.findByRole('option', { name: /share.*Includes Optional encounter.*42 words/ }))
+    await user.click(screen.getByRole('option', { name: /hide.*Skips Optional encounter/ }))
+    assert.deepEqual(navigation, [readerRoutes[1]!.id])
+    view.rerender(ui(navigation[0]))
+    await screen.findByText('Decision: choose/hide')
+    assert.equal(screen.queryByText('Unwritten Event'), null)
+    assert.ok(screen.getByText('Share prose.'))
+    assert.equal(requests.length, 1, 'routes with identical ordered files reuse the revision batch')
+    await user.click(screen.getByRole('combobox', { name: 'Reading route' }))
+    await user.click(await screen.findByRole('option', { name: /Full Chronological Sequence/ }))
+    assert.equal(navigation[1], 'full')
+    view.rerender(ui('full'))
+    await screen.findByText('Unplaced prose.')
+    assert.deepEqual(requests[1]?.paths, [sharedScene.path, endingScene.path, unusedScene.path])
+    assert.equal(screen.queryByLabelText('Active branches'), null)
+    assert.ok(screen.getByText('Unwritten Event'))
+  } finally { cleanup(); client.clear() }
+})
+
+test('Read uses each witnessed execution order rather than the catalog order and rejects mismatched scene revisions', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  // Two independent Events share a native layer, but the witnessed execution
+  // of the second route visits them in reverse order.
+  const first = { ...opening, chronologyLayer: 0 }
+  const second = { ...ending, chronologyLayer: 0 }
+  const a = { ...sharedScene, events: [first.id] }
+  const b = { ...endingScene, events: [second.id] }
+  const routes = readerRoutes.map((route, index) => ({
+    ...route, completedEvents: index ? [second.id, first.id] : [first.id, second.id],
+    authoredContentIds: index ? [b.id, a.id] : [a.id, b.id], chosenBranches: [], milestones: [],
+  }))
+  const native = { ...readerCatalog, records: [first, second, a, b], routes }
+  const requests: string[][] = []
+  let wrongRevision = true
+  const ui = (routeId: string) => <QueryClientProvider client={client}><StoryReader threadId="thread" catalog={native} routeId={routeId}
+    onRouteChange={() => {}} onOpenFile={() => {}} onFocusGraph={() => {}}
+    loadScenes={async request => {
+      requests.push(request.paths)
+      return readerResponse(wrongRevision ? 'f'.repeat(40) : request.revision, request.paths)
+    }} /></QueryClientProvider>
+  try {
+    const view = render(ui(routes[0]!.id))
+    await screen.findByText(/Unable to load scenes for this revision/)
+    assert.equal(screen.queryByText('Share prose.'), null)
+    wrongRevision = false
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Retry' }))
+    await screen.findByText('Ending prose.')
+    assert.deepEqual(screen.getAllByRole('heading', { level: 3 }).map(h => h.textContent), ['Shared scene', 'Ending scene'])
+    view.rerender(ui(routes[1]!.id))
+    await screen.findByText('Ending prose.')
+    assert.deepEqual(screen.getAllByRole('heading', { level: 3 }).map(h => h.textContent), ['Ending scene', 'Shared scene'])
+    assert.deepEqual(requests, [[a.path, b.path], [a.path, b.path], [b.path, a.path]])
+  } finally { cleanup(); client.clear() }
+})
+
+test('Read places a Milestone heading before prose spanning its earlier Events', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  const milestone = readerRecord('milestone', 'decision', 'Decide what to do', { chronologyLayer: 1, fulfillment: { any_of: [[decision.id]] } })
+  const native: Catalog = { ...readerCatalog, records: [milestone, opening, decision, sharedScene],
+    routes: [{ ...readerRoutes[0]!, completedEvents: [opening.id, decision.id], authoredContentIds: [sharedScene.id],
+      milestones: [{ milestoneId: milestone.id, alternative: 0, events: [decision.id] }] }] }
+  try {
+    render(<QueryClientProvider client={client}><StoryReader threadId="thread" catalog={native}
+      onRouteChange={() => {}} onOpenFile={() => {}} onFocusGraph={() => {}}
+      loadScenes={async request => readerResponse(request.revision, request.paths)} /></QueryClientProvider>)
+    await screen.findByText('Share prose.')
+    const heading = screen.getByRole('heading', { name: milestone.title })
+    assert.ok(heading.parentElement?.contains(screen.getByText('Share prose.')))
+    assert.equal(screen.queryByRole('heading', { name: 'Other Events' }), null)
+  } finally { cleanup(); client.clear() }
+})
+
+test('Read defaults partial drafts to the full sequence and visibly falls back from stale routes', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  const partial = { ...readerCatalog, routes: [], records: readerCatalog.records.filter(r => r.id !== sharedScene.id && r.id !== unusedScene.id) }
+  const requests: string[][] = []
+  try {
+    render(<QueryClientProvider client={client}><StoryReader threadId="thread" catalog={partial} routeId={readerRoutes[0]!.id}
+      onRouteChange={() => {}} onOpenFile={() => {}} onFocusGraph={() => {}}
+      loadScenes={async request => { requests.push(request.paths); return readerResponse(request.revision, request.paths) }} /></QueryClientProvider>)
+    await screen.findByText('Ending prose.')
+    assert.match(screen.getByRole('combobox', { name: 'Reading route' }).textContent!, /Full Chronological Sequence/)
+    assert.ok(screen.getByText(/This reading route is no longer available/))
+    assert.ok(screen.getByText(/No witnessed Story routes yet/))
+    assert.deepEqual(screen.getAllByRole('heading', { level: 3 }).map(h => h.textContent), ['Opening', 'Decision', 'Optional encounter', 'Ending scene'])
+    assert.deepEqual(requests, [[endingScene.path]])
+  } finally { cleanup(); client.clear() }
+})
+
+test('Read cross-links preserve an explicitly pinned draft revision and never load live scenes', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } } })
+  const current = { ...readerCatalog, revision: 'e'.repeat(40), draftSha: null }
+  const paths = [sharedScene.path, endingScene.path]
+  client.setQueryData(['story-catalog', 'thread'], current)
+  client.setQueryData(['story-catalog-revision', 'thread', readerCatalog.revision], readerCatalog)
+  client.setQueryData(['story-scenes', 'thread', readerCatalog.revision, paths], readerResponse(readerCatalog.revision, paths))
+  const entries: InspectorSearch[] = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response(null, { status: 401 })
+  try {
+    const search: InspectorSearch = { tab: 'read', route: readerRoutes[0]!.id, rev: readerCatalog.revision }
+    render(<QueryClientProvider client={client}><ConnectedInspector threadId="thread" navigation={{
+      search, invalid: [], push: next => entries.push(next),
+    }} /></QueryClientProvider>)
+    await screen.findByText('Share prose.')
+    assert.ok(screen.getByLabelText('Staged draft · ' + readerCatalog.revision.slice(0, 8)))
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Open in Files: Shared scene' }))
+    await user.click(screen.getByRole('button', { name: 'Focus in Graph: Opening' }))
+    assert.deepEqual(entries, [
+      { tab: 'files', file: sharedScene.path, record: sharedScene.id, rev: readerCatalog.revision },
+      { tab: 'graph', record: opening.id, rev: readerCatalog.revision },
+    ])
+    assert.equal(client.getQueryData(['story-scenes', 'thread', current.revision, paths]), undefined)
   } finally { cleanup(); client.clear(); globalThis.fetch = originalFetch }
 })
 

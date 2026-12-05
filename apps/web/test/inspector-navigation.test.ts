@@ -9,6 +9,8 @@ test('Thread search validates individual parameters without rejecting the Thread
   const valid = { tab: 'read', file: 'characters/ada.md', record: 'character.ada', route, rev, scope: 'related' }
   assert.deepEqual(validateInspectorSearch(valid), valid)
   assert.deepEqual(invalidInspectorParameters(valid), [])
+  assert.equal(validateThreadSearch({ tab: 'read', route: 'full' }).route, 'full')
+  assert.deepEqual(invalidInspectorParameters({ route: 'full' }), [])
   const bad = { tab: 'not-a-tab', file: '../secret.md', record: 'not a record', route: 'invented', rev: 'abc', scope: 'all' }
   assert.deepEqual(invalidInspectorParameters(bad), Object.keys(bad))
   const canonical = validateThreadSearch(bad)
