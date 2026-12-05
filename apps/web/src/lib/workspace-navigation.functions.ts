@@ -20,6 +20,7 @@ export const resolveWorkspace = createServerFn({ method: 'GET' }).middleware([ow
 export const enterThread = createServerFn({ method: 'POST' }).middleware([ownerBoundary])
   .validator(target).handler(async ({ data }) => {
     const { user, config, store } = await studioContext()
-    if (!await store.navigation.recordAccess(user.id, data.storyId, data.threadId, config.mode === 'local', undefined, getRequest().signal)) { setResponseStatus(404); throw notFound() }
-    return true
+    const accessedAt = new Date().toISOString()
+    if (!await store.navigation.recordAccess(user.id, data.storyId, data.threadId, config.mode === 'local', accessedAt, getRequest().signal)) { setResponseStatus(404); throw notFound() }
+    return accessedAt
   })

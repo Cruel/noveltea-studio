@@ -143,19 +143,8 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .rail-link:hover { background: var(--sidebar-selection); }
 .rail-link svg { width: 16px; height: 16px; flex-shrink: 0; }
 .sidebar-rail[data-compact=true] .rail-link, .sidebar-rail[data-compact=true] .rail-account { justify-content: center; padding: 0; }
-.sidebar-story-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; padding: 0 4px; }
-.sidebar-story-actions a { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
 .split-handle { flex: 0 0 4px; cursor: col-resize; touch-action: none; background: transparent; border-left: 1px solid var(--border); }
 .split-handle:hover, .split-handle:focus-visible { background: var(--ring); outline: none; }
-.section-heading { color: var(--muted-foreground); display: flex; align-items: center; gap: 2px; font-size: 12px; font-weight: 600; padding-left: 6px; }
-.section-heading > span { flex: 1; }
-.thread-heading { margin-top: 12px; }
-.navigation { display: flex; align-items: center; width: 100%; gap: 6px; text-align: left; min-height: var(--row-height, 28px); padding: 3px 6px; border-radius: 5px; font-size: var(--chrome-size, 13px); }
-.navigation span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.navigation svg { flex-shrink: 0; }
-.nav-badge { display: inline-flex; align-items: center; gap: 3px; margin-left: auto; flex-shrink: 0; color: var(--muted-foreground); font-size: 10px; }
-.navigation:hover, .navigation:is([aria-current=true], [aria-current=page]) { background: var(--sidebar-selection); }
-.navigation:is([aria-current=true], [aria-current=page]) { color: var(--primary); }
 .chat { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: auto; background: var(--background); container-type: inline-size; }
 .chat-header { justify-content: space-between; padding: 0 8px; }
 .chat-title { min-width: 0; flex: 1; line-height: 1.25; }
@@ -234,3 +223,21 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .story-graph-canvas .react-flow__edge.story-graph-edge-dimmed { opacity: 0.32; }
 .story-graph-canvas .react-flow__edge-text { fill: var(--foreground); font-size: 10px; }
 .story-graph-canvas .react-flow__edge-textbg { fill: var(--card); }
+
+/* Compact workspace rail: row controls remain in the tab order. */
+.rail-section + .rail-section { margin-top: 12px; }
+.rail-section-heading { display: flex; align-items: center; min-height: 26px; color: var(--muted-foreground); font-size: 12px; font-weight: 600; }
+.rail-disclosure { display: flex; flex: 1; align-items: center; gap: 4px; text-align: left; padding: 3px 4px; min-width: 0; border-radius: 4px; }
+.rail-row { display: flex; flex: 1; align-items: center; min-width: 0; border-radius: 5px; padding-right: 2px; }
+.rail-row:hover, .rail-row:focus-within, .rail-row:has(:is([aria-current=true], [aria-current=page])) { background: var(--sidebar-selection); }
+.rail-row-link { display: flex; flex: 1; min-width: 0; align-items: center; gap: 5px; padding: 4px 5px; font-size: var(--chrome-size, 13px); min-height: var(--row-height, 28px); line-height: 1.25; border-radius: 4px; }
+.rail-row-link > svg, .rail-source { flex-shrink: 0; }
+.rail-row-link:is([aria-current=true], [aria-current=page]) { color: var(--primary); }
+.rail-story-context { color: var(--muted-foreground); font-size: 11px; line-height: 1.35; }
+.rail-row-action { opacity: 0; }
+.rail-row:hover .rail-row-action, .rail-row:focus-within .rail-row-action, .rail-row-action[aria-expanded=true] { opacity: 1; }
+.rail-disclosure:focus-visible, .rail-row-link:focus-visible, .rail-tree-toggle:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+.rail-tree-toggle { padding: 5px 0 5px 3px; flex-shrink: 0; color: var(--muted-foreground); }
+.rail-archive-children { margin-left: 10px; padding-left: 4px; border-left: 1px solid var(--border); }
+.rail-empty { color: var(--muted-foreground); font-size: 12px; padding: 4px 8px; }
+@media (hover: none), (pointer: coarse) { .rail-row-action { opacity: 1; } }

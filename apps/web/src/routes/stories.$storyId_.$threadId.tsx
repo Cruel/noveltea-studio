@@ -20,9 +20,15 @@ export const Route = createFileRoute('/stories/$storyId_/$threadId')({
     if (!z.object({ storyId: z.string().uuid(), threadId: z.string().uuid() }).safeParse(params).success) throw notFound()
     const selected = await resolveWorkspace({ data: params, signal: abortController.signal })
     if (!selected?.thread) throw notFound()
-    await context.queryClient.ensureQueryData(workspaceQuery)
+    await context.queryClient.fetchQuery(workspaceQuery)
     if (!preload && context.resolvedPath() !== location.pathname && !abortController.signal.aborted) {
-      if (!await enterThread({ data: params, signal: abortController.signal })) throw notFound()
+      const accessedAt = await enterThread({ data: params, signal: abortController.signal })
+      // Keep the owner-wide rail's recency current without another catalog read.
+      context.queryClient.setQueryData(workspaceQuery.queryKey, previous => previous && {
+        ...previous,
+        threads: previous.threads.map(t => t.id === params.threadId
+          ? { ...t, lastAccessedAt: !t.lastAccessedAt || t.lastAccessedAt < accessedAt ? accessedAt : t.lastAccessedAt } : t),
+      })
     }
     return selected
   } },

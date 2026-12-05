@@ -9,7 +9,7 @@ const narrowQuery = '(width < 900px)'
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value))
 const sidebarBounds = { min: 180, max: 360, step: 10 }
 const ratioBounds = { min: 30, max: 70, step: 2 }
-function usePreference<T extends string | number | boolean>(key: string, initial: T, parse: (raw: string) => T) {
+export function usePreference<T extends string | number | boolean>(key: string, initial: T, parse: (raw: string) => T) {
   const [value, setValue] = useState(initial)
   const [ready, setReady] = useState(false)
   useEffect(() => {

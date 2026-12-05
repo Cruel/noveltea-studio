@@ -20,7 +20,7 @@ export const Route = createFileRoute('/stories/$storyId')({
     if (!selected) throw notFound()
     if (selected.thread) throw redirect({ to: '/stories/$storyId/$threadId',
       params: { storyId: selected.story.id, threadId: selected.thread.id }, replace: true })
-    await context.queryClient.ensureQueryData(workspaceQuery)
+    await context.queryClient.fetchQuery(workspaceQuery)
     return selected
   } },
   notFoundComponent: () => <p role="alert" className="p-4">Story not found or inaccessible. <a href="/">Return to Studio</a></p>,

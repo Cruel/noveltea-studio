@@ -13,7 +13,7 @@ import Database from 'better-sqlite3'
 import { newTrace, projectTrace } from '../src/lib/turn-trace'
 import type { TurnEvent } from '@noveltea/engine'
 
-import { openGeneralSettings } from './shell-fixture'
+import { openGeneralSettings, railAction } from './shell-fixture'
 
 async function freePort() {
   const server = createServer()
@@ -464,7 +464,7 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.getByRole('button', { name: 'Save settings' }).click()
     await page.getByText('Settings saved.', { exact: true }).waitFor()
     await page.getByRole('link', { name: 'Back to workspace' }).click()
-    await page.getByRole('button', { name: 'New Thread', exact: true }).waitFor()
+    await page.getByRole('button', { name: 'New Thread for My managed Story', exact: true }).waitFor()
     await page.reload()
     await openGeneralSettings(page)
     await page.getByRole('group', { name: 'Reviewer', exact: true }).getByRole('button', { name: 'Remove scope reviewer:continuity' }).waitFor()
@@ -491,8 +491,8 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     await page.getByRole('group', { name: 'Thread Author', exact: true }).waitFor()
     await page.getByRole('button', { name: 'Reset overrides' }).click()
     await page.getByRole('button', { name: 'Save Thread settings' }).click()
-    await page.getByRole('button', { name: 'New Thread', exact: true }).waitFor()
-    await page.getByRole('button', { name: 'New Thread', exact: true }).click()
+    await page.getByRole('button', { name: 'New Thread for My managed Story', exact: true }).waitFor()
+    await page.getByRole('button', { name: 'New Thread for My managed Story', exact: true }).click()
     await page.getByLabel('Title', { exact: true }).fill('Alternate')
     await page.getByRole('button', { name: 'Create', exact: true }).click()
     await page.getByRole('link', { name: 'Alternate', exact: true }).waitFor()
@@ -516,24 +516,22 @@ test('production Web shell creates, switches, renames, archives and deletes Thre
     } finally { await otherDevice.close() }
     const accessedBeforeRename = access(alternateId)
     assert.ok(accessedBeforeRename)
-    await page.getByRole('button', { name: 'Rename Thread' }).click()
+    await railAction(page, 'Thread', 'Alternate', 'Rename')
     await page.getByLabel('Title', { exact: true }).fill('Revision')
     await page.getByRole('button', { name: 'Save', exact: true }).click()
     await page.getByRole('link', { name: 'Revision', exact: true }).waitFor()
     await page.getByRole('dialog', { name: 'Rename Thread' }).waitFor({ state: 'hidden' })
     assert.equal(access(alternateId), accessedBeforeRename)
-    await page.getByRole('button', { name: 'Archive Thread' }).click()
+    await railAction(page, 'Thread', 'Revision', 'Archive')
     await page.getByRole('link', { name: 'Revision', exact: true }).waitFor({ state: 'detached' })
     await page.waitForURL(base + mainPath)
     await page.goto(base + alternatePath)
-    await page.getByRole('button', { name: 'Restore Thread' }).waitFor()
     assert.equal(await page.getByLabel('Author prompt', { exact: true }).count(), 0)
-    await page.getByRole('button', { name: 'Restore Thread' }).click()
-    await page.getByRole('button', { name: 'Archive Thread' }).waitFor()
-    await page.getByRole('button', { name: 'Archive Thread' }).click()
+    await railAction(page, 'Thread', 'Revision', 'Restore', true)
+    await railAction(page, 'Thread', 'Revision', 'Archive')
     await page.waitForURL(base + mainPath)
     await page.getByRole('link', { name: 'Main', exact: true }).click()
-    await page.getByRole('button', { name: 'Delete Thread', exact: true }).click()
+    await railAction(page, 'Thread', 'Main', 'Delete')
     await page.getByRole('alertdialog').getByRole('button', { name: 'Delete Thread' }).click()
     await page.getByRole('link', { name: 'Main', exact: true }).waitFor({ state: 'detached' })
     await page.waitForURL(base + storyPath)

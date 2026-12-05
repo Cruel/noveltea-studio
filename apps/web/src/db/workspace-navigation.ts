@@ -19,7 +19,7 @@ function threads(db: QueryExecutor<StudioDb>, ownerId: string, storyId: string) 
   return db.selectFrom('threads').where('ownerId', '=', ownerId).where('storyId', '=', storyId)
     .select(['id', 'storyId', 'title', 'defaultMode', 'parentThreadId', 'archivedAt', 'lastAccessedAt'])
 }
-function threadView(row: Awaited<ReturnType<ReturnType<typeof threads>['execute']>>[number], parentArchived: boolean) {
+function threadView<T extends Awaited<ReturnType<ReturnType<typeof threads>['execute']>>[number]>(row: T, parentArchived: boolean) {
   return { ...row, effectivelyArchived: parentArchived || !!row.archivedAt }
 }
 
@@ -40,7 +40,7 @@ export class WorkspaceNavigation {
       .innerJoin('repositories as r', join => join.onRef('r.id', '=', 's.repositoryId').onRef('r.ownerId', '=', 's.ownerId'))
       .where('t.ownerId', '=', ownerId).$if(!includeArchived, q => q.where('t.archivedAt', 'is', null).where('s.archivedAt', 'is', null).where('r.archivedAt', 'is', null))
       .$if(!allowLocal, q => q.where('r.sourceKind', '!=', 'local'))
-      .select(['t.id', 't.storyId', 't.title', 't.defaultMode', 't.parentThreadId', 't.archivedAt', 't.lastAccessedAt'])
+      .select(['t.id', 't.storyId', 't.title', 't.defaultMode', 't.parentThreadId', 't.archivedAt', 't.lastAccessedAt', 't.updatedAt', 't.createdAt'])
       .orderBy('t.createdAt').orderBy('t.id').execute()
     const archivedStories = new Set(views.filter(s => s.effectivelyArchived).map(s => s.id))
     return { stories: views, threads: activeThreads.map(row => threadView(row, archivedStories.has(row.storyId))) }

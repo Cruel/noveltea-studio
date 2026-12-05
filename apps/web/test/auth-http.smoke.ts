@@ -12,7 +12,7 @@ import { chromium, type Request as BrowserRequest } from 'playwright'
 import { openCurrentDeployment } from './current-schema-fixture'
 import { createStudioAuth } from '../src/lib/auth.server'
 import { StudioStore } from '../src/db/studio-store'
-import { openGeneralSettings } from './shell-fixture'
+import { openGeneralSettings, railAction } from './shell-fixture'
 import { StoryRepoManager } from '../src/lib/story-repo.server'
 
 async function freePort() {
@@ -207,11 +207,12 @@ test('production OAuth pages, API/SSE, and server functions isolate tenants', { 
     await page.getByRole('button', { name: 'Thread settings', exact: true }).click()
     await page.getByRole('button', { name: 'Save Thread settings' }).waitFor()
     await page.getByRole('button', { name: 'Save Thread settings' }).click()
-    await page.getByRole('button', { name: 'Rename Thread' }).click()
+    await page.getByRole('dialog', { name: 'Thread settings', exact: true }).waitFor({ state: 'hidden' })
+    await railAction(page, 'Thread', thread.title, 'Rename')
     await page.getByLabel('Title', { exact: true }).fill('Renamed Thread')
     await page.getByRole('button', { name: 'Save', exact: true }).click()
     await page.getByRole('link', { name: 'Renamed Thread' }).waitFor()
-    await page.getByRole('button', { name: 'New Thread', exact: true }).click()
+    await page.getByRole('button', { name: 'New Thread for Private Story A', exact: true }).click()
     await page.getByLabel('Title', { exact: true }).fill('Second Thread')
     await page.getByRole('button', { name: 'Create', exact: true }).click()
     await page.getByRole('link', { name: 'Second Thread', exact: true }).waitFor()
