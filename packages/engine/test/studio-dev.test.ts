@@ -102,7 +102,7 @@ export default {
         }
         const current = await callTool(request.tools, "read", { path: "characters/mara.md" });
         if (current.includes(\`harbor by \${answer}\`)) {
-          await callTool(request.tools, "complete_turn", {});
+          await callTool(request.tools, "complete_turn", { response: "Done." });
           return { tokens: 10, costUsd: 0.001 };
         }
         await callTool(request.tools, "dispatch_units", {

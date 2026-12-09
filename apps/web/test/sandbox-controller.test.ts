@@ -264,7 +264,7 @@ test('Delegated Foundation approval promotes status to approved through a Docker
           if (plannerStep++ === 0) {
             await tool(request, 'dispatch_units', { units: [{ objective: 'Draft Foundation', skills: ['nt-story-discovery'] }] })
           } else {
-            await tool(request, 'complete_turn')
+            await tool(request, 'complete_turn', { response: "Done." })
           }
         } else if (request.role === 'author') {
           await tool(request, 'write', { path: 'creative-direction/harbor.md', content: draftFoundation })
@@ -512,7 +512,7 @@ for (const real of [false, true]) {
         if (request.role === 'planner') {
           await tool(request, 'read', { path: 'characters/mara.md' })
           if (plans++ === 0) await tool(request, 'dispatch_units', { units: [{ objective: 'Fix typo', skills: ['nt-narrative-composition'], review: 'final' }] })
-          else await tool(request, 'complete_turn')
+          else await tool(request, 'complete_turn', { response: "Done." })
         } else if (request.role === 'author') {
           await tool(request, 'edit', { path: 'characters/mara.md', oldText: 'harbr', newText: 'harbor' })
           assert.match(JSON.stringify(await tool(request, 'git_status')), /mara.md/)

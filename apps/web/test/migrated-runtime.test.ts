@@ -72,7 +72,7 @@ for (const backend of ['sqlite', 'postgres'] as const) test('populated ' + backe
   }
   const runtime = createPiRuntimeProvider({ agentDir, modelRuntime: await ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: join(agentDir, 'models.json'), refreshOnCreate: false }), sessionsDir: join(data, 'pi-sessions'), retryEnabled: false })
   const question = () => model.actions.push({ name: 'ask_author', args: { allowDelegateRemaining: true, questions: [{ id: 'setting', prompt: 'Where?', options: [], allowFreeText: true, allowDelegation: true }] } })
-  const complete = () => model.actions.push({ name: 'complete_turn' })
+  const complete = () => model.actions.push({ name: 'complete_turn', args: { response: 'Done.' } })
   const closeSaver = async (saver: SqliteSaver | PostgresSaver) => {
     if (saver instanceof SqliteSaver) saver.db.close()
     else await saver.end()

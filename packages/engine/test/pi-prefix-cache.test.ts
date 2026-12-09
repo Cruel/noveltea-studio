@@ -932,7 +932,7 @@ test("StoryEngine 3-lens Editorial review over Codex SSE uses separate stable sp
           `plan_${seq}`,
         );
       }
-      return codexToolCallSseResponse("complete_turn", {}, `plan_${seq}`);
+      return codexToolCallSseResponse("complete_turn", { response: "Done." }, `plan_${seq}`);
     }
     if (toolNames.includes("submit_review")) {
       assert.ok(!toolNames.includes("write") && !toolNames.includes("edit") && !toolNames.includes("bash"));

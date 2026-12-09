@@ -108,11 +108,32 @@ const dispatch = (objective: string, milestone?: UnitDispatch["milestone"], revi
   assert.ok(!request.tools.some(({ name }) => name === "write"));
   await tool(request, "dispatch_units", { units: [{ objective, skills: ["nt-narrative-composition"], milestone, review }] });
 };
-const complete = async (request: PiRunRequest) => { await tool(request, "complete_turn"); };
+const complete = async (request: PiRunRequest) => { await tool(request, "complete_turn", { response: "Done." }); };
 const passReview = async (request: PiRunRequest) => {
   assert.equal(request.role, "reviewer");
   await tool(request, "submit_review", { verdict: "pass", summary: "The draft works.", blockers: [], suggestions: [] });
 };
+
+test("an informational question on an empty Story can complete without Foundation or authoring", async t => {
+  const f = await emptyFixture(t);
+  const response = "A psychological thriller can use uncertainty about memory as its central tension.";
+  const engine = new StoryEngine({ ...f, roles, runtime: scripted(async request => {
+    assert.equal(request.role, "planner");
+    assert.match(request.prompt, /Story has Foundation: false/);
+    assert.match(request.prompt, /What makes a psychological thriller/);
+    assert.ok(!request.tools.some(tool => tool.name === "write"));
+    await tool(request, "complete_turn", { response });
+  }) });
+  t.after(() => engine.close());
+  const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot,
+    objective: "What makes a psychological thriller?", mode: "autonomous" });
+  assert.equal(state.assistantResponse, response);
+  assert.equal(state.storyHasFoundation, false);
+  assert.deepEqual(state.plan, []);
+  assert.equal(state.pendingAuthorPrompt, null);
+  assert.equal(f.git("rev-parse", "HEAD"), f.base);
+  assert.equal((await engine.inspectThread(turn))?.assistantResponse, response);
+});
 
 test("Editorial blockers revise the staged draft in the same writer session before one clean commit", async (t) => {
   const f = await fixture(t);
@@ -188,6 +209,7 @@ test("Editorial blockers revise the staged draft in the same writer session befo
   const engine = new StoryEngine({ ...f, runtime, roles });
   t.after(() => engine.close());
   const state = await engine.startTurn({ ...turn, storyRoot: f.storyRoot, objective });
+  assert.equal(state.assistantResponse, "Done.");
   assert.equal(reviewerSessions.size, 1);
   assert.notEqual(state.commitSha, firstDraft);
   assert.deepEqual(state.reviewerFeedback.flatMap(({ suggestions }) => suggestions), ["Consider naming the boat."]);
@@ -3900,7 +3922,7 @@ for (const crashAt of ["planner", "following-author", "settlement"] as const) {
               assert.equal(item.status, "delivered");
               assert.ok(item.deliveryId);
               if (crashAt === "planner") process.kill(process.pid, "SIGKILL");
-              if (crashAt === "settlement") await tool(req, "complete_turn");
+              if (crashAt === "settlement") await tool(req, "complete_turn", { response: "Done." });
               else await tool(req, "dispatch_units", { units: [{ objective: "Rename harbor", skills: ["nt-narrative-composition"], review: "trivial" }] });
             }
           } else if (author++ === 0) {

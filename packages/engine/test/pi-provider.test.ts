@@ -39,7 +39,7 @@ test("createPiRuntimeProvider reuses persisted writer sessions across revision r
         };
       }
       return {
-        toolCalls: [{ name: "complete_turn", arguments: {} }],
+        toolCalls: [{ name: "complete_turn", arguments: { response: "Done." } }],
         inputTokens: 40,
         outputTokens: 10,
         costUsd: 0.001,
@@ -215,7 +215,7 @@ test("createPiRuntimeProvider enforces remainingBudget mid-run, handles abort/ca
           costUsd: 0.001,
         };
       }
-      return { toolCalls: [{ name: "complete_turn", arguments: {} }], inputTokens: 20, outputTokens: 10, costUsd: 0.001 };
+      return { toolCalls: [{ name: "complete_turn", arguments: { response: "Done." } }], inputTokens: 20, outputTokens: 10, costUsd: 0.001 };
     }
     authorCalls++;
     if (authorCalls === 1) {
@@ -780,7 +780,7 @@ test("createPiRuntimeProvider executes a StoryEngine Turn with per-role models, 
         };
       }
       return {
-        toolCalls: [{ name: "complete_turn", arguments: {} }],
+        toolCalls: [{ name: "complete_turn", arguments: { response: "Done." } }],
         inputTokens: 150,
         outputTokens: 30,
         costUsd: 0.003,
@@ -963,7 +963,7 @@ test("createPiRuntimeProvider registers tracing extensions and reports unknown m
     const lastMessage = call.context.messages.at(-1);
     if (lastMessage?.role === "toolResult") return { text: "Complete.", inputTokens: 10, outputTokens: 5, costUsd: 0.001 };
     return {
-      toolCalls: [{ name: "complete_turn", arguments: {} }],
+      toolCalls: [{ name: "complete_turn", arguments: { response: "Done." } }],
       inputTokens: 20,
       outputTokens: 10,
       costUsd: 0.001,
@@ -1069,7 +1069,7 @@ test("mixed role preset assigns Sol to planning and Editorial review and Luna hi
       return { text: "Done.", inputTokens: 10, outputTokens: 5, costUsd: 0.001 };
     }
     return {
-      toolCalls: [{ name: "complete_turn", arguments: {} }],
+      toolCalls: [{ name: "complete_turn", arguments: { response: "Done." } }],
       inputTokens: 20,
       outputTokens: 10,
       costUsd: 0.001,
@@ -1088,14 +1088,16 @@ test("mixed role preset assigns Sol to planning and Editorial review and Luna hi
   });
   t.after(() => engine.close());
 
-  await engine.startTurn({
+  const completed = await engine.startTurn({
     ownerId: "owner-mixed",
     threadId: "thread-mixed",
     storyRoot: f.storyRoot,
     objective: "Check Story readiness",
   });
 
-  assert.ok(fake.calls.length >= 1);
+  assert.equal(completed.assistantResponse, "Done.");
+  assert.deepEqual(completed.plan, []);
+  assert.equal(fake.calls.length, 1);
   assert.equal(fake.calls[0]!.model.id, "gpt-6.2-sol");
   assert.equal(fake.calls[0]!.options?.reasoning, "medium");
   assert.match(fake.calls[0]!.systemPrompt, /one cohesive Work unit/i);
@@ -1109,7 +1111,7 @@ test("mixed role preset assigns Sol to planning and Editorial review and Luna hi
       return { text: "Done.", inputTokens: 10, outputTokens: 5, costUsd: 0.001 };
     }
     return {
-      toolCalls: [{ name: "complete_turn", arguments: {} }],
+      toolCalls: [{ name: "complete_turn", arguments: { response: "Done." } }],
       inputTokens: 20,
       outputTokens: 10,
       costUsd: 0.001,
@@ -1175,7 +1177,7 @@ test("suppressed ambient Pi credentials permit explicitly supplied owner credent
   const f = await createFixture(t);
   const model = makeModel("openai-codex", "gpt-6.2-sol");
   const fake = createFakeModelRuntime([model], call => call.context.messages.at(-1)?.role === "toolResult"
-    ? { text: "Done." } : { toolCalls: [{ name: "complete_turn", arguments: {} }] });
+    ? { text: "Done." } : { toolCalls: [{ name: "complete_turn", arguments: { response: "Done." } }] });
   Object.assign(fake.runtime, {
     listCredentials: async () => [{ providerId: model.provider, type: "oauth" }],
     getAuth: async () => ({ source: "OAuth", auth: { apiKey: "owner-token", baseUrl: "https://owner.example" } }),
@@ -1234,7 +1236,7 @@ test("planner retries invalid controls, retrieves metrics only on demand, and se
       return { toolCalls: [
         { name: "read", arguments: { path: "characters/mara.md" } },
         { name: "ask_author", arguments: question },
-        { name: "complete_turn", arguments: {} },
+        { name: "complete_turn", arguments: { response: "Done." } },
         { name: "read", arguments: { path: "missing.md" } },
         { name: "read", arguments: {} },
       ] };
@@ -1369,7 +1371,7 @@ test("a recovered warm planner branches from the acknowledged decision, not an u
       questions: [{ id: "abandoned", prompt: "Uncheckpointed question sentinel", options: [], allowFreeText: true, allowDelegation: true }], allowDelegateRemaining: true,
     } }] };
     assert.doesNotMatch(messages, /Uncheckpointed question sentinel/);
-    return { toolCalls: [{ name: "complete_turn", arguments: {} }] };
+    return { toolCalls: [{ name: "complete_turn", arguments: { response: "Done." } }] };
   });
   const options = {
     ...f, roles: { planner: { model: "openai-codex/gpt-6.2-sol" } }, tracing: { enabled: false },

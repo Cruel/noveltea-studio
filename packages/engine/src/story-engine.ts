@@ -80,6 +80,7 @@ export interface ThreadInspection {
   readonly storyRoot: string;
   readonly branchRef: string;
   readonly objective: string;
+  readonly assistantResponse?: string | null;
   readonly mode: "collaborative" | "autonomous";
   readonly checkpointId: string | null;
   readonly next: readonly string[];
@@ -627,6 +628,7 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
         activeUnits: [],
         pendingAuthorPrompt: null,
         authorResponses: [],
+        assistantResponse: null,
         ...plannerReset, ...workUnitReset,
         reviewerFeedback: [],
         reviewEvidenceLedger: [],
@@ -664,6 +666,7 @@ export class StoryEngine<TSteeringStore extends SteeringStore | undefined = unde
       storyRoot: sourceState.storyRoot,
       branchRef: sourceState.branchRef,
       objective: sourceState.objective,
+      assistantResponse: status === "completed" ? sourceState.assistantResponse ?? null : null,
       mode: sourceState.mode,
       checkpointId: latest.config?.configurable?.checkpoint_id ?? null,
       next: [...latest.next],

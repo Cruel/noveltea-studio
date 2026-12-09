@@ -63,9 +63,9 @@ function committedWorkUnits(message: ThreadView['messages'][number]) {
 function CompletionSummary({ message }: { message: ThreadView['messages'][number] }) {
   const committedUnits = committedWorkUnits(message)
   return <div className="mt-2 text-sm leading-relaxed">
-    <p>Requested work finished.</p>
+    <p>{committedUnits === 0 ? 'Turn complete; no Story changes committed.' : 'Requested work finished.'}</p>
     <p className="text-xs text-muted-foreground">{committedUnits !== undefined && committedUnits > 0
-      ? `${committedUnits} Work unit${committedUnits === 1 ? '' : 's'} committed. ` : ''}{message.commitSha ? 'Checkpoint saved to this Thread.' : 'Turn complete.'}</p>
+      ? `${committedUnits} Work unit${committedUnits === 1 ? '' : 's'} committed. ` : ''}{committedUnits !== 0 && message.commitSha ? 'Checkpoint saved to this Thread.' : 'Turn complete.'}</p>
   </div>
 }
 
@@ -140,12 +140,12 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
           const actions = <>
             {completed && <CompletionSummary message={message} />}
             <MessageSummary message={message} />
-            {message.commitSha && openDiff && <Button variant="ghost" size="sm" onClick={() => openDiff(message.commitSha!)}>Review commit</Button>}
+            {message.commitSha && (!completed || committedWorkUnits(message) !== 0) && openDiff && <Button variant="ghost" size="sm" onClick={() => openDiff(message.commitSha!)}>Review commit</Button>}
           </>
           if (historical) return <ThreadTrace key={message.id} trace={historical} committedUnits={committedWorkUnits(message)}
-            diffAction={message.commitSha && openDiff ? () => openDiff(message.commitSha!) : undefined}
+            diffAction={message.commitSha && (!completed || committedWorkUnits(message) !== 0) && openDiff ? () => openDiff(message.commitSha!) : undefined}
             approval={approval} pin={pin} onPinChange={setPin} {...navigation}>
-            {completed && <p className="text-xs text-muted-foreground">Requested work finished. {message.commitSha ? 'Checkpoint saved to this Thread.' : 'Turn complete.'}</p>}
+            {completed && <p className="text-xs text-muted-foreground">{committedWorkUnits(message) === 0 ? 'Turn complete; no Story changes committed.' : 'Requested work finished. ' + (message.commitSha ? 'Checkpoint saved to this Thread.' : 'Turn complete.')}</p>}
             <MessageSummary message={message} />
           </ThreadTrace>
           if (completed) return <article key={message.id} className="min-w-0 rounded-lg bg-verified-bg/35 p-3">
@@ -155,14 +155,14 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
           const author = ['author_prompt', 'author_response', 'steering'].includes(message.kind)
           return <article key={message.id} className={author ? 'chat-author-message self-end w-fit max-w-[92%] min-w-0 rounded-xl bg-muted/70 px-3 py-2' : 'min-w-0'}>
             {message.kind === 'system_notice' ? <TurnNotice body={message.body} payloadJson={message.payloadJson} /> : <>
-              <small className="text-xs font-medium text-muted-foreground capitalize">{nodeLabel(message.kind)}</small>
+              <small className="text-xs font-medium text-muted-foreground capitalize">{message.kind === 'assistant_message' ? 'Studio' : nodeLabel(message.kind)}</small>
               <SafeMarkdown>{message.body}</SafeMarkdown>
             </>}
             {actions}
           </article>
         })}
         {view && !view.messages.length && !trace && <div className="grid justify-items-center content-center gap-2 m-auto text-center text-muted-foreground p-5 [&_strong]:text-foreground"><MessageSquare size={26} /><strong>Your conversation starts here</strong>
-          <p>Describe the Story you want to develop or a change to make.</p></div>}
+          <p>Ask about your Story, discuss ideas, or describe a change to make.</p></div>}
         {trace && <ThreadTrace key={trace.id} trace={trace} active approval={approval} pin={pin} onPinChange={setPin} {...navigation} />}
         {!trace && active && <div className="rounded-lg bg-muted/40 p-3"><strong>Turn running</strong></div>}
         {inspection?.pendingAuthorPrompt && !active && resumable && respond && !readOnly && <AuthorPromptCard
@@ -176,7 +176,7 @@ export function ThreadChatView({ view, mode, setMode, prompt, setPrompt, submit,
       <div className="composer-surface mx-auto grid w-full max-w-3xl min-w-0 gap-1 rounded-2xl border border-input bg-card p-2 focus-within:border-ring">
         <Textarea aria-label={active ? 'Steering' : 'Author prompt'} value={prompt} onChange={e => setPrompt(e.target.value)}
           onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) { e.preventDefault(); send() } }}
-          placeholder={active ? 'Steer remaining work…' : 'Describe what to develop…'} disabled={!canCompose || pending} maxLength={100_000}
+          placeholder={active ? 'Steer remaining work…' : 'Ask a question or describe a change…'} disabled={!canCompose || pending} maxLength={100_000}
           className="min-h-16 max-h-48 resize-none border-0 bg-transparent shadow-none focus-visible:ring-0 dark:bg-transparent" />
         <div className="flex flex-wrap items-center gap-2">
           <Select items={[{ value: 'collaborative', label: 'Collaborative' }, { value: 'autonomous', label: 'Autonomous' }]} value={mode}

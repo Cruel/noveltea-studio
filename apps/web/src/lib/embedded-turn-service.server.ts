@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { StoryEngine, parseResumeResponse, type StoryEngineOptions, type ThreadInspection, type ThreadKey } from '@noveltea/engine'
 import type { StudioStore, CatalogResource } from '../db/studio-store'
+import { projectConversation, priorConversation } from './thread-conversation'
 import type { KyselySteeringStore } from '../db/steering-store'
 import type { StoryRepoManager } from './story-repo.server'
 import type { SettingsService } from './settings.server'
@@ -175,6 +176,9 @@ export class EmbeddedTurnService implements TurnService {
       body: 'Turn ' + status + (status === 'completed' ? ' · ' + commitSha.slice(0, 8) : ''),
       payloadJson: JSON.stringify({ status, usage, rescueRef: inspection.rescueRef,
         committedUnits: inspection.plan.filter(unit => unit.status === 'committed').length,
+        ...(status === 'completed' && inspection.assistantResponse ? {
+          assistantResponse: { id: messageId(key, checkpointId, 'assistant_message'), body: inspection.assistantResponse },
+        } : {}),
         ...(trace ? { trace } : {}) }), commitSha,
     })
     if (active && this.traces.get(id) === active) this.traces.delete(id)
@@ -225,8 +229,9 @@ export class EmbeddedTurnService implements TurnService {
       const settings = await this.settings(key)
       const mode = z.enum(['collaborative', 'autonomous']).parse(input.mode ?? settings.mode)
       const limits = budgetSchema.parse({ ...settings.budget, ...input.budget })
+      const conversation = priorConversation(await this.store.listMessages(key.ownerId, key.threadId))
       await this.append(key, 'author_prompt', objective, { mode })
-      return () => this.engine.startTurn({ ...key, objective, mode, storyRoot, budget: limits })
+      return () => this.engine.startTurn({ ...key, objective, conversation, mode, storyRoot, budget: limits })
     })
   }
 
@@ -351,7 +356,7 @@ export class EmbeddedTurnService implements TurnService {
         kind: 'steering', body: row.message, commitSha: null,
         payloadJson: JSON.stringify({ status: row.status, awaitingSettlement: row.deliveryId !== null }),
       }))].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
-    return { inspection, messages: transcript, ...(thread.parentThreadId ? { ancestry: { parentThreadId: thread.parentThreadId, checkpointId: thread.forkedFromCheckpointId, commitSha: thread.forkedFromCommitSha } } : {}),
+    return { inspection, messages: projectConversation(transcript), ...(thread.parentThreadId ? { ancestry: { parentThreadId: thread.parentThreadId, checkpointId: thread.forkedFromCheckpointId, commitSha: thread.forkedFromCommitSha } } : {}),
       defaultMode: z.enum(['collaborative', 'autonomous']).parse(thread.defaultMode), busy, activeTrace, traceVersion: { epoch: this.epoch, sequence } }
   }
 

@@ -14,9 +14,15 @@ export const threadKeySchema = z.object({
   threadId: threadIdSchema,
 });
 
+const conversationMessageSchema = z.object({
+  role: z.enum(["author", "assistant"]),
+  content: z.string().min(1).max(32_000),
+});
+
 export const startTurnSchema = threadKeySchema.extend({
   storyRoot: z.string().min(1),
   objective: z.string().trim().min(1),
+  conversation: z.array(conversationMessageSchema).max(40).default([]),
   mode: z.enum(["collaborative", "autonomous"]).default("collaborative"),
   requireFoundationApproval: z.boolean().default(true),
   budget: turnBudgetSchema.default({}),
@@ -91,6 +97,8 @@ export const Turn = Annotation.Root({
   storyRoot: Annotation<string>(),
   branchRef: Annotation<string>(),
   objective: Annotation<string>(),
+  conversation: Annotation<z.infer<typeof conversationMessageSchema>[]>(),
+  assistantResponse: Annotation<string | null>(),
   mode: Annotation<"collaborative" | "autonomous">(),
   requireFoundationApproval: Annotation<boolean>(),
   commitSha: Annotation<string>(),

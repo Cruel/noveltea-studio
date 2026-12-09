@@ -74,7 +74,7 @@ async function initialTurnState(input: StartTurnInput, rescueOnReplay = false): 
   return {
     ...parsed, storyRoot, ...head, turnBaseSha: head.commitSha,
     draftSha: null, draftRefs: [], storyHasFoundation: false, plan: [], activeUnits: [],
-    pendingAuthorPrompt: null, authorResponses: [],
+    pendingAuthorPrompt: null, authorResponses: [], assistantResponse: null,
     ...plannerReset, ...workUnitReset, reviewerFeedback: [], reviewEvidenceLedger: [], validationFeedback: null,
     usage: emptyUsage,
     cancelled: false, rescueRef,

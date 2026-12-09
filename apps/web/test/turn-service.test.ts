@@ -162,7 +162,7 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
         if (calls === 6) assert.equal(request.remainingBudget.maxTokens, 250)
         if (calls === 5) assert.doesNotMatch(request.prompt, /Keep the harbor quiet/)
         assert.equal(request.roleConfig.model, calls === 5 ? 'test/override' : 'test/second')
-        await tool(request, 'complete_turn')
+        await tool(request, 'complete_turn', { response: "Done." })
       }
       return { tokens: 7, costUsd: 0.01 }
     } }
@@ -238,8 +238,9 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     assert.deepEqual((await service.dashboard(ownerId, true)).attention, [])
     assert.equal(view.inspection?.mode, 'collaborative')
     assert.equal(view.inspection?.usage.tokens, 35)
-    assert.deepEqual(view.messages.map(m => m.kind), ['author_prompt', 'steering', 'turn_summary'])
+    assert.deepEqual(view.messages.map(m => m.kind), ['author_prompt', 'steering', 'turn_summary', 'assistant_message'])
     assert.equal(view.activeTrace, null)
+    assert.equal(view.messages.at(-1)?.body, 'Done.')
     const firstTrace = readTrace(view.messages[2]!.payloadJson)
     assert.equal(firstTrace?.id, mid.view.activeTrace?.id)
     assert.equal(firstTrace?.status, 'completed')
@@ -269,8 +270,8 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     assert.equal((await post('Check the harbor', 'autonomous')).status, 202)
     do { await delay(10); view = await inspect() } while (view.busy)
     assert.equal(view.inspection?.mode, 'autonomous')
-    assert.deepEqual(view.messages.map(m => m.kind), ['author_prompt', 'steering', 'turn_summary', 'author_prompt', 'turn_summary'])
-    assert.notEqual(readTrace(view.messages.at(-1)!.payloadJson)?.id, firstTrace?.id)
+    assert.deepEqual(view.messages.map(m => m.kind), ['author_prompt', 'steering', 'turn_summary', 'assistant_message', 'author_prompt', 'turn_summary', 'assistant_message'])
+    assert.notEqual(readTrace(view.messages.at(-2)!.payloadJson)?.id, firstTrace?.id)
     assert.equal(calls, 6)
     assert.equal(view.inspection?.status, 'completed')
     assert.deepEqual((await inspect()).messages, view.messages)
@@ -302,9 +303,9 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
     do { await delay(10); view = await inspect() } while (view.busy)
     assert.equal(view.inspection?.status, 'completed')
     assert.equal(calls, 8)
-    assert.equal(readTrace(view.messages.at(-1)!.payloadJson)?.steps[0]?.title, 'Turn resumed')
-    assert.notEqual(readTrace(view.messages.at(-1)!.payloadJson)?.id, pausedTrace?.id)
-    assert.deepEqual(view.messages.slice(-3).map(m => m.kind), ['turn_summary', 'author_response', 'turn_summary'])
+    assert.equal(readTrace(view.messages.at(-2)!.payloadJson)?.steps[0]?.title, 'Turn resumed')
+    assert.notEqual(readTrace(view.messages.at(-2)!.payloadJson)?.id, pausedTrace?.id)
+    assert.deepEqual(view.messages.slice(-4).map(m => m.kind), ['turn_summary', 'author_response', 'turn_summary', 'assistant_message'])
     assert.equal((await post('Continue after interruption', 'autonomous')).status, 202)
     do { await delay(10); view = await inspect() } while (view.busy)
     assert.equal(view.inspection?.status, 'interrupted')
@@ -461,7 +462,7 @@ test('Turn API and SSE use real Git, native validation, durable checkpoints and 
           const row = (await store.listSteering(ownerId, thread.id)).find(row => row.id === before.id)!
           assert.ok(row.deliveryId)
           assert.notEqual(row.deliveryId, before.deliveryId)
-          await tool(request, 'complete_turn')
+          await tool(request, 'complete_turn', { response: "Done." })
         }
         return { tokens: 7, costUsd: 0.01 }
       } }
@@ -527,7 +528,7 @@ type Step = (request: PiRunRequest) => Promise<unknown>
 const dispatch = (review = 'trivial') => (request: PiRunRequest) => tool(request, 'dispatch_units', {
   units: [{ objective: 'Revise the Story', skills: ['nt-narrative-composition'], review }],
 })
-const finish: Step = request => tool(request, 'complete_turn')
+const finish: Step = request => tool(request, 'complete_turn', { response: "Done." })
 const pass: Step = request => tool(request, 'submit_review', { verdict: 'pass', summary: 'Works', blockers: [], suggestions: [] })
 
 async function hitlFixture(t: import('node:test').TestContext, steps: Step[], existing = true, database?: DatabaseOptions, remote = false) {
@@ -657,6 +658,44 @@ async function hitlFixture(t: import('node:test').TestContext, steps: Step[], ex
     git: (...args: string[]) => git(thread.worktreePath, ...args),
   }
 }
+
+test('read-only conversation persists completion replies and passes prior dialogue into the next Turn', async t => {
+  const first = 'Mara watches the harbor to bring the boats home.'
+  const second = 'Her motive could be strengthened with a personal stake.'
+  const f = await hitlFixture(t, [
+    async request => {
+      assert.equal(request.role, 'planner')
+      assert.ok(!request.tools.some(tool => tool.name === 'write'))
+      assert.match(request.prompt, /Why does Mara watch the harbor/)
+      await assert.rejects(tool(request, 'complete_turn', { response: '   ' }))
+      await tool(request, 'complete_turn', { response: first })
+    },
+    async request => {
+      assert.equal(request.role, 'planner')
+      assert.match(request.prompt, /Prior conversation/)
+      assert.ok(request.prompt.includes(first))
+      assert.match(request.prompt, /Why does Mara watch the harbor/)
+      assert.match(request.prompt, /How could that motive be stronger/)
+      await tool(request, 'complete_turn', { response: second })
+    },
+  ])
+  assert.equal((await f.request('POST', { objective: 'Why does Mara watch the harbor?', mode: 'collaborative' })).status, 202)
+  const one = await f.settle()
+  assert.equal(one.inspection?.status, 'completed')
+  assert.equal(one.inspection?.assistantResponse, first)
+  assert.deepEqual(one.inspection?.plan, [])
+  assert.deepEqual(one.messages.map(m => m.kind), ['author_prompt', 'turn_summary', 'assistant_message'])
+  assert.equal(one.messages.at(-1)?.body, first)
+  await f.restart()
+  assert.deepEqual((await f.inspect()).messages, one.messages)
+  assert.equal((await f.request('POST', { objective: 'How could that motive be stronger?', mode: 'collaborative' })).status, 202)
+  const two = await f.settle()
+  assert.equal(two.inspection?.assistantResponse, second)
+  assert.deepEqual(two.messages.filter(m => m.kind === 'assistant_message').map(m => m.body), [first, second])
+  assert.equal(f.git('rev-parse', 'HEAD'), f.base)
+  assert.equal(f.git('status', '--porcelain'), '')
+  assert.equal(f.steps.length, 0)
+})
 
 async function assertStagedReview(f: Awaited<ReturnType<typeof hitlFixture>>, view: ThreadView, path: string, expected: RegExp) {
   const inspection = view.inspection!
@@ -844,7 +883,7 @@ test('API/SSE Validation escalation and Budget pause continue through author dec
     assert.equal(done.inspection?.status, 'completed')
     assert.equal(done.inspection?.budget.maxModelCalls, 4)
     const previousTrace = readTrace(paused.messages.at(-1)!.payloadJson)
-    const resumedTrace = readTrace(done.messages.at(-1)!.payloadJson)
+    const resumedTrace = readTrace(done.messages.at(-2)!.payloadJson)
     assert.equal(previousTrace?.status, 'paused')
     assert.equal(resumedTrace?.status, 'completed')
     assert.notEqual(resumedTrace?.id, previousTrace?.id)

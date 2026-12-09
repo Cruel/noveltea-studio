@@ -214,6 +214,24 @@ test('a completed Turn summarizes its outcome and diff without expanding the Tra
   assert.match(legacy.querySelector('.transcript')?.textContent ?? '', /Requested work finished/)
 })
 
+test('assistant replies are visible Markdown outside the collapsed execution Trace', () => {
+  const inspection = { ...view.inspection!, status: 'completed' as const, activeNodes: [] }
+  const trace = settleTrace(newTrace('answered', 'start'), inspection)
+  const messages = [...view.messages,
+    { ...view.messages[0]!, id: 'summary', kind: 'turn_summary', commitSha: inspection.commitSha,
+      body: 'Turn completed', payloadJson: JSON.stringify({ status: 'completed', trace, committedUnits: 0 }) },
+    { ...view.messages[0]!, id: 'reply', kind: 'assistant_message', body: '**Mara** watches for the fleet.', payloadJson: null, commitSha: null },
+  ]
+  const doc = new JSDOM(renderToStaticMarkup(<ThreadChatView view={{ ...view, busy: false, inspection, messages }}
+    mode="collaborative" setMode={noop} prompt="" setPrompt={noop} submit={noop} pending={false} connection="Live" control={noop} openDiff={noop} />)).window.document
+  const reply = Array.from(doc.querySelectorAll('.transcript article')).find(article => article.textContent?.includes('watches for the fleet'))
+  assert.equal(reply?.querySelector('strong')?.textContent, 'Mara')
+  assert.match(reply?.textContent ?? '', /Studio/)
+  assert.equal(reply?.closest('[aria-label="Settled Trace"]'), null)
+  assert.equal(doc.querySelector('[aria-label="Settled Trace"] [aria-expanded]')?.getAttribute('aria-expanded'), 'false')
+  assert.doesNotMatch(doc.querySelector('.transcript')?.textContent ?? '', /Review commit/)
+})
+
 test('Chat renders safe Markdown and keeps connection warnings and Turn controls in the composer', () => {
   const messages = [{ ...view.messages[0]!, body: '**Harbor** [unsafe](https://example.test) ![image](https://example.test/a.png)' }]
   for (const connection of ['Live', 'Connecting…', 'Reconnecting…', 'Sign in again']) {

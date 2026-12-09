@@ -35,7 +35,7 @@ A continuous author–agent conversation that develops an independent revision l
 _Avoid_: Job, session, workspace
 
 **Turn**:
-One author request and the resulting agent work within a Thread, producing reviewable Story changes without ending the Thread.
+One author request and the resulting agent response or work within a Thread, optionally producing reviewable Story changes without ending the Thread.
 _Avoid_: Job run, task run
 
 **Thread fork**:
